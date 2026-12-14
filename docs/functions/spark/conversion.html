@@ -256,6 +256,19 @@ REAL maximum, which round to it. NaN and +/-Infinity are preserved.</p>
 </section>
 <section id="cast-to-boolean">
 <h2>Cast to Boolean<a class="headerlink" href="#cast-to-boolean" title="Link to this heading">¶</a></h2>
+<section id="from-integral-and-floating-point-types">
+<h3>From integral and floating-point types<a class="headerlink" href="#from-integral-and-floating-point-types" title="Link to this heading">¶</a></h3>
+<p><em>(ANSI compliant)</em></p>
+<p>Zero becomes false. Any other value becomes true, including NaN and infinity.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="mi">0</span> <span class="k">as</span> <span class="n">boolean</span><span class="p">);</span> <span class="o">--</span> <span class="n">false</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="o">-</span><span class="mf">0.0</span><span class="n">D</span> <span class="k">as</span> <span class="n">boolean</span><span class="p">);</span> <span class="o">--</span> <span class="n">false</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="mi">12</span> <span class="k">as</span> <span class="n">boolean</span><span class="p">);</span> <span class="o">--</span> <span class="n">true</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="mf">0.1</span><span class="n">D</span> <span class="k">as</span> <span class="n">boolean</span><span class="p">);</span> <span class="o">--</span> <span class="n">true</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="s1">'nan'</span> <span class="k">as</span> <span class="n">double</span><span class="p">)</span> <span class="k">as</span> <span class="n">boolean</span><span class="p">);</span> <span class="o">--</span> <span class="n">true</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="s1">'inf'</span> <span class="k">as</span> <span class="n">double</span><span class="p">)</span> <span class="k">as</span> <span class="n">boolean</span><span class="p">);</span> <span class="o">--</span> <span class="n">true</span>
+</pre></div>
+</div>
+</section>
 <section id="from-varchar">
 <h3>From VARCHAR<a class="headerlink" href="#from-varchar" title="Link to this heading">¶</a></h3>
 <p><em>(ANSI compliant)</em></p>
@@ -810,6 +823,7 @@ timestamp_utc (regardless of ANSI mode); <code class="docutils literal notransla
 </ul>
 </li>
 <li><a class="reference internal" href="#cast-to-boolean">Cast to Boolean</a><ul>
+<li><a class="reference internal" href="#from-integral-and-floating-point-types">From integral and floating-point types</a></li>
 <li><a class="reference internal" href="#from-varchar">From VARCHAR</a></li>
 </ul>
 </li>
