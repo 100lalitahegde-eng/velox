@@ -135,6 +135,17 @@ compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
   return 0;
 }
 
+// Prefix buffers at or below this size are sorted indirectly through a pointer
+// array instead of moving whole entries. Sorting pointers keeps the same
+// comparisons while moving 8 bytes per swap instead of a whole entry. Larger
+// buffers keep the entry-moving quicksort, whose partition sweeps access
+// entries in order instead of chasing pointers.
+constexpr uint64_t kPointerSortMaxBytes = 48 * 1024;
+
+FOLLY_ALWAYS_INLINE bool usePointerSort(uint64_t numRows, uint64_t entrySize) {
+  return numRows * entrySize <= kPointerSortMaxBytes;
+}
+
 } // namespace
 
 // static.
@@ -348,11 +359,16 @@ uint64_t PrefixSort::maxRequiredBytes() const {
   const auto numRows = rowContainer_->numRows();
   const auto numPages =
       memory::AllocationTraits::numPages(numRows * sortLayout_.entrySize);
-  // Prefix data size + swap buffer size.
-  return memory::AllocationTraits::pageBytes(numPages) +
-      pool_->preferredSize(
-          checkedPlus<size_t>(
-              sortLayout_.entrySize, AlignedBuffer::kPaddedSize)) +
+  // Prefix data size + sort scratch size: a pointer array below the pointer
+  // sort crossover, else a swap buffer.
+  uint64_t scratchBytes;
+  if (usePointerSort(numRows, sortLayout_.entrySize)) {
+    scratchBytes = pool_->preferredSize(numRows * sizeof(char*));
+  } else {
+    scratchBytes = pool_->preferredSize(
+        checkedPlus<size_t>(sortLayout_.entrySize, AlignedBuffer::kPaddedSize));
+  }
+  return memory::AllocationTraits::pageBytes(numPages) + scratchBytes +
       2 * pool_->alignment();
 }
 
@@ -375,20 +391,53 @@ void PrefixSort::sortInternal(
     extractRowAndEncodePrefixKeys(rows[i], prefixBuffer + entrySize * i);
   }
 
-  // Sort rows with the normalized prefix keys.
+  if (sortLayout_.numNormalizedKeys > 0) {
+    addThreadLocalRuntimeStat(
+        PrefixSort::kNumPrefixSortKeys,
+        RuntimeCounter(
+            sortLayout_.numNormalizedKeys, RuntimeCounter::Unit::kNone));
+  }
+  const bool usePartCompare = sortLayout_.hasNonNormalizedKey ||
+      sortLayout_.nonPrefixSortStartIndex < sortLayout_.numNormalizedKeys;
+
+  // Sort rows with the normalized prefix keys. Decides the sort path from the
+  // container row count, matching maxRequiredBytes, so the estimate always
+  // covers the actual scratch buffer even when sorting a subset of the
+  // container rows (spill runs).
+  if (usePointerSort(rowContainer_->numRows(), entrySize)) {
+    std::vector<char*, memory::StlAllocator<char*>> entryPtrs(numRows, *pool_);
+    if (usePartCompare) {
+      PrefixSortRunner::pointerSort(
+          prefixBuffer,
+          numRows,
+          entrySize,
+          [&](char* lhs, char* rhs) {
+            return comparePartNormalizedKeys(lhs, rhs);
+          },
+          entryPtrs.data());
+    } else {
+      PrefixSortRunner::pointerSort(
+          prefixBuffer,
+          numRows,
+          entrySize,
+          [&](char* lhs, char* rhs) {
+            return compareAllNormalizedKeys(lhs, rhs);
+          },
+          entryPtrs.data());
+    }
+    // Output sorted row addresses.
+    for (auto i = 0; i < rows.size(); ++i) {
+      rows[i] = getRowAddrFromPrefixBuffer(entryPtrs[i]);
+    }
+    return;
+  }
+
   {
     const auto swapBuffer = AlignedBuffer::allocate<char>(entrySize, pool_);
     PrefixSortRunner sortRunner(entrySize, swapBuffer->asMutable<char>());
     auto* prefixBufferStart = prefixBuffer;
     auto* prefixBufferEnd = prefixBuffer + numRows * entrySize;
-    if (sortLayout_.numNormalizedKeys > 0) {
-      addThreadLocalRuntimeStat(
-          PrefixSort::kNumPrefixSortKeys,
-          RuntimeCounter(
-              sortLayout_.numNormalizedKeys, RuntimeCounter::Unit::kNone));
-    }
-    if (sortLayout_.hasNonNormalizedKey ||
-        sortLayout_.nonPrefixSortStartIndex < sortLayout_.numNormalizedKeys) {
+    if (usePartCompare) {
       sortRunner.quickSort(
           prefixBufferStart, prefixBufferEnd, [&](char* lhs, char* rhs) {
             return comparePartNormalizedKeys(lhs, rhs);

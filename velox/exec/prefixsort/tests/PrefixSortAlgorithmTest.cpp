@@ -55,6 +55,42 @@ class PrefixSortAlgorithmTest : public testing::Test,
     ASSERT_EQ(data1, data2);
   }
 
+  void testPointerSort(size_t size, bool duplicates) {
+    // Data1 will be sorted by pointerSort.
+    std::vector<int64_t> data1(size);
+    std::generate(data1.begin(), data1.end(), [&]() {
+      return duplicates ? static_cast<int64_t>(folly::Random::rand32() % 5)
+                        : folly::Random::rand64();
+    });
+
+    // Data2 will be sorted by std::sort.
+    std::vector<int64_t> data2 = data1;
+
+    // Sort data1 with pointer-sort.
+    std::vector<char*> sorted(size);
+    {
+      char* start = (char*)data1.data();
+      uint32_t entrySize = sizeof(int64_t);
+      encodeInPlace(data1);
+      PrefixSortRunner::pointerSort(
+          start,
+          data1.size(),
+          entrySize,
+          [&](char* a, char* b) { return memcmp(a, b, 8); },
+          sorted.data());
+    }
+
+    // Sort data2 with std::sort.
+    std::sort(data2.begin(), data2.end());
+    std::vector<int64_t> actual;
+    actual.reserve(size);
+    for (char* ptr : sorted) {
+      actual.push_back(*reinterpret_cast<int64_t*>(ptr));
+    }
+    decodeInPlace(actual);
+    ASSERT_EQ(actual, data2);
+  }
+
  protected:
   static void SetUpTestCase() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
@@ -68,6 +104,21 @@ TEST_F(PrefixSortAlgorithmTest, quickSort) {
   testQuickSort(PrefixSortRunner::kMediumSort);
   // Any number bigger than kMediumSort is sufficient for testing.
   testQuickSort(PrefixSortRunner::kMediumSort + 1000);
+}
+
+TEST_F(PrefixSortAlgorithmTest, pointerSort) {
+  for (const bool duplicates : {false, true}) {
+    testPointerSort(0, duplicates);
+    testPointerSort(1, duplicates);
+    testPointerSort(PrefixSortRunner::kSmallSort - 1, duplicates);
+    testPointerSort(PrefixSortRunner::kSmallSort, duplicates);
+    testPointerSort(PrefixSortRunner::kSmallSort + 1, duplicates);
+    testPointerSort(PrefixSortRunner::kMediumSort, duplicates);
+    // Any number bigger than kMediumSort is sufficient for testing.
+    testPointerSort(PrefixSortRunner::kMediumSort + 1000, duplicates);
+    testPointerSort(500, duplicates);
+    testPointerSort(2'000, duplicates);
+  }
 }
 
 TEST_F(PrefixSortAlgorithmTest, testingMedian3) {

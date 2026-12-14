@@ -61,10 +61,20 @@ class PrefixSortAlgorithmBenchmark {
 
 std::unique_ptr<PrefixSortAlgorithmBenchmark> bm;
 
+std::vector<int64_t> data500;
+std::vector<int64_t> data2k;
 std::vector<int64_t> data10k;
 std::vector<int64_t> data100k;
 std::vector<int64_t> data1000k;
 std::vector<int64_t> data10000k;
+
+BENCHMARK(PrefixSort_algorithm_500) {
+  bm->runQuickSort(data500);
+}
+
+BENCHMARK(PrefixSort_algorithm_2k) {
+  bm->runQuickSort(data2k);
+}
 
 BENCHMARK(PrefixSort_algorithm_10k) {
   bm->runQuickSort(data10k);
@@ -89,6 +99,8 @@ int main(int argc, char** argv) {
   memory::MemoryManager::initialize(memory::MemoryManager::Options{});
   bm = std::make_unique<PrefixSortAlgorithmBenchmark>();
   bm->seed(FLAGS_sort_data_seed);
+  data500 = bm->generateTestVector(500);
+  data2k = bm->generateTestVector(2'000);
   data10k = bm->generateTestVector(10'000);
   data100k = bm->generateTestVector(100'000);
   data1000k = bm->generateTestVector(1'000'000);

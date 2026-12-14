@@ -331,6 +331,28 @@ TEST_F(PrefixSortTest, fuzzMulti) {
   runFuzzTest(0.0);
 }
 
+TEST_F(PrefixSortTest, numericKeySizes) {
+  // Covers the pointer sort path (500 rows, and 2'000 rows with one key) and
+  // the entry-moving quicksort path (20'000 rows, and 2'000 rows with two
+  // keys) for one and two nullable BIGINT keys. The 24-byte and 32-byte
+  // entries make buffers above 48 KiB take the quicksort path.
+  for (const auto numRows : {500, 2'000, 20'000}) {
+    SCOPED_TRACE(fmt::format("numRows {}", numRows));
+    VectorFuzzer fuzzer(
+        {.vectorSize = static_cast<size_t>(numRows), .nullRatio = 0.1}, pool());
+    {
+      auto data = fuzzer.fuzzRow(ROW({BIGINT()}));
+      testPrefixSort({kAsc}, data);
+      testPrefixSort({kDesc}, data);
+    }
+    {
+      auto data = fuzzer.fuzzRow(ROW({BIGINT(), BIGINT()}));
+      testPrefixSort({kAsc, kAsc}, data);
+      testPrefixSort({kDesc, kDesc}, data);
+    }
+  }
+}
+
 TEST_F(PrefixSortTest, checkMaxNormalizedKeySizeForMultipleKeys) {
   // Test the normalizedKeySize doesn't exceed the MaxNormalizedKeySize.
   // The normalizedKeySize for BIGINT should be 8 + 1.

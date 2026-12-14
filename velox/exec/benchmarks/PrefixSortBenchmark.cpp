@@ -19,6 +19,7 @@
 #include "glog/logging.h"
 #include "velox/exec/PrefixSort.h"
 #include "velox/exec/benchmarks/OrderByBenchmarkUtil.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
 
 using namespace facebook::velox;
 using namespace facebook::velox::exec;
@@ -199,6 +200,25 @@ int main(int argc, char** argv) {
                                           int numKeys) {
     bm.addBenchmark(testName, numRows, rowType, iterations, numKeys);
   });
+
+  // Sorts around the pointer/quicksort crossover, kept local to this benchmark
+  // instead of the shared OrderBy sizes.
+  for (int numKeys = 1; numKeys <= 4; ++numKeys) {
+    std::vector<TypePtr> keys(numKeys, BIGINT());
+    auto rowType = test::VectorMaker::rowType(std::move(keys));
+    bm.addBenchmark(
+        "no-payload_" + std::to_string(numKeys) + "_bigint_2k",
+        2'000,
+        rowType,
+        1'000,
+        numKeys);
+    bm.addBenchmark(
+        "no-payload_" + std::to_string(numKeys) + "_bigint_50k",
+        50'000,
+        rowType,
+        20,
+        numKeys);
+  }
 
   folly::runBenchmarks();
   return 0;

@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -156,6 +157,37 @@ class PrefixSortRunner {
         detail::PrefixSortIterator(b, entrySize),
         detail::PrefixSortIterator(c, entrySize),
         cmp);
+  }
+
+  /// Sorts prefix entries indirectly by sorting pointers to them. Fills
+  /// [sortedOut, sortedOut + numEntries) with pointers to the entries in
+  /// [start, start + numEntries * entrySize), then sorts the pointers with
+  /// quickSort. Moving 8-byte pointers instead of whole entries avoids the
+  /// entry-sized memcpys of sorting entries in place, while keeping the same
+  /// comparisons.
+  /// TCompare is a compare function : int compare(char*, char*).
+  template <typename TCompare>
+  static void pointerSort(
+      char* start,
+      uint64_t numEntries,
+      uint64_t entrySize,
+      TCompare compare,
+      char** sortedOut) {
+    if (numEntries == 0) {
+      return;
+    }
+    for (uint64_t i = 0; i < numEntries; ++i) {
+      sortedOut[i] = start + i * entrySize;
+    }
+    alignas(char*) char swapSlot[sizeof(char*)];
+    PrefixSortRunner slotRunner(sizeof(char*), swapSlot);
+    slotRunner.quickSort(
+        reinterpret_cast<char*>(sortedOut),
+        reinterpret_cast<char*>(sortedOut + numEntries),
+        [&](char* lhs, char* rhs) {
+          return compare(
+              *reinterpret_cast<char**>(lhs), *reinterpret_cast<char**>(rhs));
+        });
   }
 
  private:
