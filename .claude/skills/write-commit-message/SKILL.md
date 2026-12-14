@@ -1,4 +1,5 @@
 ---
+oncalls: ['velox']
 name: write-commit-message
 description: Draft a commit message for a Velox commit. Use when the user asks to write, draft, or compose a commit message for a Velox change. Encodes the project's content rules so the draft is showable without a separate review pass.
 ---
