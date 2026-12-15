@@ -812,6 +812,15 @@ format-specific stats are prefixed with the file format name
 reported per column using <code class="docutils literal notranslate"><span class="pre">column_&lt;nodeId&gt;</span></code> and the column type. For example,
 <code class="docutils literal notranslate"><span class="pre">parquet.pageLoadTimeNanos</span></code> aggregates all Parquet columns, while
 <code class="docutils literal notranslate"><span class="pre">parquet.column_2.BIGINT.pageLoadTimeNanos</span></code> identifies one column.</p>
+<p>The Paimon connector reports the same stats. A Paimon split can hold several
+files, and its reader stats, such as <code class="docutils literal notranslate"><span class="pre">skippedStrides</span></code> and <code class="docutils literal notranslate"><span class="pre">numStripes</span></code>, sum
+those of its files. A primary-key split is merged on read when it is not
+<code class="docutils literal notranslate"><span class="pre">rawConvertible</span></code>, or when one of its files, written by an older Paimon
+version, has no <code class="docutils literal notranslate"><span class="pre">deleteRowCount</span></code>. Under the deduplicate and first-row merge
+engines, a merged split reads each file twice: once to merge the keys and once
+to return the merged rows. Both reads add to the IO stats, and only the second
+adds to the reader stats. Under the partial-update and aggregation merge
+engines, a merged split reads each file once and reports only IO stats.</p>
 <table class="docutils align-default">
 <colgroup>
 <col style="width: 40.0%" />
@@ -852,7 +861,9 @@ over-reading.</p></td>
 </tr>
 <tr class="row-even"><td><p>numStripes</p></td>
 <td></td>
-<td><p>The number of stripes read from the file.</p></td>
+<td><p>The number of stripes in the range of the file that the split reads,
+including the stripes skipped based on statistics. Reported for DWRF and
+ORC files.</p></td>
 </tr>
 <tr class="row-odd"><td><p>numPrefetch</p></td>
 <td></td>
