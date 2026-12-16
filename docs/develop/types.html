@@ -485,6 +485,21 @@ also not orderable, but it is comparable if both key and value types are
 comparable. The implication is that MAP type cannot be used as a join, group
 by or order by key in Spark.</p></li>
 </ul>
+<section id="calendarinterval">
+<h3>CalendarInterval<a class="headerlink" href="#calendarinterval" title="Link to this heading">¶</a></h3>
+<p>Spark’s <code class="docutils literal notranslate"><span class="pre">INTERVAL</span></code> custom type stores three independent signed components:
+32-bit months, 32-bit days and 64-bit microseconds, packed into <code class="docutils literal notranslate"><span class="pre">HUGEINT</span></code>.
+Months and days are calendar units and are not converted to fixed durations.
+This type is distinct from <code class="docutils literal notranslate"><span class="pre">INTERVAL</span> <span class="pre">YEAR</span> <span class="pre">TO</span> <span class="pre">MONTH</span></code> and
+<code class="docutils literal notranslate"><span class="pre">INTERVAL</span> <span class="pre">DAY</span> <span class="pre">TO</span> <span class="pre">SECOND</span></code>. Equality compares all three components, but
+<code class="docutils literal notranslate"><span class="pre">INTERVAL</span></code> values cannot be ordered.</p>
+<p>Register the type and its <code class="docutils literal notranslate"><span class="pre">VARCHAR</span></code> cast during initialization using
+<code class="docutils literal notranslate"><span class="pre">registerCalendarIntervalType()</span></code> from
+<code class="docutils literal notranslate"><span class="pre">velox/functions/sparksql/types/CalendarIntervalRegistration.h</span></code> and link
+<code class="docutils literal notranslate"><span class="pre">velox_spark_type_registration</span></code>. Registration is explicit, not built in.
+See <a class="reference internal" href="../functions/spark/conversion.html#spark-calendar-interval-cast"><span class="std std-ref">From INTERVAL</span></a> for the text representation.
+Date and timestamp arithmetic with this type is not supported.</p>
+</section>
 </section>
 <section id="type-coercion">
 <h2>Type Coercion<a class="headerlink" href="#type-coercion" title="Link to this heading">¶</a></h2>
@@ -769,7 +784,10 @@ P4HYPERLOGLOG) are explicit-only – see
 <li><a class="reference internal" href="#custom-types">Custom Types</a></li>
 <li><a class="reference internal" href="#complex-types">Complex Types</a></li>
 <li><a class="reference internal" href="#presto-types">Presto Types</a></li>
-<li><a class="reference internal" href="#spark-types">Spark Types</a></li>
+<li><a class="reference internal" href="#spark-types">Spark Types</a><ul>
+<li><a class="reference internal" href="#calendarinterval">CalendarInterval</a></li>
+</ul>
+</li>
 <li><a class="reference internal" href="#type-coercion">Type Coercion</a><ul>
 <li><a class="reference internal" href="#customization-scope">Customization scope</a></li>
 <li><a class="reference internal" href="#cost-magnitudes">Cost magnitudes</a></li>

@@ -350,6 +350,20 @@ with a scale greater than 6 (e.g. <code class="docutils literal notranslate"><sp
 </pre></div>
 </div>
 </section>
+<section id="from-interval">
+<span id="spark-calendar-interval-cast"></span><h3>From INTERVAL<a class="headerlink" href="#from-interval" title="Link to this heading">¶</a></h3>
+<p>Casting Spark’s <a class="reference internal" href="../../develop/types.html"><span class="doc">CalendarInterval</span></a> type to <code class="docutils literal notranslate"><span class="pre">VARCHAR</span></code>
+formats months as years and remaining months, preserves days, and splits
+microseconds into hours, minutes and seconds. Zero-valued fields are omitted;
+an all-zero interval is <code class="docutils literal notranslate"><span class="pre">0</span> <span class="pre">seconds</span></code>. Fractional seconds have up to six
+digits, with trailing zeros removed. Negative components retain their signs.</p>
+<p>For example, an interval with 14 months, 5 days and 3,723,000,001 microseconds
+casts to <code class="docutils literal notranslate"><span class="pre">1</span> <span class="pre">years</span> <span class="pre">2</span> <span class="pre">months</span> <span class="pre">5</span> <span class="pre">days</span> <span class="pre">1</span> <span class="pre">hours</span> <span class="pre">2</span> <span class="pre">minutes</span> <span class="pre">3.000001</span> <span class="pre">seconds</span></code>.
+A null interval casts to null.</p>
+<p>The cast is available after explicit <code class="docutils literal notranslate"><span class="pre">registerCalendarIntervalType()</span></code>
+registration. Casts from <code class="docutils literal notranslate"><span class="pre">VARCHAR</span></code> to <code class="docutils literal notranslate"><span class="pre">INTERVAL</span></code> and from <code class="docutils literal notranslate"><span class="pre">INTERVAL</span></code> to
+other types are not supported.</p>
+</section>
 <section id="id5">
 <h3>From TIMESTAMP<a class="headerlink" href="#id5" title="Link to this heading">¶</a></h3>
 <p>Casting a timestamp to a string returns ISO 8601 format with space as separator between date and time,
@@ -830,6 +844,7 @@ timestamp_utc (regardless of ANSI mode); <code class="docutils literal notransla
 <li><a class="reference internal" href="#cast-to-string">Cast to String</a><ul>
 <li><a class="reference internal" href="#id3">From floating-point types</a></li>
 <li><a class="reference internal" href="#id4">From DECIMAL</a></li>
+<li><a class="reference internal" href="#from-interval">From INTERVAL</a></li>
 <li><a class="reference internal" href="#id5">From TIMESTAMP</a></li>
 <li><a class="reference internal" href="#from-timestamp-utc">From TIMESTAMP_UTC</a></li>
 </ul>
