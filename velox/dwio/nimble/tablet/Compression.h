@@ -39,6 +39,13 @@ class ZstdCompression {
       std::string_view source,
       void* destination,
       uint64_t destinationSize);
+
+  /// Checks that the Zstd frame in 'source', after its 4-byte uncompressed
+  /// size, records that same size. uncompress() then allocates only what the
+  /// frame decodes to, and Zstd fails a frame that decodes to another size.
+  /// Throws CORRUPTED_FILE otherwise. For bytes that no checksum covers yet;
+  /// compress() always records the size.
+  static void verifySize(std::string_view source);
 };
 
 } // namespace facebook::nimble

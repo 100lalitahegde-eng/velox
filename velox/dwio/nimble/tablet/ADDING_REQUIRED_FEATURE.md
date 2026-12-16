@@ -223,8 +223,10 @@ the footer, so whether the file uses the feature must be known by then.
 
 `Writer::suspend()` writes properties through the same close callback, so a
 suspended file carries the bit for the stripes it holds. `Writer::resume()`
-is not implemented yet. Whoever implements it must make `resume()` restore
-whether earlier stripes used the feature.
+rebuilds the writer from options, so it would lose whether earlier stripes used
+the feature. A `static_assert` in `Writer::restore()` fails once
+`kSupportedRequiredFeatures` is not empty: make `restore()` read the bit from
+the suspended file and keep it for `Writer::writeProperties`.
 
 ### Step 5: Test
 

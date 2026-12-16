@@ -39,7 +39,16 @@
 /// The Writer takes a velox VectorPtr and writes it to an Nimble file
 /// format.
 
+namespace facebook::velox::filesystems {
+
+class FileSystem;
+
+} // namespace facebook::velox::filesystems
+
 namespace facebook::nimble {
+
+class Checkpoint;
+class FileProperties;
 
 namespace detail {
 
@@ -93,24 +102,60 @@ class Writer : public velox::dwio::common::Writer {
   /// (including the chunk index) and column statistics.
   void suspend();
 
-  /// Reopens the suspended file at 'path' and rebuilds writer state from it,
-  /// so that writing continues where it left off. Opens the file for read to
-  /// consume the footer and the checkpoint section, then reopens it for
-  /// append at its end. Nearly all the state comes from sections a reader
-  /// already consumes; only the residue comes from the checkpoint.
+  /// Continues the file at 'path' in 'fileSystem' from its last suspend().
+  /// 'suspendedSize' is runtimeStats()[RuntimeStats::kWrittenBytes] saved
+  /// after that suspend(), or the file size if the caller did not see
+  /// suspend() return. A suspend whose tail reached the file resumes either
+  /// way. The file must end at 'suspendedSize'. Requires a single resumer.
   ///
-  /// Fails when the file carries no checkpoint section, or when 'type' and
-  /// 'options' would lay streams out differently than the suspended file
-  /// did, stream trailers included: the final footer holds a single schema,
-  /// and the properties a single trailer layout, that have to describe every
-  /// stripe.
+  /// Opens the file for read and checks it first. Opens it for write only
+  /// once every check has passed, because some file systems, such as HDFS,
+  /// replace an existing file that is opened for write. 'fileSystem' must
+  /// reopen the file at its end when
+  /// FileOptions::shouldThrowOnFileAlreadyExists is false, as the local file
+  /// system does. A write file that does not start where the read file ends
+  /// fails the resume.
   ///
-  /// Not implemented yet.
+  /// Reads only the tail that suspend() wrote after the stripes. It hashes the
+  /// tail from the checksum state in the checkpoint and compares the result
+  /// with the postscript checksum. The stripes are not reread, so only the
+  /// closed file's checksum covers them.
+  ///
+  /// Leaves the file unchanged until every check passes. A failure after the
+  /// file is opened for write closes it with closeAppendable(). Errors:
+  /// - NimbleUserError: caller inputs that do not fit the file, such as
+  ///   'type', 'options', a file shorter than 'suspendedSize' or a file system
+  ///   that does not reopen the file at its end, or a file without a
+  ///   checkpoint, such as a finalized one. The last is reported before any
+  ///   checksum check, so it does not mean the file is intact.
+  /// - NOT_SUPPORTED: a file that a newer writer wrote, with a newer major
+  ///   version, checkpoint version or required feature. A newer reader may
+  ///   resume it.
+  /// - CORRUPTED_FILE: bytes at 'suspendedSize' that no reader can resume
+  ///   from, such as a corrupt postscript, footer, checkpoint or checksum, or
+  ///   a suspend tail that a crash cut short. Resume cannot tell a wrong
+  ///   'suspendedSize' from a corrupt tail, so pass only a size described
+  ///   above.
+  /// - NOT_IMPLEMENTED: a file longer than 'suspendedSize', flat-map files,
+  ///   and the features listed in suspend().
+  /// Storage errors, such as a missing file, pass through and can be retried.
+  /// Any other Nimble error means the file must be restarted.
+  ///
+  /// The writer must match the file's schema stream assignments and file
+  /// properties, such as the compact row-count encoding and the stream trailer
+  /// layout. Its
+  /// runtimeStats()[RuntimeStats::kWrittenBytes] counts the whole file, while
+  /// its I/O statistics count only the bytes it appends.
+  ///
+  /// Defined in WriterResume.cpp, a separate library, so that writers that
+  /// never resume do not depend on the tablet reader.
   static std::unique_ptr<Writer> resume(
       const velox::TypePtr& type,
+      velox::filesystems::FileSystem& fileSystem,
       std::string_view path,
+      uint64_t suspendedSize,
       velox::memory::MemoryPool& pool,
-      const WriterOptions& options);
+      WriterOptions options);
 
   /// Names the writer publishes its counters under. Consumers name a key
   /// instead of a struct field, so adding a counter no longer changes this
@@ -176,6 +221,15 @@ class Writer : public velox::dwio::common::Writer {
   // arbitration does not require widening the writer's public API.
   friend class WriterMemoryReclaimer;
 
+  // Builds a writer that writes to 'file' without owning it. resume() builds
+  // its writer this way, so that a writer it cannot build leaves the file for
+  // resume() to close, and hands over the file once resume succeeds.
+  Writer(
+      const velox::TypePtr& type,
+      velox::WriteFile& file,
+      velox::memory::MemoryPool& pool,
+      WriterOptions options);
+
   // Reports the bytes the writer could release by flushing its buffered
   // stripe, or false when a flush would free too little to be worth the
   // encode cost.
@@ -237,6 +291,11 @@ class Writer : public velox::dwio::common::Writer {
   // chunk, to its encoded streams, when the cluster index stores data in
   // stripes.
   void writeStripeIndexStreams();
+
+  // Returns the file properties that this writer's options and the rows it
+  // wrote give. writeProperties() writes them, and restore() requires them to
+  // match the suspended file's.
+  FileProperties fileProperties() const;
 
   void writeProperties(const WriteOptionalSectionFn& writeMetadataFn);
 
@@ -332,6 +391,19 @@ class Writer : public velox::dwio::common::Writer {
 
   // Returning 'true' if stripe was written.
   bool writeStripe();
+
+  // Rejects writer features whose state cannot yet cross a suspend boundary.
+  static void checkSuspendSupported(const WriterOptions& options);
+
+  // Restores validated file-level state before accepting any new input.
+  // 'state' describes the suspended file's stripes, and its checksum state
+  // covers every byte of the file.
+  void restore(
+      const Type& fileSchema,
+      const Checkpoint& checkpoint,
+      const FileProperties& properties,
+      TabletWriter::ResumeState state,
+      uint64_t fileSize);
 
   // Encodes and writes all streams to the tablet writer. This method iterates
   // through all field writers to encode their stream data and append them to

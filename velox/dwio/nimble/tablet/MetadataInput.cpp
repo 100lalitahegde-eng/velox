@@ -58,6 +58,7 @@ MetadataInput::MetadataInput(velox::ReadFile* file, const Options& options)
       executor_{options.executor},
       ioStats_{options.ioStats},
       fileIoContext_{options.fileIoContext},
+      verifyMetadata_{options.verifyMetadata},
       alignment_{[&]() {
         NIMBLE_CHECK_NOT_NULL(file_);
         return readAlignment(*file_);
@@ -455,9 +456,18 @@ void MetadataInput::readSections(
   recordReadBytes(readBytes, payloadBytes);
 }
 
+void MetadataInput::verifyCompressedSize(
+    std::string_view data,
+    CompressionType compressionType) const {
+  if (verifyMetadata_ && compressionType == CompressionType::Zstd) {
+    ZstdCompression::verifySize(data);
+  }
+}
+
 std::shared_ptr<MetadataBuffer> MetadataInput::decompress(
     std::string_view data,
     CompressionType compressionType) const {
+  verifyCompressedSize(data, compressionType);
   return std::make_shared<MetadataBuffer>(
       toPinnedBuffer(MetadataBuffer::decompress(data, compressionType, pool_)));
 }
@@ -465,6 +475,7 @@ std::shared_ptr<MetadataBuffer> MetadataInput::decompress(
 std::shared_ptr<MetadataBuffer> MetadataInput::decompress(
     velox::BufferPtr data,
     CompressionType compressionType) const {
+  verifyCompressedSize({data->as<char>(), data->size()}, compressionType);
   return std::make_shared<MetadataBuffer>(toPinnedBuffer(
       MetadataBuffer::decompress(std::move(data), compressionType, pool_)));
 }
@@ -717,6 +728,7 @@ std::shared_ptr<MetadataBuffer> CachedMetadataInput::fill(
     const MetadataSection& section,
     std::string_view data,
     BlockCache::Entry& entry) {
+  verifyCompressedSize(data, section.compressionType());
   decompressTo(data, section.compressionType(), entry.data(), entry.size());
   blockCache_->seal(entry);
   return std::make_shared<MetadataBuffer>(pinnedBuffer(std::move(entry)));

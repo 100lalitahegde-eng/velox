@@ -76,6 +76,8 @@ class StreamTrailerLayout {
     return checksumOffset_;
   }
 
+  bool operator==(const StreamTrailerLayout&) const = default;
+
  private:
   // Only FileProperties::deserialize() builds layouts from arbitrary fields,
   // the ones a file declares; writers emit defaultLayout().
@@ -160,6 +162,8 @@ class FileProperties {
   /// kSupportedRequiredFeatures. That check runs before any other field is
   /// validated, so such a file never fails as corrupt first.
   static FileProperties deserialize(std::string_view data);
+
+  bool operator==(const FileProperties&) const = default;
 
  private:
   bool compactRowCountEncoding_{false};

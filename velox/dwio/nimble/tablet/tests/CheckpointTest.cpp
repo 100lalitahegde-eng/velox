@@ -207,8 +207,8 @@ TEST(CheckpointTest, rejectsSpillWithoutUncompressedSize) {
       "Checkpoint section is missing an uncompressed size.");
 }
 
-// The checkpoint is read on a resume path where a torn tail is expected, so a
-// truncated buffer has to fail the verifier rather than be walked.
+// Verify a truncated section before walking it, since resume loads the
+// checkpoint before it checks the whole-file checksum.
 TEST(CheckpointTest, rejectsTruncatedBuffer) {
   const auto serialized = serializeCheckpoint(kCheckpointVersion);
   ASSERT_GT(serialized.size(), 4);

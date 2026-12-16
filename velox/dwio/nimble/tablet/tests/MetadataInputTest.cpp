@@ -864,6 +864,38 @@ TEST_P(MetadataInputParamTest, compressedSectionTooSmallThrows) {
   }
 }
 
+TEST_P(MetadataInputParamTest, verifyMetadataChecksZstdSize) {
+  const std::string data(1'000, 'A');
+  auto options = makeOptions(blockCache());
+  options.verifyMetadata = true;
+  {
+    SCOPED_TRACE("intact section");
+    auto [file, sections] =
+        makeFile({{0, data, CompressionType::Zstd}}, 2'000, 1);
+    auto input = MetadataInput::create(file.get(), options);
+    EXPECT_EQ(contents(input->load(sections)), std::vector<std::string>{data});
+  }
+  {
+    SCOPED_TRACE("uncompressed size larger than the frame records");
+    const auto compressed = ZstdCompression::compress(data, pool_.get());
+    ASSERT_TRUE(compressed.has_value());
+    std::string bytes{
+        compressed.value()->as<char>(), compressed.value()->size()};
+    const auto inflatedSize = static_cast<uint32_t>(data.size() + 64);
+    std::memcpy(bytes.data(), &inflatedSize, sizeof(inflatedSize));
+    auto [file, sections] = makeFile({{0, bytes}}, 2'000, 1);
+    const MetadataSection section{
+        0,
+        static_cast<uint32_t>(bytes.size()),
+        CompressionType::Zstd,
+        inflatedSize};
+    auto input = MetadataInput::create(file.get(), options);
+    NIMBLE_ASSERT_FILE_THROW(
+        input->load({&section, 1}),
+        "must have a Zstd frame that records its uncompressed size");
+  }
+}
+
 TEST_P(MetadataInputParamTest, sectionPastEndOfFileThrows) {
   auto [file, sections] = makeFile({}, 100, 1);
   auto input = MetadataInput::create(file.get(), makeOptions(blockCache()));

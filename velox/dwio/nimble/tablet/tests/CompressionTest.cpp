@@ -18,6 +18,8 @@
 
 #include <gtest/gtest.h>
 #include <zstd.h>
+#include <cstring>
+#include <memory>
 
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
@@ -91,6 +93,68 @@ TEST_F(CompressionTest, compressIncompressible) {
 
   auto compressed = nimble::ZstdCompression::compress(data, pool_.get());
   EXPECT_FALSE(compressed.has_value());
+}
+
+TEST_F(CompressionTest, verifySize) {
+  const std::string data(1'000, 'A');
+  const auto compressed = nimble::ZstdCompression::compress(data, pool_.get());
+  ASSERT_TRUE(compressed.has_value());
+  const std::string section{
+      compressed.value()->as<char>(), compressed.value()->size()};
+  nimble::ZstdCompression::verifySize(section);
+
+  // Returns 'frame' after the 4-byte uncompressed size 'size'.
+  const auto withSize = [](uint32_t size, std::string_view frame) {
+    std::string bytes(sizeof(size), '\0');
+    std::memcpy(bytes.data(), &size, sizeof(size));
+    bytes.append(frame);
+    return bytes;
+  };
+  const auto frame = std::string_view{section}.substr(sizeof(uint32_t));
+  const auto dataSize = static_cast<uint32_t>(data.size());
+  {
+    SCOPED_TRACE("larger than the frame records");
+    NIMBLE_ASSERT_FILE_THROW(
+        nimble::ZstdCompression::verifySize(withSize(dataSize + 64, frame)),
+        "must have a Zstd frame that records its uncompressed size");
+  }
+  {
+    SCOPED_TRACE("smaller than the frame records");
+    NIMBLE_ASSERT_FILE_THROW(
+        nimble::ZstdCompression::verifySize(withSize(dataSize - 1, frame)),
+        "must have a Zstd frame that records its uncompressed size");
+  }
+  {
+    SCOPED_TRACE("not a Zstd frame");
+    NIMBLE_ASSERT_FILE_THROW(
+        nimble::ZstdCompression::verifySize(withSize(8, "not zstd")),
+        "must have a Zstd frame that records its uncompressed size");
+  }
+  {
+    SCOPED_TRACE("frame without a recorded size");
+    std::unique_ptr<ZSTD_CCtx, decltype(&ZSTD_freeCCtx)> context{
+        ZSTD_createCCtx(), &ZSTD_freeCCtx};
+    ASSERT_FALSE(ZSTD_isError(
+        ZSTD_CCtx_setParameter(context.get(), ZSTD_c_contentSizeFlag, 0)));
+    std::string unsizedFrame(ZSTD_compressBound(data.size()), '\0');
+    const auto frameSize = ZSTD_compress2(
+        context.get(),
+        unsizedFrame.data(),
+        unsizedFrame.size(),
+        data.data(),
+        data.size());
+    ASSERT_FALSE(ZSTD_isError(frameSize));
+    unsizedFrame.resize(frameSize);
+    NIMBLE_ASSERT_FILE_THROW(
+        nimble::ZstdCompression::verifySize(withSize(dataSize, unsizedFrame)),
+        "must have a Zstd frame that records its uncompressed size");
+  }
+  {
+    SCOPED_TRACE("missing the uncompressed size");
+    NIMBLE_ASSERT_FILE_THROW(
+        nimble::ZstdCompression::verifySize("abc"),
+        "missing its uncompressed size");
+  }
 }
 
 TEST_F(CompressionTest, invalidCompressionLevel) {

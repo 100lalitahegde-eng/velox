@@ -174,6 +174,9 @@ class SchemaNode {
     return attributes_;
   }
 
+  /// Compares the complete serialized node, including stream assignments.
+  bool operator==(const SchemaNode&) const = default;
+
  private:
   Kind kind_;
   offset_size offset_;

@@ -103,6 +103,12 @@ class MetadataInput {
     /// input and every MetadataBuffer it returns, including clones and slices,
     /// since each may pin a cache entry.
     BlockCache* blockCache{nullptr};
+
+    /// When set, checks that the Zstd frame of each compressed section records
+    /// the uncompressed size the section starts with, before decompressing
+    /// it, and reports a mismatch as CORRUPTED_FILE. TabletReader sets it from
+    /// TabletReader::Options::verifyMetadata.
+    bool verifyMetadata{false};
   };
 
   static std::unique_ptr<MetadataInput> create(
@@ -171,6 +177,12 @@ class MetadataInput {
       std::span<const MetadataSection> sections,
       std::span<const uint32_t> sortedIndices,
       std::span<const folly::Range<char*>> destinations) const;
+
+  // With Options::verifyMetadata, checks the uncompressed size that 'data',
+  // compressed with 'compressionType', starts with before it is decompressed.
+  void verifyCompressedSize(
+      std::string_view data,
+      CompressionType compressionType) const;
 
   // Returns 'data', compressed with 'compressionType', decompressed into a new
   // pool buffer.
@@ -244,6 +256,8 @@ class MetadataInput {
   // Passed to every read of 'file_', unless an active
   // velox::ScopedFileIoContext replaces it.
   const velox::FileIoContext fileIoContext_;
+  // Copied from Options::verifyMetadata.
+  const bool verifyMetadata_;
 
  private:
   // A merged read covering the sections at positions [begin, end) of the

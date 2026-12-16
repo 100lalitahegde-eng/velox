@@ -274,6 +274,11 @@ class WriterContext : public FieldWriterContext {
     return stripeIndex_;
   }
 
+  // Continues stripe numbering after the stripes of a resumed file.
+  void restoreStripeIndex(size_t stripeIndex) {
+    stripeIndex_ = stripeIndex;
+  }
+
  private:
   static bool hasStripeDictionaryConfig(const WriterOptions& options) {
     for (const auto& columnDictionary :
@@ -2105,9 +2110,28 @@ std::vector<Writer::DenseIndexWriter> Writer::createDenseIndexWriters(
   return writers;
 }
 
+namespace {
+
+// Returns the file that the public constructor hands to the writer.
+velox::WriteFile& checkedFile(const std::unique_ptr<velox::WriteFile>& file) {
+  NIMBLE_CHECK_NOT_NULL(file);
+  return *file;
+}
+
+} // namespace
+
 Writer::Writer(
     const velox::TypePtr& type,
     std::unique_ptr<velox::WriteFile> file,
+    velox::memory::MemoryPool& pool,
+    WriterOptions options)
+    : Writer{type, checkedFile(file), pool, std::move(options)} {
+  file_ = std::move(file);
+}
+
+Writer::Writer(
+    const velox::TypePtr& type,
+    velox::WriteFile& file,
     velox::memory::MemoryPool& pool,
     WriterOptions options)
     : storedDataType_{storedDataType(type, options)},
@@ -2155,7 +2179,6 @@ Writer::Writer(
               storedDataType_,
               storedInputColumnIndices_,
               std::move(options)))},
-      file_{std::move(file)},
       clusterIndexWriter_{createClusterIndexWriter(
           context_->options(),
           type,
@@ -2170,7 +2193,7 @@ Writer::Writer(
           type,
           &(*context_->bufferMemoryPool()))},
       tabletWriter_{TabletWriter::create(
-          file_.get(),
+          &file,
           *encodingMemoryPool_,
           {.layoutPlanner = std::make_unique<DefaultLayoutPlanner>(
                &context_->schemaBuilder(),
@@ -2226,7 +2249,6 @@ Writer::Writer(
           context_->options().bufferPolicyFactory != nullptr
               ? context_->options().bufferPolicyFactory()
               : nullptr} {
-  NIMBLE_CHECK_NOT_NULL(file_);
   NIMBLE_USER_CHECK(
       !context_->options().enableChunkStats ||
           context_->options().enableChunking,
@@ -2623,9 +2645,7 @@ void Writer::addIndexKey(const velox::VectorPtr& input) {
   }
 }
 
-void Writer::writeProperties(const WriteOptionalSectionFn& writeMetadataFn) {
-  const bool compactRowCountEncoding =
-      context_->options().experimentalCompactRowCountEncoding;
+FileProperties Writer::fileProperties() const {
   bool clusterIndexKeyColumnStorageOmitted{false};
   std::vector<std::string> clusterIndexKeyColumnsWithOmittedStorage;
   if (omitClusterIndexKeyColumnStorage(context_->options())) {
@@ -2637,22 +2657,23 @@ void Writer::writeProperties(const WriteOptionalSectionFn& writeMetadataFn) {
 
   // Read back from the tablet writer rather than from options, so the recorded
   // trailer cannot drift from what was actually written.
-  auto streamTrailerLayout = tabletWriter_->streamTrailerLayout();
+  return FileProperties{
+      context_->options().experimentalCompactRowCountEncoding,
+      clusterIndexKeyColumnStorageOmitted,
+      std::move(clusterIndexKeyColumnsWithOmittedStorage),
+      tabletWriter_->streamTrailerLayout(),
+      hasTopLevelNulls_};
+}
 
-  if (!compactRowCountEncoding && !clusterIndexKeyColumnStorageOmitted &&
-      streamTrailerLayout.empty() && !hasTopLevelNulls_) {
+void Writer::writeProperties(const WriteOptionalSectionFn& writeMetadataFn) {
+  const auto properties = fileProperties();
+  if (!properties.compactRowCountEncoding() &&
+      !properties.clusterIndexKeyColumnStorageOmitted() &&
+      properties.streamTrailerLayout().empty() &&
+      !properties.hasTopLevelNulls()) {
     return;
   }
-
-  const auto serialized =
-      FileProperties{
-          compactRowCountEncoding,
-          clusterIndexKeyColumnStorageOmitted,
-          std::move(clusterIndexKeyColumnsWithOmittedStorage),
-          std::move(streamTrailerLayout),
-          hasTopLevelNulls_}
-          .serialize();
-  writeMetadataFn(std::string(kPropertiesSection), serialized);
+  writeMetadataFn(std::string(kPropertiesSection), properties.serialize());
 }
 
 void Writer::writeIndexes(
@@ -2739,10 +2760,11 @@ std::unique_ptr<velox::dwio::common::FileMetadata> Writer::close() {
     const auto nextStreamOffset = context_->schemaBuilder().nodeCount();
     rootWriter_->close();
 
-    // Save the checksum state before the first tail section, so that a later
-    // writer can continue the checksum by hashing only the tail. Flush the open
-    // stripe group first, so that the state covers every stripe and stripe
-    // group, and the tail holds only the sections written below.
+    // Save the checksum state before the first tail section. Resume restores
+    // it and hashes the whole tail, so every section it reads is checked
+    // wherever it lies in the tail. Flush the open stripe group first, so that
+    // the tail holds only sections the resumed file drops, and the bytes it
+    // keeps form one run before them.
     std::string checksumState;
     if (suspending_) {
       tabletWriter_->flushStripeGroup();
@@ -2808,10 +2830,7 @@ void Writer::abort() {
   setState(State::kAborted);
 }
 
-namespace {
-
-// Rejects writer features whose state cannot yet cross a suspend boundary.
-void checkSuspendSupported(const WriterOptions& options) {
+void Writer::checkSuspendSupported(const WriterOptions& options) {
   // Pairs each feature that cannot cross a suspend yet with whether 'options'
   // enables it.
   const std::pair<std::string_view, bool> unsupportedFeatures[] = {
@@ -2821,6 +2840,10 @@ void checkSuspendSupported(const WriterOptions& options) {
       {"dense indexes", !options.denseIndexConfigs.empty()},
       {"vector indexes", !options.vectorIndexConfigs.empty()},
       {"chunk statistics", options.enableChunkStats},
+
+      // resume() checks the caller's options, which may still hold this alias
+      // of chunk statistics that the writer converts when it is built.
+      {"enableChunkIndex", options.enableChunkIndex},
       {"column statistics", options.enableStatsCollection},
   };
   for (const auto& [feature, enabled] : unsupportedFeatures) {
@@ -2830,8 +2853,6 @@ void checkSuspendSupported(const WriterOptions& options) {
     }
   }
 }
-
-} // namespace
 
 void Writer::suspend() {
   checkRunning();
@@ -2843,12 +2864,35 @@ void Writer::suspend() {
   close();
 }
 
-std::unique_ptr<Writer> Writer::resume(
-    const velox::TypePtr& /* type */,
-    std::string_view /* path */,
-    velox::memory::MemoryPool& /* pool */,
-    const WriterOptions& /* options */) {
-  NIMBLE_NOT_IMPLEMENTED("Nimble writer resume is not implemented yet.");
+void Writer::restore(
+    const Type& fileSchema,
+    const Checkpoint& checkpoint,
+    const FileProperties& properties,
+    TabletWriter::ResumeState state,
+    uint64_t fileSize) {
+  static_assert(
+      FileProperties::kSupportedRequiredFeatures.empty(),
+      "Writer::restore must carry required features into the final file properties");
+  NIMBLE_USER_CHECK_EQ(
+      context_->schemaBuilder().nodeCount(),
+      checkpoint.nextStreamOffset(),
+      "'type' or 'options' allocate a different number of streams than the suspended file");
+  NIMBLE_USER_CHECK(
+      context_->schemaBuilder().schemaNodes() == schemaNodes(fileSchema),
+      "'type' or 'options' lay out streams differently than the suspended file");
+  hasTopLevelNulls_ = properties.hasTopLevelNulls();
+  NIMBLE_USER_CHECK(
+      fileProperties() == properties,
+      "'options' must produce the suspended file's properties, such as its compact row count encoding and stream trailer layout");
+
+  const auto stripeCount = state.stripeRowCounts.size();
+  const auto rowCount = std::accumulate(
+      state.stripeRowCounts.begin(), state.stripeRowCounts.end(), uint64_t{0});
+  tabletWriter_->restore(std::move(state));
+  context_->updateRowsInFile(rowCount);
+  context_->restoreStripeIndex(stripeCount);
+  context_->setBytesWritten(fileSize);
+  reportedBytesWritten_ = fileSize;
 }
 
 void Writer::flush() {

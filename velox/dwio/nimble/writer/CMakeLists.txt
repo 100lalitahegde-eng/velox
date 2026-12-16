@@ -68,6 +68,11 @@ target_link_libraries(
   Folly::folly
 )
 
+# Defines Writer::resume() apart from nimble_writer so that writers that never
+# resume do not link the tablet reader.
+add_library(nimble_writer_resume WriterResume.cpp)
+target_link_libraries(nimble_writer_resume nimble_writer nimble_tablet_reader nimble_common Folly::folly)
+
 # Moved from velox/CMakeLists.txt when the nimble/velox/ folder was flattened.
 
 add_library(nimble_velox_stream_data StreamData.cpp StreamData.h)

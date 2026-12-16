@@ -91,4 +91,19 @@ void ZstdCompression::uncompress(
       ZSTD_getErrorName(ret));
 }
 
+void ZstdCompression::verifySize(std::string_view source) {
+  NIMBLE_CHECK_FILE_GE(
+      source.size(),
+      sizeof(uint32_t),
+      "Compressed metadata is missing its uncompressed size");
+  auto pos = source.data();
+  const uint32_t uncompressedSize = encoding::readUint32(pos);
+  const uint64_t frameContentSize =
+      ZSTD_getFrameContentSize(pos, source.size() - sizeof(uint32_t));
+  NIMBLE_CHECK_FILE_EQ(
+      frameContentSize,
+      uint64_t{uncompressedSize},
+      "Compressed metadata must have a Zstd frame that records its uncompressed size");
+}
+
 } // namespace facebook::nimble

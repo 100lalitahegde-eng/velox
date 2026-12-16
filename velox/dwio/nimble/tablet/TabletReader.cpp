@@ -24,7 +24,9 @@
 #include "velox/dwio/nimble/index/VectorIndex.h"
 #include "velox/dwio/nimble/tablet/BlockCache.h"
 #include "velox/dwio/nimble/tablet/ChunkStatsGenerated.h"
+#include "velox/dwio/nimble/tablet/Compression.h"
 #include "velox/dwio/nimble/tablet/Constants.h"
+#include "velox/dwio/nimble/tablet/FilePropertiesGenerated.h"
 #include "velox/dwio/nimble/tablet/FooterGenerated.h"
 #include "velox/dwio/nimble/tablet/IndexGenerated.h"
 #include "velox/dwio/nimble/tablet/SharedDictionaryReader.h"
@@ -44,13 +46,28 @@ namespace facebook::nimble {
 
 namespace {
 
+// Decompresses 'data' like MetadataBuffer::decompress(). With
+// 'verifyMetadata', first checks that a Zstd frame records the uncompressed
+// size that 'data' starts with.
+velox::BufferPtr decompressMetadata(
+    std::string_view data,
+    CompressionType compressionType,
+    velox::memory::MemoryPool* pool,
+    bool verifyMetadata) {
+  if (verifyMetadata && compressionType == CompressionType::Zstd) {
+    ZstdCompression::verifySize(data);
+  }
+  return MetadataBuffer::decompress(data, compressionType, pool);
+}
+
 // Tries to create a MetadataBuffer from the speculative read buffer if the
 // metadata section fits within it. Returns nullptr if not covered.
 std::unique_ptr<MetadataBuffer> tryExtractFromBuffer(
     std::string_view footerBuf,
     uint64_t footerOffset,
     const MetadataSection& section,
-    velox::memory::MemoryPool* pool) {
+    velox::memory::MemoryPool* pool,
+    bool verifyMetadata) {
   if (footerBuf.empty() || section.offset() < footerOffset) {
     return nullptr;
   }
@@ -59,11 +76,11 @@ std::unique_ptr<MetadataBuffer> tryExtractFromBuffer(
       bufOffset + section.size(),
       footerBuf.size(),
       "Metadata section exceeds speculative read buffer");
-  return std::make_unique<MetadataBuffer>(toPinnedBuffer(
-      MetadataBuffer::decompress(
-          footerBuf.substr(bufOffset, section.size()),
-          section.compressionType(),
-          pool)));
+  return std::make_unique<MetadataBuffer>(toPinnedBuffer(decompressMetadata(
+      footerBuf.substr(bufOffset, section.size()),
+      section.compressionType(),
+      pool,
+      verifyMetadata)));
 }
 
 // Ensures the buffer has at least the requested capacity.
@@ -166,6 +183,15 @@ inline const serialization::Stripes* stripesRoot(
   return asFlatBuffersRoot<serialization::Stripes>(stripes.content());
 }
 
+// Checks that 'content' holds a well-formed FlatBuffer of type T, so walking
+// it cannot read past its end. 'name' names the section in the error.
+template <typename T>
+void verifyFlatBuffer(std::string_view content, std::string_view name) {
+  flatbuffers::Verifier verifier{
+      reinterpret_cast<const uint8_t*>(content.data()), content.size()};
+  NIMBLE_CHECK_FILE(verifier.VerifyBuffer<T>(nullptr), "Corrupt {}.", name);
+}
+
 inline void validateOptionalSections(
     const serialization::OptionalMetadataSections* sections) {
   NIMBLE_CHECK_NOT_NULL(sections, "Optional sections is null.");
@@ -239,6 +265,7 @@ TabletReader::TabletReader(
       clusterIndexName_{options.clusterIndexName},
       loadChunkStats_{options.loadChunkStats},
       loadDenseIndexes_{options.loadDenseIndexes},
+      verifyMetadata_{options.verifyMetadata},
       stripeGroupEncodingViewDeduplicationEnabled_{
           options.stripeGroupEncodingViewDeduplicationEnabled},
       ioOptions_{[&]() {
@@ -287,7 +314,8 @@ TabletReader::TabletReader(
             .maxCoalesceBytes = ioOptions_.maxCoalesceBytes(),
             .executor = ioOptions_.ioExecutor().get(),
             .fileHandle = options.fileHandle,
-            .fileIoContext = fileIoContext_};
+            .fileIoContext = fileIoContext_,
+            .verifyMetadata = options.verifyMetadata};
 
         // cacheMetadata takes effect only with blockCache.
         if (options.cacheMetadata) {
@@ -370,6 +398,9 @@ void TabletReader::init(const Options& options) {
 
   loadFooter(options.maxFooterIoBytes, footerBuf, footerIoSize, footerOffset);
   NIMBLE_CHECK_NOT_NULL(footer_);
+  if (verifyMetadata_) {
+    verifyFlatBuffer<serialization::Footer>(footer_->content(), "footer");
+  }
 
   const auto footerView = footerBuf != nullptr
       ? std::string_view{footerBuf->as<char>(), footerBuf->size()}
@@ -422,6 +453,9 @@ void TabletReader::loadFooter(
         std::string_view{
             footerBuf->as<char>() + footerIoSize - Postscript::kSize,
             Postscript::kSize});
+    if (verifyMetadata_) {
+      verifyFooterSize();
+    }
 
     // If the speculative read didn't cover the full footer, re-read.
     const uint64_t requiredSize = ps_.footerSize() + Postscript::kSize;
@@ -440,12 +474,13 @@ void TabletReader::loadFooter(
 
     const uint64_t footerBufOffset =
         footerIoSize - Postscript::kSize - ps_.footerSize();
-    footer_ = std::make_unique<MetadataBuffer>(toPinnedBuffer(
-        MetadataBuffer::decompress(
+    footer_ =
+        std::make_unique<MetadataBuffer>(toPinnedBuffer(decompressMetadata(
             std::string_view{
                 footerBuf->as<char>() + footerBufOffset, ps_.footerSize()},
             ps_.footerCompressionType(),
-            pool_)));
+            pool_,
+            verifyMetadata_)));
   } else {
     // Adaptive mode: read PS first, then footer.
     ensureBuffer(footerBuf, Postscript::kSize, pool_);
@@ -455,6 +490,9 @@ void TabletReader::loadFooter(
         footerBuf->asMutable<char>());
     ps_ = Postscript::parse(
         std::string_view{footerBuf->as<char>(), Postscript::kSize});
+    if (verifyMetadata_) {
+      verifyFooterSize();
+    }
 
     footerIoSize = ps_.footerSize() + Postscript::kSize;
     footerOffset = fileSize_ - footerIoSize;
@@ -462,10 +500,21 @@ void TabletReader::loadFooter(
     ensureBuffer(footerBuf, ps_.footerSize(), pool_);
     metadataInput_->readRaw(
         footerOffset, ps_.footerSize(), footerBuf->asMutable<char>());
+    if (verifyMetadata_ &&
+        ps_.footerCompressionType() == CompressionType::Zstd) {
+      ZstdCompression::verifySize({footerBuf->as<char>(), ps_.footerSize()});
+    }
     footer_ = std::make_unique<MetadataBuffer>(toPinnedBuffer(
         MetadataBuffer::decompress(
             std::move(footerBuf), ps_.footerCompressionType(), pool_)));
   }
+}
+
+void TabletReader::verifyFooterSize() const {
+  NIMBLE_CHECK_FILE_LE(
+      ps_.footerSize(),
+      fileSize_ - Postscript::kSize,
+      "Footer size exceeds file size.");
 }
 
 bool TabletReader::loadFooterFromCache() {
@@ -504,6 +553,9 @@ bool TabletReader::loadFooterFromCache() {
 bool TabletReader::initFromCache(const Options& options) {
   if (!loadFooterFromCache()) {
     return false;
+  }
+  if (verifyMetadata_) {
+    verifyFlatBuffer<serialization::Footer>(footer_->content(), "footer");
   }
   initOptionalSections();
 
@@ -549,8 +601,8 @@ void TabletReader::cacheMetadata(
     if (section.compressionType() == CompressionType::Uncompressed) {
       metadataInput_->cacheMetadata(section.offset(), {&range, 1});
     } else {
-      auto decompressed =
-          MetadataBuffer::decompress(range, section.compressionType(), pool_);
+      auto decompressed = decompressMetadata(
+          range, section.compressionType(), pool_, verifyMetadata_);
       std::string_view view{decompressed->as<char>(), decompressed->size()};
       metadataInput_->cacheMetadata(section.offset(), {&view, 1});
     }
@@ -653,7 +705,7 @@ void TabletReader::loadStripes(
       : std::string_view{};
   const auto stripesMetadataSection = toMetadataSection(stripesSection);
   auto fromBuf = tryExtractFromBuffer(
-      footerView, footerOffset, stripesMetadataSection, pool_);
+      footerView, footerOffset, stripesMetadataSection, pool_, verifyMetadata_);
   if (fromBuf != nullptr) {
     stripes_ = std::move(fromBuf);
   } else {
@@ -671,7 +723,8 @@ void TabletReader::collectStripesSection(
     return;
   }
   const auto section = toMetadataSection(stripesSection);
-  auto fromBuf = tryExtractFromBuffer(footerBuf, footerOffset, section, pool_);
+  auto fromBuf = tryExtractFromBuffer(
+      footerBuf, footerOffset, section, pool_, verifyMetadata_);
   if (fromBuf != nullptr) {
     stripes_ = std::move(fromBuf);
   } else {
@@ -691,8 +744,8 @@ void TabletReader::collectOptionalSections(
     if (it == optionalSections_.end()) {
       continue;
     }
-    auto fromBuf =
-        tryExtractFromBuffer(footerBuf, footerOffset, it->second, pool_);
+    auto fromBuf = tryExtractFromBuffer(
+        footerBuf, footerOffset, it->second, pool_, verifyMetadata_);
     if (fromBuf != nullptr) {
       optionalSectionCache->insert({name, std::move(fromBuf)});
     } else {
@@ -737,6 +790,10 @@ void TabletReader::initStripes(
     return;
   }
 
+  if (verifyMetadata_) {
+    verifyFlatBuffer<serialization::Stripes>(
+        stripes_->content(), "stripes section");
+  }
   const auto* stripes = stripesRoot(*stripes_);
 
   stripeCount_ = stripes->row_counts()->size();
@@ -791,7 +848,8 @@ void TabletReader::initStripes(
         footerBuf,
         footerOffset,
         toMetadataSection(stripeGroups->Get(0)),
-        pool_);
+        pool_,
+        verifyMetadata_);
     if (metadataBuffer != nullptr) {
       stripeGroupCache_.pin(
           0,
@@ -839,6 +897,10 @@ void TabletReader::initProperties() {
     return;
   }
 
+  if (verifyMetadata_) {
+    verifyFlatBuffer<serialization::FileProperties>(
+        section->content(), "file properties");
+  }
   properties_ = FileProperties::deserialize(section->content());
 }
 
@@ -1622,8 +1684,8 @@ void TabletReader::initChunkStats(
   if (chunkStats_ != nullptr && chunkStats_->numGroups() == 1) {
     const auto& groupMetadata = chunkStats_->groupMetadata(0);
     if (groupMetadata.size() > 0) {
-      auto metadataBuffer =
-          tryExtractFromBuffer(footerBuf, footerOffset, groupMetadata, pool_);
+      auto metadataBuffer = tryExtractFromBuffer(
+          footerBuf, footerOffset, groupMetadata, pool_, verifyMetadata_);
       if (metadataBuffer != nullptr) {
         chunkStatsCache_.pin(
             0,

@@ -1030,6 +1030,108 @@ std::string writeOneStreamStripes(
 
 } // namespace
 
+TEST_P(TabletTest, verifyMetadataRejectsBadMetadata) {
+  // Uncompressed metadata, so that its bytes can be changed in place.
+  const auto file = writeOneStreamStripes(
+      *pool_,
+      /*numStripes=*/2,
+      /*metadataFlushThreshold=*/1,
+      kNoMetadataCompression);
+  nimble::TabletReader::Options options;
+  options.verifyMetadata = true;
+  const auto tablet = createTabletReader(file, options);
+  EXPECT_EQ(tablet->stripeCount(), 2);
+
+  // Sets the root offset of the FlatBuffer at 'offset' past the end of 'file'.
+  const auto withBadRoot = [&](uint64_t offset) {
+    auto bytes = file;
+    const uint32_t badRootOffset{0xFFFF'FFF0};
+    std::memcpy(bytes.data() + offset, &badRootOffset, sizeof(badRootOffset));
+    return bytes;
+  };
+  {
+    SCOPED_TRACE("footer");
+    NIMBLE_ASSERT_FILE_THROW(
+        createTabletReader(
+            withBadRoot(file.size() - kPostscriptSize - tablet->footerSize()),
+            options),
+        "Corrupt footer");
+  }
+  {
+    SCOPED_TRACE("stripes section");
+    const auto stripes = tablet->stripesMetadata();
+    ASSERT_TRUE(stripes.has_value());
+    NIMBLE_ASSERT_FILE_THROW(
+        createTabletReader(withBadRoot(stripes->offset()), options),
+        "Corrupt stripes section");
+  }
+  {
+    SCOPED_TRACE("footer size past the file");
+    auto bytes = file;
+    const auto footerSize = static_cast<uint32_t>(file.size());
+    std::memcpy(
+        bytes.data() + file.size() - kPostscriptSize,
+        &footerSize,
+        sizeof(footerSize));
+    NIMBLE_ASSERT_FILE_THROW(
+        createTabletReader(bytes, options), "Footer size exceeds file size");
+  }
+  {
+    SCOPED_TRACE("file properties");
+    std::string withProperties;
+    velox::InMemoryWriteFile writeFile(&withProperties);
+    auto writer = nimble::TabletWriter::create(
+        &writeFile,
+        *pool_,
+        {.metadataCompressionThreshold = kNoMetadataCompression});
+    writer->writeOptionalSection(
+        std::string(nimble::kPropertiesSection), std::string(8, '\xff'));
+    writer->close();
+    writeFile.close();
+    NIMBLE_ASSERT_FILE_THROW(
+        createTabletReader(withProperties, options), "Corrupt file properties");
+  }
+  {
+    SCOPED_TRACE("Zstd uncompressed sizes");
+
+    // Compress every metadata section that shrinks. Enough stripes make the
+    // footer and the stripes section shrink.
+    const auto compressedFile = writeOneStreamStripes(
+        *pool_,
+        /*numStripes=*/50,
+        /*metadataFlushThreshold=*/1,
+        /*metadataCompressionThreshold=*/0);
+    const auto compressedTablet = createTabletReader(compressedFile, options);
+    ASSERT_EQ(
+        compressedFile.at(compressedFile.size() - kPostscriptSize + 4),
+        static_cast<char>(nimble::CompressionType::Zstd));
+    const auto stripes = compressedTablet->stripesMetadata();
+    ASSERT_TRUE(stripes.has_value());
+    ASSERT_EQ(stripes->compressionType(), nimble::CompressionType::Zstd);
+
+    // Raises by 64 the uncompressed size that the compressed section at
+    // 'offset' starts with.
+    const auto withLargerSize = [&](uint64_t offset) {
+      auto bytes = compressedFile;
+      uint32_t size{0};
+      std::memcpy(&size, bytes.data() + offset, sizeof(size));
+      size += 64;
+      std::memcpy(bytes.data() + offset, &size, sizeof(size));
+      return bytes;
+    };
+    NIMBLE_ASSERT_FILE_THROW(
+        createTabletReader(
+            withLargerSize(
+                compressedFile.size() - kPostscriptSize -
+                compressedTablet->footerSize()),
+            options),
+        "must have a Zstd frame that records its uncompressed size");
+    NIMBLE_ASSERT_FILE_THROW(
+        createTabletReader(withLargerSize(stripes->offset()), options),
+        "must have a Zstd frame that records its uncompressed size");
+  }
+}
+
 TEST_P(TabletTest, sparseStripeIdentifiers) {
   constexpr uint32_t kNumStripes{6};
 
