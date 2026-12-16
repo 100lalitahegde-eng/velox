@@ -29,6 +29,7 @@
 #include "velox/common/io/Options.h"
 #include "velox/dwio/common/MetricsLog.h"
 #include "velox/dwio/common/Options.h"
+#include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/common/Types.h"
 #include "velox/dwio/nimble/common/Vector.h"
 #include "velox/dwio/nimble/encodings/views/EncodingView.h"
@@ -278,6 +279,15 @@ class TabletReader {
       velox::ReadFile* readFile,
       uint64_t chunkSize = 256 * 1024 * 1024);
 
+  /// Feeds bytes [0, length) of 'readFile' to 'checksum', reading up to
+  /// 'chunkSize' bytes at a time.
+  static void updateChecksum(
+      MemoryPool& pool,
+      velox::ReadFile* readFile,
+      uint64_t length,
+      Checksum& checksum,
+      uint64_t chunkSize);
+
   static std::shared_ptr<TabletReader> create(
       std::shared_ptr<velox::ReadFile> readFile,
       MemoryPool* pool,
@@ -307,6 +317,9 @@ class TabletReader {
   std::optional<MetadataSection> stripesMetadata() const;
 
   std::vector<MetadataSection> stripeGroupsMetadata() const;
+
+  /// Returns the index of the stripe group that holds stripe 'stripeIndex'.
+  uint32_t stripeGroupIndex(uint32_t stripeIndex) const;
 
   const std::unordered_map<std::string, MetadataSection>& optionalSections()
       const {
@@ -630,8 +643,6 @@ class TabletReader {
 
   // Stripe groups.
   //
-  uint32_t stripeGroupIndex(uint32_t stripeIndex) const;
-
   std::shared_ptr<StripeGroup> stripeGroup(uint32_t stripeGroupIndex) const;
 
   // Returns the metadata of each stripe of stripe group 'stripeGroupIndex',

@@ -49,7 +49,7 @@ class LayoutPlanner {
 constexpr uint32_t kMetadataFlushThreshold = 8 * 1024 * 1024; // 8MB
 constexpr uint32_t kMetadataCompressionThreshold = 64 * 1024; // 64kB
 
-/// Writes a new nimble file.
+/// Writes stripes and footer metadata into a Nimble file.
 class TabletWriter {
  public:
   /// Called AFTER stripe group and chunk stats metadata are written.
@@ -135,10 +135,39 @@ class TabletWriter {
     uint64_t duplicateStreamBytes{0};
   };
 
+  /// Describes the completed stripe groups of an existing tablet.
+  struct ResumeState {
+    /// Records the number of rows in each existing stripe.
+    std::vector<uint32_t> stripeRowCounts;
+
+    /// Records each stripe's absolute byte offset in the existing file.
+    std::vector<uint64_t> stripeOffsets;
+
+    /// Records each stripe's physical byte span, including stream trailers.
+    std::vector<uint32_t> stripeSizes;
+
+    /// Maps each stripe to its completed stripe group.
+    std::vector<uint32_t> stripeGroupIndices;
+
+    /// Locates the completed stripe groups without copying their metadata.
+    std::vector<MetadataSection> stripeGroups;
+
+    /// Holds Checksum::saveState() of a checksum already fed every byte of the
+    /// existing file.
+    std::string checksumState;
+  };
+
   static std::unique_ptr<TabletWriter> create(
       velox::WriteFile* file,
       velox::memory::MemoryPool& pool,
       TabletWriter::Options options);
+
+  /// Continues a tablet whose stripes 'state' describes. Call before any other
+  /// write. Its stripes and stripe groups must lie inside the bytes its
+  /// checksum state covers. By the time close() runs, the checksum must cover
+  /// every byte of the file, so the caller must drop any bytes past the ones
+  /// it covers before writing. close() checks this.
+  void restore(ResumeState state);
 
   // Writes out the footer. Remember that the underlying file is not readable
   // until the write file itself is closed.
@@ -335,6 +364,9 @@ class TabletWriter {
 
   // Current stripe group index.
   uint32_t stripeGroupIndex_{0};
+  // Whether restore() continued an existing tablet, whose checksum close()
+  // must then find covering the whole file.
+  bool restored_{false};
   // Stripe groups
   std::vector<MetadataSection> stripeGroups_;
   // Optional sections

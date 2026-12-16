@@ -897,20 +897,36 @@ uint64_t TabletReader::calculateChecksum(
       postscript.data() + kPostscriptChecksumedSize);
 
   const auto checksum = ChecksumFactory::create(checksumType);
+  updateChecksum(
+      pool,
+      readFile,
+      readFile->size() - Postscript::kSize + kPostscriptChecksumedSize,
+      *checksum,
+      chunkSize);
+  return checksum->getChecksum64();
+}
+
+void TabletReader::updateChecksum(
+    velox::memory::MemoryPool& pool,
+    velox::ReadFile* readFile,
+    uint64_t length,
+    Checksum& checksum,
+    uint64_t chunkSize) {
+  NIMBLE_CHECK_GT(chunkSize, 0, "Checksum read chunk size must be positive.");
+  NIMBLE_CHECK_LE(
+      length, readFile->size(), "Checksum length exceeds the file size.");
   Vector<char> buffer(&pool);
-  uint64_t sizeToRead =
-      readFile->size() - Postscript::kSize + kPostscriptChecksumedSize;
+  uint64_t sizeToRead = length;
   uint64_t offset{0};
   while (sizeToRead > 0) {
     const auto sizeOneRead = std::min(chunkSize, sizeToRead);
     buffer.resize(sizeOneRead);
     const std::string_view bufferRead =
         readFile->pread(offset, sizeOneRead, buffer.data());
-    checksum->update(bufferRead);
+    checksum.update(bufferRead);
     sizeToRead -= sizeOneRead;
     offset += sizeOneRead;
   }
-  return checksum->getChecksum64();
 }
 
 namespace {

@@ -41,6 +41,82 @@ std::unique_ptr<TabletWriter> TabletWriter::create(
       new TabletWriter(file, pool, std::move(options)));
 }
 
+void TabletWriter::restore(ResumeState state) {
+  checkNotClosed();
+  NIMBLE_CHECK(stripeOffsets_.empty(), "Cannot restore after writing stripes.");
+  NIMBLE_CHECK(
+      optionalSections_.empty(),
+      "Cannot restore after writing optional sections.");
+  if (options_.enableChunkStats) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Continuing a tablet with chunk statistics is not supported yet.");
+  }
+
+  // The callback writes per-group index partitions, and restored groups would
+  // have none.
+  if (options_.stripeGroupFlushCallback != nullptr) {
+    NIMBLE_NOT_IMPLEMENTED(
+        "Continuing a tablet with a stripe group flush callback is not supported yet.");
+  }
+
+  const auto stripeCount = state.stripeRowCounts.size();
+  NIMBLE_CHECK_EQ(
+      state.stripeOffsets.size(), stripeCount, "Stripe offset count mismatch.");
+  NIMBLE_CHECK_EQ(
+      state.stripeSizes.size(), stripeCount, "Stripe size count mismatch.");
+  NIMBLE_CHECK_EQ(
+      state.stripeGroupIndices.size(),
+      stripeCount,
+      "Stripe group index count mismatch.");
+
+  // New stripes go into stripe group stripeGroups.size(), so the existing
+  // stripes must end in the group just before it. Otherwise the first new
+  // group would reuse an existing group's index or skip one. TabletReader
+  // checks the rest of the numbering when it opens a file.
+  const size_t numStripeGroups =
+      stripeCount == 0 ? 0 : size_t{state.stripeGroupIndices.back()} + 1;
+  NIMBLE_CHECK_FILE_EQ(
+      state.stripeGroups.size(),
+      numStripeGroups,
+      "Unexpected stripe group count.");
+
+  // The restored checksum covers the existing bytes, and new stripes go after
+  // them. A stripe or stripe group that ends past those bytes cannot be read
+  // now, but would read the new bytes once the writer appends.
+  checksum_->restoreState(state.checksumState);
+  const auto existingSize = checksum_->numHashedBytes();
+  for (size_t stripe = 0; stripe < stripeCount; ++stripe) {
+    const auto offset = state.stripeOffsets[stripe];
+    NIMBLE_CHECK_FILE_LE(
+        offset, existingSize, "Stripe offset exceeds file size.");
+    NIMBLE_CHECK_FILE_LE(
+        state.stripeSizes[stripe],
+        existingSize - offset,
+        "Stripe end exceeds file size.");
+  }
+  for (const auto& group : state.stripeGroups) {
+    NIMBLE_CHECK_FILE_LE(
+        group.offset(), existingSize, "Stripe group offset exceeds file size.");
+    NIMBLE_CHECK_FILE_LE(
+        group.size(),
+        existingSize - group.offset(),
+        "Stripe group end exceeds file size.");
+
+    // close() writes each stripe group's uncompressed size into the footer.
+    NIMBLE_CHECK_FILE(
+        group.uncompressedSize().has_value(),
+        "Stripe group uncompressed size is missing.");
+  }
+
+  stripeRowCounts_ = std::move(state.stripeRowCounts);
+  stripeOffsets_ = std::move(state.stripeOffsets);
+  stripeSizes_ = std::move(state.stripeSizes);
+  stripeGroupIndices_ = std::move(state.stripeGroupIndices);
+  stripeGroups_ = std::move(state.stripeGroups);
+  stripeGroupIndex_ = static_cast<uint32_t>(stripeGroups_.size());
+  restored_ = true;
+}
+
 TabletWriter::TabletWriter(
     velox::WriteFile* file,
     velox::memory::MemoryPool& pool,
@@ -208,6 +284,15 @@ struct StreamEqual {
 
 void TabletWriter::close() {
   checkNotClosed();
+
+  // Bytes the restored checksum never hashed, such as a torn stripe left past
+  // the restored state, would make the postscript checksum wrong.
+  if (restored_) {
+    NIMBLE_CHECK_EQ(
+        checksum_->numHashedBytes(),
+        file_->size(),
+        "A restored checksum must cover every byte of the file");
+  }
   const auto stripeCount = stripeOffsets_.size();
   NIMBLE_CHECK(
       stripeCount == stripeSizes_.size() &&

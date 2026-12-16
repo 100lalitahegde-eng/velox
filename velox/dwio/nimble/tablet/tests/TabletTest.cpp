@@ -335,6 +335,27 @@ class TabletTest : public ::testing::TestWithParam<BufferedInputMode> {
         std::move(options));
   }
 
+  // Reconstructs the completed tablet state with a checksum covering its
+  // entire file, including the postscript bytes excluded at the previous close.
+  nimble::TabletWriter::ResumeState createResumeState(
+      const nimble::TabletReader& tablet,
+      velox::ReadFile& readFile) {
+    nimble::TabletWriter::ResumeState state;
+    for (uint32_t stripe = 0; stripe < tablet.stripeCount(); ++stripe) {
+      state.stripeRowCounts.push_back(tablet.stripeRowCount(stripe));
+      state.stripeOffsets.push_back(tablet.stripeOffset(stripe));
+      state.stripeSizes.push_back(tablet.stripeSize(stripe));
+      state.stripeGroupIndices.push_back(tablet.stripeGroupIndex(stripe));
+    }
+    state.stripeGroups = tablet.stripeGroupsMetadata();
+    const auto checksum =
+        nimble::ChecksumFactory::create(tablet.checksumType());
+    nimble::TabletReader::updateChecksum(
+        *pool_, &readFile, readFile.size(), *checksum, /*chunkSize=*/17);
+    state.checksumState = checksum->saveState();
+    return state;
+  }
+
   std::shared_ptr<velox::io::IoStatistics> dataIoStats_{
       std::make_shared<velox::io::IoStatistics>()};
   std::shared_ptr<velox::io::IoStatistics> metadataIoStats_{
@@ -1359,6 +1380,405 @@ TEST_P(TabletTest, stripeMetadata) {
       EXPECT_EQ(metadata.streams[0].size, 0);
     }
   }
+}
+
+TEST_P(TabletTest, restoreContinuesTablet) {
+  constexpr uint32_t kExistingStripeCount{5};
+  std::mt19937 random{0};
+  nimble::Buffer buffer{*pool_};
+  const auto stripesData = createStripesData(
+      random,
+      {
+          {.rowCount = 20, .streamOffsets = {0, 2}},
+          {.rowCount = 30, .streamOffsets = {0}},
+          {.rowCount = 40, .streamOffsets = {2}},
+          {.rowCount = 50, .streamOffsets = {0, 2}},
+          {.rowCount = 60, .streamOffsets = {2}},
+          {.rowCount = 70, .streamOffsets = {1, 3}},
+          {.rowCount = 80, .streamOffsets = {3}},
+          {.rowCount = 90, .streamOffsets = {1}},
+      },
+      buffer);
+
+  for (const uint32_t metadataFlushThreshold : {1, 100}) {
+    SCOPED_TRACE(metadataFlushThreshold);
+    std::string file;
+    velox::InMemoryWriteFile writeFile{&file};
+    nimble::TabletWriter::Options options;
+    options.metadataFlushThreshold = metadataFlushThreshold;
+    options.metadataCompressionThreshold = 0;
+    auto writer =
+        nimble::TabletWriter::create(&writeFile, *pool_, std::move(options));
+    for (uint32_t stripe = 0; stripe < kExistingStripeCount; ++stripe) {
+      writer->writeStripe(
+          stripesData[stripe].rowCount, stripesData[stripe].streams);
+    }
+    writer->close();
+    writeFile.close();
+
+    auto initialReadFile =
+        std::make_shared<velox::InMemoryReadFile>(std::string{file});
+    const auto initialTablet = nimble::TabletReader::create(
+        initialReadFile,
+        pool_.get(),
+        nimble::test::makeTestTabletOptions(pool_.get()));
+    auto state = createResumeState(*initialTablet, *initialReadFile);
+    ASSERT_GT(state.stripeGroups.size(), 1);
+    const auto existingOffsets = state.stripeOffsets;
+    const auto existingSizes = state.stripeSizes;
+    const auto existingGroupCount = state.stripeGroups.size();
+
+    velox::InMemoryWriteFile appendFile{&file};
+    nimble::TabletWriter::Options resumedOptions;
+    resumedOptions.metadataFlushThreshold = metadataFlushThreshold;
+    resumedOptions.stripeGroupEncodingLayout =
+        nimble::StripeGroup::EncodingLayout::kStreamMajor;
+    auto resumedWriter = nimble::TabletWriter::create(
+        &appendFile, *pool_, std::move(resumedOptions));
+    resumedWriter->restore(std::move(state));
+    for (uint32_t stripe = kExistingStripeCount; stripe < stripesData.size();
+         ++stripe) {
+      resumedWriter->writeStripe(
+          stripesData[stripe].rowCount, stripesData[stripe].streams);
+    }
+    resumedWriter->close();
+    appendFile.close();
+
+    const auto tablet = createTabletReader(file);
+    ASSERT_EQ(tablet->stripeCount(), stripesData.size());
+    EXPECT_EQ(tablet->tabletRowCount(), 440);
+    EXPECT_GT(tablet->stripeGroupsMetadata().size(), existingGroupCount);
+    std::vector<uint32_t> allStripes(tablet->stripeCount());
+    std::iota(allStripes.begin(), allStripes.end(), 0);
+    const auto descriptors = tablet->stripeGroupDescriptors(allStripes);
+    const auto existingDescriptors = initialTablet->stripeGroupDescriptors(
+        std::vector<uint32_t>(
+            allStripes.begin(), allStripes.begin() + kExistingStripeCount));
+    for (uint32_t stripe = 0; stripe < kExistingStripeCount; ++stripe) {
+      EXPECT_EQ(descriptors[stripe].index, existingDescriptors[stripe].index);
+    }
+    EXPECT_EQ(descriptors[kExistingStripeCount].index, existingGroupCount);
+    EXPECT_EQ(
+        tablet->checksum(),
+        nimble::TabletReader::calculateChecksum(
+            *pool_, readFile_.get(), /*chunkSize=*/23));
+    for (uint32_t stripe = 0; stripe < tablet->stripeCount(); ++stripe) {
+      SCOPED_TRACE(stripe);
+      EXPECT_EQ(tablet->stripeRowCount(stripe), stripesData[stripe].rowCount);
+      if (stripe < kExistingStripeCount) {
+        EXPECT_EQ(tablet->stripeOffset(stripe), existingOffsets[stripe]);
+        EXPECT_EQ(tablet->stripeSize(stripe), existingSizes[stripe]);
+      }
+      const auto identifier = tablet->stripeIdentifier(stripe);
+      std::vector<uint32_t> streamIds(tablet->streamCount(identifier));
+      std::iota(streamIds.begin(), streamIds.end(), 0);
+      const auto streams = tablet->load(identifier, streamIds);
+      for (uint32_t streamId = 0; streamId < streams.size(); ++streamId) {
+        const auto expected = std::find_if(
+            stripesData[stripe].streams.begin(),
+            stripesData[stripe].streams.end(),
+            [streamId](const auto& stream) {
+              return stream.offset == streamId;
+            });
+        if (expected == stripesData[stripe].streams.end()) {
+          EXPECT_EQ(streams[streamId], nullptr);
+          continue;
+        }
+        ASSERT_NE(streams[streamId], nullptr);
+        std::string expectedContent;
+        for (const auto& chunk : expected->chunks) {
+          for (const auto content : chunk.content) {
+            expectedContent.append(content);
+          }
+        }
+        EXPECT_EQ(streams[streamId]->getStream(), expectedContent);
+      }
+    }
+  }
+}
+
+TEST_P(TabletTest, restoreWithoutNewStripes) {
+  auto file = writeOneStreamStripes(
+      *pool_,
+      /*numStripes=*/3,
+      /*metadataFlushThreshold=*/1,
+      kNoMetadataCompression);
+  auto initialReadFile =
+      std::make_shared<velox::InMemoryReadFile>(std::string{file});
+  const auto initialTablet = nimble::TabletReader::create(
+      initialReadFile,
+      pool_.get(),
+      nimble::test::makeTestTabletOptions(pool_.get()));
+  auto state = createResumeState(*initialTablet, *initialReadFile);
+  const auto existingOffsets = state.stripeOffsets;
+  const auto existingSizes = state.stripeSizes;
+  const auto initialSize = file.size();
+
+  velox::InMemoryWriteFile appendFile{&file};
+  auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+  writer->restore(std::move(state));
+  writer->close();
+  appendFile.close();
+  EXPECT_GT(file.size(), initialSize);
+
+  const auto tablet = createTabletReader(file);
+  EXPECT_EQ(tablet->tabletRowCount(), initialTablet->tabletRowCount());
+  ASSERT_EQ(tablet->stripeCount(), initialTablet->stripeCount());
+  EXPECT_EQ(tablet->stripeGroupsMetadata().size(), 3);
+  EXPECT_EQ(
+      tablet->checksum(),
+      nimble::TabletReader::calculateChecksum(
+          *pool_, readFile_.get(), /*chunkSize=*/19));
+  for (uint32_t stripe = 0; stripe < tablet->stripeCount(); ++stripe) {
+    EXPECT_EQ(tablet->stripeOffset(stripe), existingOffsets[stripe]);
+    EXPECT_EQ(tablet->stripeSize(stripe), existingSizes[stripe]);
+    const auto streams = tablet->load(
+        tablet->stripeIdentifier(stripe), std::array<uint32_t, 1>{0});
+    ASSERT_EQ(streams.size(), 1);
+    ASSERT_NE(streams[0], nullptr);
+    EXPECT_EQ(streams[0]->getStream().size(), kStreamBytes + stripe);
+  }
+}
+
+TEST_P(TabletTest, restoreRejectsInvalidState) {
+  // Three stripes in three groups, so the group index cases have room.
+  auto file = writeOneStreamStripes(
+      *pool_,
+      /*numStripes=*/3,
+      /*metadataFlushThreshold=*/1,
+      kNoMetadataCompression);
+  auto initialReadFile =
+      std::make_shared<velox::InMemoryReadFile>(std::string{file});
+  const auto tablet = nimble::TabletReader::create(
+      initialReadFile,
+      pool_.get(),
+      nimble::test::makeTestTabletOptions(pool_.get()));
+  velox::InMemoryWriteFile appendFile{&file};
+  const auto initialBytes = file;
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.stripeOffsets.back() = std::numeric_limits<uint64_t>::max();
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(state)), "Stripe offset exceeds file size");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.stripeSizes.back() = file.size();
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(state)), "Stripe end exceeds file size");
+  }
+  {
+    // Bytes past the ones the checksum covers, as a crash leaves them, are not
+    // part of the existing tablet.
+    std::string crashedFile = file + "torn stripe";
+    velox::InMemoryWriteFile crashedAppendFile{&crashedFile};
+    auto writer = nimble::TabletWriter::create(&crashedAppendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.stripeSizes.back() =
+        static_cast<uint32_t>(file.size() - state.stripeOffsets.back() + 1);
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(state)), "Stripe end exceeds file size");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    // The last stripe now points past the last stripe group.
+    state.stripeGroups.pop_back();
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(state)), "Unexpected stripe group count");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.stripeGroupIndices = {0, 1, 1};
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(state)), "Unexpected stripe group count");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.stripeOffsets.pop_back();
+    NIMBLE_ASSERT_THROW(
+        writer->restore(std::move(state)), "Stripe offset count mismatch");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.stripeSizes.pop_back();
+    NIMBLE_ASSERT_THROW(
+        writer->restore(std::move(state)), "Stripe size count mismatch");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.stripeGroupIndices.pop_back();
+    NIMBLE_ASSERT_THROW(
+        writer->restore(std::move(state)), "Stripe group index count mismatch");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.stripeGroups.front() = nimble::MetadataSection{
+        file.size(),
+        /*size=*/1,
+        nimble::CompressionType::Uncompressed,
+        /*uncompressedSize=*/1};
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(state)),
+        "Stripe group end exceeds file size");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    const auto& group = state.stripeGroups.front();
+    state.stripeGroups.front() = nimble::MetadataSection{
+        group.offset(), group.size(), group.compressionType()};
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(state)),
+        "Stripe group uncompressed size is missing");
+  }
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    state.checksumState.clear();
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(state)),
+        "Checksum state has an unexpected size");
+
+    // The rejected state left the writer untouched, so a valid one restores.
+    writer->restore(createResumeState(*tablet, *initialReadFile));
+  }
+  EXPECT_EQ(file, initialBytes);
+  {
+    auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+    auto state = createResumeState(*tablet, *initialReadFile);
+    writer->writeStripe(1, {});
+    NIMBLE_ASSERT_THROW(
+        writer->restore(std::move(state)),
+        "Cannot restore after writing stripes");
+  }
+}
+
+TEST_P(TabletTest, restoreRequiresChecksumToCoverFile) {
+  auto file = writeOneStreamStripes(
+      *pool_,
+      /*numStripes=*/2,
+      /*metadataFlushThreshold=*/1,
+      kNoMetadataCompression);
+  auto initialReadFile =
+      std::make_shared<velox::InMemoryReadFile>(std::string{file});
+  const auto tablet = nimble::TabletReader::create(
+      initialReadFile,
+      pool_.get(),
+      nimble::test::makeTestTabletOptions(pool_.get()));
+  velox::InMemoryWriteFile appendFile{&file};
+  auto writer = nimble::TabletWriter::create(&appendFile, *pool_, {});
+  writer->restore(createResumeState(*tablet, *initialReadFile));
+
+  // Bytes the restored checksum never hashed, as a crashed writer leaves them.
+  appendFile.append("torn stripe");
+  NIMBLE_ASSERT_THROW(
+      writer->close(), "A restored checksum must cover every byte of the file");
+}
+
+TEST_P(TabletTest, restoreRejectsChunkStats) {
+  std::string file;
+  velox::InMemoryWriteFile writeFile{&file};
+  nimble::TabletWriter::Options options;
+  options.enableChunkStats = true;
+  auto writer =
+      nimble::TabletWriter::create(&writeFile, *pool_, std::move(options));
+  nimble::TabletWriter::ResumeState state;
+  state.checksumState =
+      nimble::ChecksumFactory::create(nimble::ChecksumType::XXH3_64)
+          ->saveState();
+  NIMBLE_ASSERT_THROW(
+      writer->restore(std::move(state)),
+      "Continuing a tablet with chunk statistics is not supported yet");
+  EXPECT_TRUE(file.empty());
+}
+
+TEST_P(TabletTest, restoreRejectsStripeGroupFlushCallback) {
+  std::string file;
+  velox::InMemoryWriteFile writeFile{&file};
+  nimble::TabletWriter::Options options;
+  options.stripeGroupFlushCallback = [](const auto&, const auto&) {};
+  auto writer =
+      nimble::TabletWriter::create(&writeFile, *pool_, std::move(options));
+  nimble::TabletWriter::ResumeState state;
+  state.checksumState =
+      nimble::ChecksumFactory::create(nimble::ChecksumType::XXH3_64)
+          ->saveState();
+  NIMBLE_ASSERT_THROW(
+      writer->restore(std::move(state)),
+      "Continuing a tablet with a stripe group flush callback is not supported yet");
+  EXPECT_TRUE(file.empty());
+}
+
+TEST_P(TabletTest, restoreEmptyTablet) {
+  std::string file;
+  {
+    velox::InMemoryWriteFile writeFile{&file};
+    auto writer = nimble::TabletWriter::create(&writeFile, *pool_, {});
+    writer->close();
+    writeFile.close();
+  }
+  auto initialReadFile =
+      std::make_shared<velox::InMemoryReadFile>(std::string{file});
+  const auto initialTablet = nimble::TabletReader::create(
+      initialReadFile,
+      pool_.get(),
+      nimble::test::makeTestTabletOptions(pool_.get()));
+  ASSERT_EQ(initialTablet->stripeCount(), 0);
+  auto state = createResumeState(*initialTablet, *initialReadFile);
+  {
+    velox::InMemoryWriteFile invalidFile{&file};
+    auto writer = nimble::TabletWriter::create(&invalidFile, *pool_, {});
+    auto invalidState = createResumeState(*initialTablet, *initialReadFile);
+    invalidState.stripeGroups.emplace_back(
+        /*offset=*/0,
+        /*size=*/0,
+        nimble::CompressionType::Uncompressed,
+        /*uncompressedSize=*/0);
+    NIMBLE_ASSERT_FILE_THROW(
+        writer->restore(std::move(invalidState)),
+        "Unexpected stripe group count");
+  }
+
+  velox::InMemoryWriteFile appendFile{&file};
+  nimble::TabletWriter::Options options;
+  options.metadataFlushThreshold = 1;
+  auto writer =
+      nimble::TabletWriter::create(&appendFile, *pool_, std::move(options));
+  writer->restore(std::move(state));
+  std::mt19937 random{0};
+  nimble::Buffer buffer{*pool_};
+  const auto stripesData = createStripesData(
+      random,
+      {
+          {.rowCount = 10, .streamOffsets = {0}},
+          {.rowCount = 20, .streamOffsets = {0, 1}},
+      },
+      buffer);
+  for (const auto& stripe : stripesData) {
+    writer->writeStripe(stripe.rowCount, stripe.streams);
+  }
+  writer->close();
+  appendFile.close();
+
+  const auto tablet = createTabletReader(file);
+  ASSERT_EQ(tablet->stripeCount(), 2);
+  EXPECT_EQ(tablet->tabletRowCount(), 30);
+  const auto descriptors =
+      tablet->stripeGroupDescriptors(std::vector<uint32_t>{0, 1});
+  EXPECT_EQ(descriptors[0].index, 0);
+  EXPECT_EQ(descriptors[1].index, 1);
+  EXPECT_EQ(
+      tablet->checksum(),
+      nimble::TabletReader::calculateChecksum(
+          *pool_, readFile_.get(), /*chunkSize=*/13));
 }
 
 TEST_P(TabletTest, emptyWrite) {
