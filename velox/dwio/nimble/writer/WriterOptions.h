@@ -77,10 +77,12 @@ struct WriterOptions {
 
   /// Supplies user metadata that is only known once every row has been
   /// written, for callers whose value is not final when the writer opens.
-  /// Invoked once from close(), after the last stripe is written and before
-  /// the metadata section is serialized, so it observes the finished file.
+  /// Invoked once from close() or suspend(), after the last stripe is written
+  /// and before the metadata section is serialized, so it observes the
+  /// completed segment.
   /// Entries it returns win over `metadata` on a key collision, including
-  /// over the defaults seeded above. Throwing from it fails close().
+  /// over the defaults seeded above. Throwing from it fails close() or
+  /// suspend().
   std::function<std::unordered_map<std::string, std::string>()>
       metadataProvider{};
 

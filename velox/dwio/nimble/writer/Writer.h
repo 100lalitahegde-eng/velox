@@ -80,17 +80,17 @@ class Writer : public velox::dwio::common::Writer {
   /// bytes for the caller (or the sink) to discard.
   void abort() override;
 
-  /// Flushes the in-flight stripe, writes a footer and postscript plus a
-  /// `columnar.checkpoint` optional section, and closes the underlying file
-  /// without finalizing it. The storage object is left unsealed so that
-  /// resume() can append to it, and the writer rejects further writes.
+  /// Closes the file so that resume() can append to it. Flushes the in-flight
+  /// stripe, then writes a `columnar.checkpoint` section, the footer and the
+  /// postscript. The file is then complete, readable and durable,
+  /// runtimeStats()[RuntimeStats::kWrittenBytes] holds its size, and the
+  /// writer rejects further writes.
   ///
-  /// The result has a valid footer and remains structurally inspectable. It
-  /// may omit serving artifacts that require the complete file, such as the
-  /// finalized index and shared-dictionary catalogs. See
-  /// TabletReader::suspended().
-  ///
-  /// Not implemented yet.
+  /// Requires a WriteFile that implements closeAppendable(); any other throws
+  /// VELOX_NYI after writing the tail. Throws NIMBLE_NOT_IMPLEMENTED before
+  /// writing anything for features that cannot cross a suspend yet: shared
+  /// dictionaries, cluster, dense and vector indexes, chunk statistics
+  /// (including the chunk index) and column statistics.
   void suspend();
 
   /// Reopens the suspended file at 'path' and rebuilds writer state from it,
@@ -443,6 +443,10 @@ class Writer : public velox::dwio::common::Writer {
   std::unique_ptr<FieldWriter> rootWriter_;
   // Records null top-level rows that are preserved in the output streams.
   bool hasTopLevelNulls_{false};
+
+  // Set by suspend() so close() writes a suspended tail and leaves the file
+  // appendable.
+  bool suspending_{false};
   std::unique_ptr<Buffer> encodingBuffer_;
 
   // Per-encode-task scratch vector buffer caches. They are retained across

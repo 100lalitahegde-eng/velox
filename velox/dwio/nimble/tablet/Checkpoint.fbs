@@ -88,11 +88,24 @@ table Checkpoint {
   /// and never used would be missing, since hasUsedDictionary() drops those
   /// from the catalog. Getting that derivation wrong collides stream ids,
   /// which reads back clean and returns wrong data.
+  /// Recorded before close() adds placeholder children for empty flat maps.
+  /// Their stream offsets are at or above this value.
   next_stream_offset:uint32;
 
   /// Partially built file-scope shared dictionaries. Finalization converts
   /// them into the serving-ready `columnar.dictionaries` catalog.
   dictionary_spills:[DictionarySpill];
+
+  /// Whole-file checksum state that Checksum::saveState() saved for the
+  /// postscript's checksum type after the writer wrote every stripe and stripe
+  /// group, before the first tail section. Its hashed length equals where the
+  /// tail starts: the lowest offset among the footer's optional sections and
+  /// stripes section, which resume checks. A resumed writer restores it and
+  /// hashes only the tail, so every section it reads is checked.
+  /// The bytes carry no version of their own. A different layout needs a new
+  /// field and a new checkpoint_version, so that a resumer that does not know
+  /// the field reports the checkpoint as unsupported instead of corrupt.
+  checksum_state:[ubyte];
 }
 
 root_type Checkpoint;

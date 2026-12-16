@@ -1827,6 +1827,44 @@ TEST_P(TabletTest, checksumValidation) {
   }
 }
 
+TEST_P(TabletTest, updateChecksumFromOffset) {
+  const std::string bytes{"0123456789abcdefghijklmnopqrstuvwxyz"};
+  velox::InMemoryReadFile readFile{bytes};
+  auto checksum =
+      nimble::ChecksumFactory::create(nimble::ChecksumType::XXH3_64);
+  nimble::TabletReader::updateChecksum(
+      *pool_,
+      &readFile,
+      /*offset=*/5,
+      /*length=*/20,
+      *checksum,
+      /*chunkSize=*/3);
+  auto expected =
+      nimble::ChecksumFactory::create(nimble::ChecksumType::XXH3_64);
+  EXPECT_EQ(
+      checksum->getChecksum64(),
+      expected->computeChecksum64(std::string_view{bytes}.substr(5, 20)));
+
+  NIMBLE_ASSERT_THROW(
+      nimble::TabletReader::updateChecksum(
+          *pool_,
+          &readFile,
+          /*offset=*/bytes.size() + 1,
+          /*length=*/0,
+          *checksum,
+          /*chunkSize=*/3),
+      "Checksum offset exceeds the file size");
+  NIMBLE_ASSERT_THROW(
+      nimble::TabletReader::updateChecksum(
+          *pool_,
+          &readFile,
+          /*offset=*/5,
+          /*length=*/bytes.size() - 4,
+          *checksum,
+          /*chunkSize=*/3),
+      "Checksum length exceeds the file size");
+}
+
 TEST_P(TabletTest, optionalSections) {
   auto seed = folly::Random::rand32();
   LOG(INFO) << "seed: " << seed;

@@ -34,9 +34,11 @@
 #include <utility>
 #include "folly/FileUtil.h"
 #include "folly/Random.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/common/memory/MemoryArbitrator.h"
 #include "velox/common/memory/SharedArbitrator.h"
+#include "velox/dwio/nimble/common/Checksum.h"
 #include "velox/dwio/nimble/common/ChunkedStream.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
@@ -56,7 +58,9 @@
 #include "velox/dwio/nimble/encodings/selection/tests/RandomEncodingSelectionPolicy.h"
 #include "velox/dwio/nimble/index/ChunkStatsGroup.h"
 #include "velox/dwio/nimble/index/ClusterIndexConfig.h"
+#include "velox/dwio/nimble/index/HashIndexConfig.h"
 #include "velox/dwio/nimble/index/KeyEncoding.h"
+#include "velox/dwio/nimble/index/VectorIndexWriter.h" // @manual=//velox/dwio/nimble/index:vector_index
 #include "velox/dwio/nimble/index/tests/ClusterIndexTestUtils.h"
 #include "velox/dwio/nimble/reader/BatchReader.h"
 #include "velox/dwio/nimble/stats/VectorizedStatistics.h"
@@ -1386,6 +1390,36 @@ TEST_F(WriterTest, metadataProviderWrittenAtClose) {
       std::move(options));
   writer.write(vector);
   writer.close();
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
+  nimble::BatchReader reader(readFile.get(), *leafPool_);
+  const std::map<std::string, std::string> expected{{"key 1", "value 1"}};
+  EXPECT_EQ(reader.metadata(), expected);
+}
+
+TEST_F(WriterTest, metadataProviderWrittenAtSuspend) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  auto vector = vectorMaker.rowVector(
+      {"col0"}, {vectorMaker.flatVector<int32_t>({1, 2, 3})});
+
+  nimble::WriterOptions options;
+  options.enableStatsCollection = false;
+  options.metadata.clear();
+  uint32_t numCalls{0};
+  options.metadataProvider = [&numCalls] {
+    ++numCalls;
+    return std::unordered_map<std::string, std::string>{{"key 1", "value 1"}};
+  };
+
+  std::string file;
+  nimble::Writer writer(
+      vector->type(),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *rootPool_,
+      std::move(options));
+  writer.write(vector);
+  writer.suspend();
+  EXPECT_EQ(numCalls, 1);
 
   auto readFile = std::make_shared<velox::InMemoryReadFile>(file);
   nimble::BatchReader reader(readFile.get(), *leafPool_);
@@ -12584,23 +12618,346 @@ TEST_F(WriterTest, randomEncodingSelectionDeterministic) {
       << "no alternate seed produced a different layout for seed " << seed;
 }
 
-// The suspend and resume API is declared ahead of the write path that fills it
-// in. Pin the surface, so that a caller reaching it today gets a clear error
-// rather than a link failure.
-TEST_F(WriterTest, suspendAndResumeAreNotImplemented) {
-  const auto type = velox::ROW({{"a", velox::BIGINT()}});
-  std::string file;
-  nimble::Writer writer{
-      type,
-      std::make_unique<velox::InMemoryWriteFile>(&file),
-      *rootPool_,
-      nimble::WriterOptions{}};
+namespace {
 
-  NIMBLE_ASSERT_THROW(
-      writer.suspend(), "Nimble writer suspend is not implemented yet.");
+// Returns where the tail of the suspend that ends 'tablet' starts: suspend()
+// writes every optional section after the stripes and stripe groups.
+uint64_t suspendTailOffset(const nimble::TabletReader& tablet) {
+  uint64_t tailOffset{std::numeric_limits<uint64_t>::max()};
+  for (const auto& [name, section] : tablet.optionalSections()) {
+    tailOffset = std::min(tailOffset, section.offset());
+  }
+  return tailOffset;
+}
+
+} // namespace
+
+// Check that resume() links and fails with a clear error.
+TEST_F(WriterTest, resumeIsNotImplemented) {
+  const auto type = velox::ROW("a", velox::BIGINT());
+
   NIMBLE_ASSERT_THROW(
       nimble::Writer::resume(
           type, "/tmp/suspended.nimble", *rootPool_, nimble::WriterOptions{}),
       "Nimble writer resume is not implemented yet.");
+}
+
+TEST_F(WriterTest, suspendWritesCheckpoint) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"a", "s", "fm", "empty"},
+      {vectorMaker.flatVector<int64_t>({1, 2, 3, 4}),
+       vectorMaker.flatVector<velox::StringView>(
+           {"first", "second", "third", "fourth"}),
+       vectorMaker.mapVector<velox::StringView, int64_t>(
+           {{{"x", 10}}, {{"y", 20}}, {{"x", 30}, {"z", 40}}, {{"y", 50}}}),
+       vectorMaker.mapVector<int64_t, int64_t>(
+           4,
+           [](auto /*row*/) { return 0; },
+           [](auto /*index*/) { return int64_t{0}; },
+           [](auto /*index*/) { return int64_t{0}; })});
+  nimble::WriterOptions options;
+  options.enableStatsCollection = false;
+  options.flatMapColumns.emplace("fm", std::set<std::string>{});
+  options.flatMapColumns.emplace("empty", std::set<std::string>{});
+  std::string file;
+  nimble::Writer writer{
+      input->type(),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *rootPool_,
+      std::move(options)};
+  writer.write(input->slice(0, 2));
+  writer.write(input->slice(2, 2));
+  writer.suspend();
+
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(std::string{file});
+  const auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  EXPECT_TRUE(tablet->suspended());
+  const auto checkpoint = tablet->checkpoint();
+  ASSERT_TRUE(checkpoint.has_value());
+
+  // Write the stripe group, which is still open when suspend() starts, right
+  // before the tail. Save the checksum state of exactly the bytes before the
+  // tail.
+  const auto tailOffset = suspendTailOffset(*tablet);
+  ASSERT_EQ(tablet->stripeCount(), 1);
+  const auto stripeGroups = tablet->stripeGroupsMetadata();
+  ASSERT_EQ(stripeGroups.size(), 1);
+  EXPECT_EQ(stripeGroups[0].offset() + stripeGroups[0].size(), tailOffset);
+  auto restored =
+      nimble::ChecksumFactory::create(nimble::ChecksumType::XXH3_64);
+  restored->restoreState(checkpoint->checksumState());
+  EXPECT_EQ(restored->numHashedBytes(), tailOffset);
+  auto expected =
+      nimble::ChecksumFactory::create(nimble::ChecksumType::XXH3_64);
+  EXPECT_EQ(
+      restored->getChecksum64(),
+      expected->computeChecksum64(
+          std::string_view{file}.substr(0, tailOffset)));
+
+  const auto schemaSection =
+      tablet->loadOptionalSection(std::string{nimble::kSchemaSection});
+  ASSERT_TRUE(schemaSection.has_value());
+  const auto schema =
+      nimble::SchemaDeserializer::deserialize(schemaSection->content());
+  const auto& flatMap = schema->asRow().childAt(2)->asFlatMap();
+  ASSERT_EQ(flatMap.childrenCount(), 3);
+  for (size_t key = 0; key < flatMap.childrenCount(); ++key) {
+    EXPECT_LT(
+        flatMap.inMapDescriptorAt(key).offset(),
+        checkpoint->nextStreamOffset());
+  }
+  const auto& emptyFlatMap = schema->asRow().childAt(3)->asFlatMap();
+  ASSERT_EQ(emptyFlatMap.childrenCount(), 1);
+  EXPECT_EQ(emptyFlatMap.nameAt(0), "");
+  EXPECT_GE(
+      emptyFlatMap.inMapDescriptorAt(0).offset(),
+      checkpoint->nextStreamOffset());
+  EXPECT_EQ(
+      tablet->checksum(),
+      nimble::TabletReader::calculateChecksum(*leafPool_, readFile.get()));
+  EXPECT_EQ(
+      nimble::runtimeStat(
+          writer.runtimeStats(), nimble::Writer::RuntimeStats::kWrittenBytes)
+          .sum,
+      file.size());
+  expectRoundTrip(file, *leafPool_, input);
+  VELOX_ASSERT_THROW(writer.write(input), "Writer is not running");
+}
+
+TEST_F(WriterTest, suspendRejectsUnsupportedOptions) {
+  const auto type = velox::ROW("a", velox::BIGINT());
+  const auto rejectSuspend = [&](const velox::TypePtr& inputType,
+                                 nimble::WriterOptions options,
+                                 std::string_view message) {
+    std::string file;
+    nimble::Writer writer{
+        inputType,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options)};
+    NIMBLE_ASSERT_THROW(writer.suspend(), message);
+    EXPECT_TRUE(file.empty());
+    writer.close();
+    auto readFile =
+        std::make_shared<velox::InMemoryReadFile>(std::string{file});
+    const auto tablet = nimble::TabletReader::create(
+        readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+    EXPECT_FALSE(tablet->suspended());
+  };
+
+  {
+    nimble::WriterOptions options;
+    options.enableStatsCollection = false;
+    options.experimentalSharedDictionaryEncoding =
+        nimble::SharedDictionaryEncodingConfig::builder()
+            .addColumnDictionary("a", nimble::SharedDictionaryConfig{})
+            .build();
+    rejectSuspend(type, std::move(options), "shared dictionaries");
+  }
+  {
+    nimble::WriterOptions options;
+    options.enableStatsCollection = false;
+    nimble::SharedDictionaryConfig dictionary;
+    dictionary.scope = nimble::SharedDictionaryScope::File;
+    dictionary.dictionaryId = 1;
+    options.experimentalSharedDictionaryEncoding =
+        nimble::SharedDictionaryEncodingConfig::builder()
+            .addColumnDictionary("a", dictionary)
+            .build();
+    rejectSuspend(type, std::move(options), "shared dictionaries");
+  }
+  {
+    nimble::WriterOptions options;
+    options.enableStatsCollection = false;
+    options.clusterIndexConfig = nimble::index::ClusterIndexConfigBuilder{}
+                                     .withKeyColumns({"a"})
+                                     .build();
+    rejectSuspend(type, std::move(options), "cluster indexes");
+  }
+  {
+    nimble::WriterOptions options;
+    options.enableStatsCollection = false;
+    options.denseIndexConfigs.push_back(
+        nimble::index::HashIndexConfigBuilder{}.withKeyColumns({"a"}).build());
+    rejectSuspend(type, std::move(options), "dense indexes");
+  }
+  {
+    nimble::WriterOptions options;
+    options.enableStatsCollection = false;
+    nimble::VectorIndexConfig config;
+    config.columnName = "embedding";
+    config.dimensions = 2;
+    config.indexType = nimble::VectorIndexType::kIvfFlat;
+    config.numPartitions = 1;
+    options.vectorIndexConfigs.push_back(config);
+    options.vectorIndexWriterFactory = nimble::index::VectorIndexWriter::create;
+    rejectSuspend(
+        velox::ROW("embedding", velox::ARRAY(velox::REAL())),
+        std::move(options),
+        "vector indexes");
+  }
+  {
+    nimble::WriterOptions options;
+    options.enableStatsCollection = false;
+    options.enableChunkStats = true;
+    options.enableChunking = true;
+    rejectSuspend(type, std::move(options), "chunk statistics");
+  }
+  {
+    nimble::WriterOptions options;
+    options.enableStatsCollection = false;
+    options.enableChunkIndex = true;
+    options.enableChunking = true;
+    rejectSuspend(type, std::move(options), "chunk statistics");
+  }
+  {
+    nimble::WriterOptions options;
+    options.enableStatsCollection = true;
+    rejectSuspend(type, std::move(options), "column statistics");
+  }
+}
+
+TEST_F(WriterTest, suspendRequiresAppendableFile) {
+  // Leave closeAppendable() inherited to exercise the backend capability check.
+  class NonAppendableWriteFile final : public velox::WriteFile {
+   public:
+    explicit NonAppendableWriteFile(std::string* file) : delegate_{file} {}
+
+    void append(std::string_view data) override {
+      delegate_.append(data);
+    }
+
+    void flush() override {
+      delegate_.flush();
+    }
+
+    void close() override {
+      delegate_.close();
+    }
+
+    uint64_t size() const override {
+      return delegate_.size();
+    }
+
+   private:
+    // Preserve the bytes after the writer drops a failed file handle.
+    velox::InMemoryWriteFile delegate_;
+  };
+
+  std::string file;
+  nimble::WriterOptions options;
+  options.enableStatsCollection = false;
+  nimble::Writer writer{
+      velox::ROW("a", velox::BIGINT()),
+      std::make_unique<NonAppendableWriteFile>(&file),
+      *rootPool_,
+      std::move(options)};
+  VELOX_ASSERT_THROW(writer.suspend(), "closeAppendable is not implemented");
+  EXPECT_FALSE(file.empty());
+  const auto suspendedBytes = file;
+  VELOX_ASSERT_THROW(writer.close(), "closeAppendable is not implemented");
+  EXPECT_EQ(file, suspendedBytes);
+}
+
+TEST_F(WriterTest, suspendDoesNotLogFileClose) {
+  // Share a count with the test after each writer releases its logger.
+  class FileCloseRecordingLogger final : public nimble::MetricsLogger {
+   public:
+    explicit FileCloseRecordingLogger(uint32_t& numFileCloses)
+        : numFileCloses_{numFileCloses} {}
+
+    void logFileClose(
+        const nimble::FileCloseMetrics& /*metrics*/) const override {
+      ++numFileCloses_;
+    }
+
+   private:
+    // Distinguish suspend events from the final close event.
+    uint32_t& numFileCloses_;
+  };
+
+  uint32_t numFileCloses{0};
+  const auto logger = std::make_shared<FileCloseRecordingLogger>(numFileCloses);
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto input =
+      vectorMaker.rowVector({"a"}, {vectorMaker.flatVector<int64_t>({1, 2})});
+  std::string file;
+  nimble::WriterOptions options;
+  options.enableStatsCollection = false;
+  options.metricsLogger = logger;
+  nimble::Writer writer{
+      input->type(),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *rootPool_,
+      std::move(options)};
+  writer.write(input);
+  writer.suspend();
+  EXPECT_EQ(numFileCloses, 0);
+
+  std::string finalFile;
+  nimble::WriterOptions finalOptions;
+  finalOptions.enableStatsCollection = false;
+  finalOptions.metricsLogger = logger;
+  nimble::Writer finalWriter{
+      input->type(),
+      std::make_unique<velox::InMemoryWriteFile>(&finalFile),
+      *rootPool_,
+      std::move(finalOptions)};
+  finalWriter.write(input);
+  finalWriter.close();
+  EXPECT_EQ(numFileCloses, 1);
+}
+
+TEST_F(WriterTest, suspendFlushesBufferedInput) {
+  velox::test::VectorMaker vectorMaker{leafPool_.get()};
+  const auto input = vectorMaker.rowVector(
+      {"a"}, {vectorMaker.flatVector<int64_t>({1, 2, 3, 4, 5})});
+  nimble::WriterOptions options;
+  options.enableStatsCollection = false;
+  options.bufferPolicyFactory = [] {
+    return std::make_unique<nimble::StripeRawSizeBufferPolicy>(1 << 20);
+  };
+  std::string file;
+  nimble::Writer writer{
+      input->type(),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *rootPool_,
+      std::move(options)};
+  writer.write(input->slice(0, 2));
+  writer.write(input->slice(2, 3));
+  EXPECT_TRUE(file.empty());
+  writer.suspend();
+  expectRoundTrip(file, *leafPool_, input);
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(std::string{file});
+  const auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  EXPECT_TRUE(tablet->suspended());
+  EXPECT_EQ(tablet->tabletRowCount(), input->size());
+}
+
+TEST_F(WriterTest, suspendEmptyWriter) {
+  std::string file;
+  nimble::WriterOptions options;
+  options.enableStatsCollection = false;
+  nimble::Writer writer{
+      velox::ROW("a", velox::BIGINT()),
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *rootPool_,
+      std::move(options)};
+  writer.suspend();
+  auto readFile = std::make_shared<velox::InMemoryReadFile>(std::string{file});
+  const auto tablet = nimble::TabletReader::create(
+      readFile, leafPool_.get(), makeTestTabletOptions(leafPool_.get()));
+  EXPECT_TRUE(tablet->suspended());
+  EXPECT_EQ(tablet->tabletRowCount(), 0);
+  EXPECT_EQ(tablet->stripeCount(), 0);
+  const auto checkpoint = tablet->checkpoint();
+  ASSERT_TRUE(checkpoint.has_value());
+  EXPECT_GT(checkpoint->nextStreamOffset(), 0);
+  EXPECT_EQ(
+      tablet->checksum(),
+      nimble::TabletReader::calculateChecksum(*leafPool_, readFile.get()));
 }
 } // namespace facebook

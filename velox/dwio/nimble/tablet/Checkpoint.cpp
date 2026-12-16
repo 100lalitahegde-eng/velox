@@ -94,10 +94,34 @@ std::vector<Checkpoint::DictionarySpill> toDictionarySpills(
 
 } // namespace
 
+std::string Checkpoint::serialize(
+    uint32_t nextStreamOffset,
+    std::string_view checksumState) {
+  NIMBLE_CHECK_GT(
+      nextStreamOffset, 0, "Checkpoint next stream offset must be positive.");
+  NIMBLE_CHECK(
+      !checksumState.empty(), "Checkpoint checksum state must not be empty.");
+  flatbuffers::FlatBufferBuilder builder;
+  const auto serializedChecksumState = builder.CreateVector(
+      reinterpret_cast<const uint8_t*>(checksumState.data()),
+      checksumState.size());
+  builder.Finish(
+      serialization::CreateCheckpoint(
+          builder,
+          kCheckpointVersion,
+          /*index_spills=*/0,
+          nextStreamOffset,
+          /*dictionary_spills=*/0,
+          serializedChecksumState));
+  return std::string{
+      reinterpret_cast<const char*>(builder.GetBufferPointer()),
+      builder.GetSize()};
+}
+
 Checkpoint Checkpoint::deserialize(std::string_view data) {
-  // Unlike the other optional sections, this one is read on a resume path
-  // where a torn tail is an expected outcome rather than corruption, so the
-  // buffer is verified before it is walked.
+  // The resume path loads this section before it checks the whole-file
+  // checksum, which needs the checksum state this section holds. Verify the
+  // structure before walking the checkpoint fields.
   flatbuffers::Verifier verifier{
       reinterpret_cast<const uint8_t*>(data.data()), data.size()};
   NIMBLE_CHECK_FILE(
@@ -109,25 +133,34 @@ Checkpoint Checkpoint::deserialize(std::string_view data) {
 
   Checkpoint checkpoint;
   checkpoint.version_ = serialized->checkpoint_version();
-  // Widening the table does not belong here: flatbuffers reads a field a
+  // Bump the version for any change that a resumer at the old version cannot
+  // handle: a new meaning for an existing field, or a new field that a resumer
+  // must not skip, such as a new checksum state layout. The bounds below then
+  // reject it. Other new fields need no bump: flatbuffers reads a field a
   // writer never wrote as its default, so a reader that gained a field still
   // parses an older checkpoint, and an older reader skips one it does not
-  // know. Bump the version only when the meaning of an existing field
-  // changes, which this bound would then reject.
+  // know.
   //
   // Below the minimum catches a table whose version field was never written:
   // flatbuffers reads an absent scalar as 0, so a minimal root that passes
   // verification would otherwise deserialize as an empty, plausible-looking
-  // checkpoint. Above the maximum catches a newer writer whose state this
-  // build cannot interpret, where resuming from a partial understanding of it
-  // would corrupt the file.
-  NIMBLE_CHECK_FILE(
-      checkpoint.version_ >= kCheckpointVersionMin &&
-          checkpoint.version_ <= kCheckpointVersion,
-      "Unsupported checkpoint version: {}. Supported: {} to {}.",
+  // checkpoint. No writer leaves the version out, so the section is corrupt.
+  NIMBLE_CHECK_FILE_GE(
       checkpoint.version_,
       kCheckpointVersionMin,
-      kCheckpointVersion);
+      "Checkpoint is missing its version.");
+
+  // Above the maximum catches a newer writer whose state this build cannot
+  // interpret, where resuming from a partial understanding of it would
+  // corrupt the file. A newer reader may resume it, so the section is not
+  // corrupt.
+  if (checkpoint.version_ > kCheckpointVersion) {
+    NIMBLE_UNSUPPORTED(
+        "Unsupported checkpoint version: {}. Supported: {} to {}.",
+        checkpoint.version_,
+        kCheckpointVersionMin,
+        kCheckpointVersion);
+  }
 
   checkpoint.indexSpills_ = toIndexSpills(serialized->index_spills());
   checkpoint.nextStreamOffset_ = serialized->next_stream_offset();
@@ -138,6 +171,12 @@ Checkpoint Checkpoint::deserialize(std::string_view data) {
 
   checkpoint.dictionarySpills_ =
       toDictionarySpills(serialized->dictionary_spills());
+  if (const auto* checksumState = serialized->checksum_state();
+      checksumState != nullptr) {
+    checkpoint.checksumState_.assign(
+        reinterpret_cast<const char*>(checksumState->data()),
+        checksumState->size());
+  }
   return checkpoint;
 }
 

@@ -221,9 +221,10 @@ to produce it unless its caller records the bit. `Writer` writes properties in
 the close callback, before the chunk statistics root, the stripes section and
 the footer, so whether the file uses the feature must be known by then.
 
-`Writer::suspend()` and `Writer::resume()` are not implemented yet. Whoever
-implements them must make a suspended file carry the bit for the stripes it
-holds, and make `resume()` restore whether earlier stripes used the feature.
+`Writer::suspend()` writes properties through the same close callback, so a
+suspended file carries the bit for the stripes it holds. `Writer::resume()`
+is not implemented yet. Whoever implements it must make `resume()` restore
+whether earlier stripes used the feature.
 
 ### Step 5: Test
 

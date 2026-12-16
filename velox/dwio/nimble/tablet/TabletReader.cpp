@@ -912,12 +912,25 @@ void TabletReader::updateChecksum(
     uint64_t length,
     Checksum& checksum,
     uint64_t chunkSize) {
+  updateChecksum(pool, readFile, /*offset=*/0, length, checksum, chunkSize);
+}
+
+void TabletReader::updateChecksum(
+    velox::memory::MemoryPool& pool,
+    velox::ReadFile* readFile,
+    uint64_t offset,
+    uint64_t length,
+    Checksum& checksum,
+    uint64_t chunkSize) {
   NIMBLE_CHECK_GT(chunkSize, 0, "Checksum read chunk size must be positive.");
   NIMBLE_CHECK_LE(
-      length, readFile->size(), "Checksum length exceeds the file size.");
+      offset, readFile->size(), "Checksum offset exceeds the file size.");
+  NIMBLE_CHECK_LE(
+      length,
+      readFile->size() - offset,
+      "Checksum length exceeds the file size.");
   Vector<char> buffer(&pool);
   uint64_t sizeToRead = length;
-  uint64_t offset{0};
   while (sizeToRead > 0) {
     const auto sizeOneRead = std::min(chunkSize, sizeToRead);
     buffer.resize(sizeOneRead);

@@ -63,6 +63,19 @@
         << "', but received '" << exception.errorMessage() << "'.";            \
   }
 
+// Asserts an error from NIMBLE_UNSUPPORTED, such as one for bytes that a newer
+// writer wrote and this reader cannot interpret.
+#define NIMBLE_ASSERT_UNSUPPORTED_THROW(_expression, _errorMessage)            \
+  try {                                                                        \
+    static_cast<void>(_expression);                                            \
+    FAIL() << "Expected a not supported exception";                            \
+  } catch (const facebook::nimble::NimbleUserError& exception) {               \
+    ASSERT_EQ(exception.errorCode(), "NOT_SUPPORTED");                         \
+    ASSERT_NE(exception.errorMessage().find(_errorMessage), std::string::npos) \
+        << "Expected error message to contain '" << (_errorMessage)            \
+        << "', but received '" << exception.errorMessage() << "'.";            \
+  }
+
 #define NIMBLE_ASSERT_RUNTIME_THROW(_expression, _errorMessage) \
   NIMBLE_ASSERT_THROW_IMPL(                                     \
       facebook::nimble::NimbleRuntimeError, _expression, _errorMessage)

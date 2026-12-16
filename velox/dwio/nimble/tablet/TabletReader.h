@@ -288,6 +288,16 @@ class TabletReader {
       Checksum& checksum,
       uint64_t chunkSize);
 
+  /// Feeds bytes [offset, offset + length) of 'readFile' to 'checksum',
+  /// reading up to 'chunkSize' bytes at a time.
+  static void updateChecksum(
+      MemoryPool& pool,
+      velox::ReadFile* readFile,
+      uint64_t offset,
+      uint64_t length,
+      Checksum& checksum,
+      uint64_t chunkSize);
+
   static std::shared_ptr<TabletReader> create(
       std::shared_ptr<velox::ReadFile> readFile,
       MemoryPool* pool,

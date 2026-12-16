@@ -152,8 +152,8 @@ class TabletWriter {
     /// Locates the completed stripe groups without copying their metadata.
     std::vector<MetadataSection> stripeGroups;
 
-    /// Holds Checksum::saveState() of a checksum already fed every byte of the
-    /// existing file.
+    /// Holds Checksum::saveState() of a checksum whose state covers every byte
+    /// of the existing file.
     std::string checksumState;
   };
 
@@ -187,6 +187,10 @@ class TabletWriter {
   // A stream's type must be the same across all stripes.
   void writeStripe(uint32_t rowCount, std::vector<Stream> streams);
 
+  /// Writes any stripes not yet in a stripe group as a new group, as close()
+  /// does, so that the bytes written next follow every group.
+  void flushStripeGroup();
+
   // TODO: with low memory budget, we might want to have a version of this for
   // a vector of content to be concatenated. Right now the Buffer class prevents
   // us from draining its content incrementally.
@@ -211,6 +215,12 @@ class TabletWriter {
   /// The number of bytes written so far.
   uint64_t size() const {
     return file_->size();
+  }
+
+  /// Returns the whole-file checksum state over every byte written so far. A
+  /// later writer restores it instead of rereading those bytes.
+  std::string checksumState() const {
+    return checksum_->saveState();
   }
 
   Stats stats() const {

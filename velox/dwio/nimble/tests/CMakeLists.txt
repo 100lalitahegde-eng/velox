@@ -136,6 +136,7 @@ target_link_libraries(
   nimble_encodings_tests_utils
   nimble_random_encoding_selection_policy
   nimble_index_test_utils
+  nimble_vector_index
   velox_key_encoder
   velox_vector
   velox_vector_fuzzer

@@ -98,9 +98,21 @@ class Checkpoint {
     return dictionarySpills_;
   }
 
-  /// Deserializes the `columnar.checkpoint` optional section. Throws when the
-  /// section fails flatbuffers verification, or when it was written by a
-  /// newer format version than this build knows.
+  /// Returns the checksum state of the bytes before the suspend tail, or an
+  /// empty view if the checkpoint has none.
+  std::string_view checksumState() const {
+    return checksumState_;
+  }
+
+  /// Serializes a checkpoint with 'nextStreamOffset', 'checksumState' and no
+  /// spills.
+  static std::string serialize(
+      uint32_t nextStreamOffset,
+      std::string_view checksumState);
+
+  /// Deserializes the `columnar.checkpoint` section. Throws CORRUPTED_FILE if
+  /// it is corrupt or has no version, and NOT_SUPPORTED if its version is
+  /// newer than this build supports.
   static Checkpoint deserialize(std::string_view data);
 
  private:
@@ -110,6 +122,7 @@ class Checkpoint {
   std::vector<IndexSpill> indexSpills_;
   uint32_t nextStreamOffset_{0};
   std::vector<DictionarySpill> dictionarySpills_;
+  std::string checksumState_;
 };
 
 } // namespace facebook::nimble

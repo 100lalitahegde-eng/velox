@@ -512,6 +512,11 @@ void TabletWriter::writeStripe(uint32_t rowCount, std::vector<Stream> streams) {
   tryWriteStripeGroup();
 }
 
+void TabletWriter::flushStripeGroup() {
+  checkNotClosed();
+  tryWriteStripeGroup(/*force=*/true);
+}
+
 CompressionType TabletWriter::writeMetadata(std::string_view metadata) {
   const auto size = metadata.size();
   const bool shouldCompress = size > options_.metadataCompressionThreshold;
