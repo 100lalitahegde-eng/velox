@@ -140,6 +140,11 @@ class LocalWriteFile final : public WriteFile {
 
   void close() final;
 
+  /// Fsyncs the file contents, not the parent directory entry, then closes the
+  /// file. Closes it even when fsync fails. After a call that failed, later
+  /// calls fail too.
+  void closeAppendable() final;
+
   uint64_t size() const final {
     return size_;
   }
@@ -155,6 +160,10 @@ class LocalWriteFile final : public WriteFile {
   uint64_t size_{0};
   std::unordered_map<std::string, std::string> attributes_{};
   bool closed_{false};
+
+  // Set when closeAppendable() fails, so that a later call does not report the
+  // appended bytes as durable.
+  bool closeAppendableFailed_{false};
 };
 
 } // namespace facebook::velox

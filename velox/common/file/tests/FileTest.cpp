@@ -136,6 +136,42 @@ TEST(InMemoryFile, writeAndRead) {
   }
 }
 
+TEST(InMemoryFile, closeAppendableKeepsContent) {
+  std::string bytes;
+  {
+    InMemoryWriteFile file(&bytes);
+    file.append("abc");
+    file.closeAppendable();
+    EXPECT_EQ(file.size(), 3);
+  }
+  EXPECT_EQ(bytes, "abc");
+  {
+    InMemoryWriteFile file(&bytes);
+    file.append("de");
+    file.close();
+  }
+  EXPECT_EQ(bytes, "abcde");
+}
+
+TEST(InMemoryFile, closeAppendableDefaultIsNotImplemented) {
+  class NonAppendableWriteFile final : public WriteFile {
+   public:
+    void append(std::string_view) final {}
+
+    void flush() final {}
+
+    void close() final {}
+
+    uint64_t size() const final {
+      return 0;
+    }
+  };
+
+  NonAppendableWriteFile file;
+  VELOX_ASSERT_THROW(
+      file.closeAppendable(), "closeAppendable is not implemented");
+}
+
 TEST(InMemoryFile, preadv) {
   std::string buf;
   {

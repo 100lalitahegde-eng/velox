@@ -239,6 +239,48 @@ TEST_P(LocalFileTest, writeAndRead) {
   }
 }
 
+TEST_P(LocalFileTest, closeAppendableThenReopenAppends) {
+  const auto directory = TempDirectoryPath::create(useFaultyFs_);
+  const auto path = fmt::format("{}/appendable", directory->getPath());
+  auto fs = filesystems::getFileSystem(path, nullptr);
+  {
+    auto file = fs->openFileForWrite(path);
+    file->append("abc");
+    file->closeAppendable();
+    EXPECT_EQ(file->size(), 3);
+    file->closeAppendable();
+  }
+  {
+    filesystems::FileOptions options;
+    options.shouldThrowOnFileAlreadyExists = false;
+    auto file = fs->openFileForWrite(path, options);
+    EXPECT_EQ(file->size(), 3);
+    file->append("de");
+    file->close();
+  }
+  auto readFile = fs->openFileForRead(path);
+  char buffer[5];
+  EXPECT_EQ(readFile->pread(0, sizeof(buffer), buffer), "abcde");
+}
+
+TEST_P(LocalFileTest, closeAppendableFailsAgainAfterFailure) {
+  // fsync fails with EINVAL on /dev/null, which still accepts appends and
+  // seeks, so closeAppendable() fails after the file is open.
+  const std::string path = useFaultyFs_ ? "faulty:/dev/null" : "/dev/null";
+  auto fs = filesystems::getFileSystem(path, nullptr);
+  filesystems::FileOptions options;
+  options.shouldThrowOnFileAlreadyExists = false;
+  auto file = fs->openFileForWrite(path, options);
+  file->append("abc");
+  VELOX_ASSERT_THROW(
+      file->closeAppendable(),
+      "fsync failed in LocalWriteFile::closeAppendable");
+  VELOX_ASSERT_THROW(file->append("d"), "file is closed");
+  VELOX_ASSERT_THROW(
+      file->closeAppendable(),
+      "closeAppendable() failed earlier, so the appended bytes may not be durable");
+}
+
 TEST_P(LocalFileTest, viaRegistry) {
   auto tempFile = TempFilePath::create(useFaultyFs_);
   const auto& filename = tempFile->getPath();

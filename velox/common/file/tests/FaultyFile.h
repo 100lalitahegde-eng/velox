@@ -112,6 +112,8 @@ class FaultyWriteFile : public WriteFile {
 
   void close() override;
 
+  void closeAppendable() override;
+
   uint64_t size() const override;
 
   const std::string getName() const override;

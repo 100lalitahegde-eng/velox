@@ -255,6 +255,20 @@ class WriteFile {
   /// Closes the file. Any cleanup (disk flush, etc.) will be done here.
   virtual void close() = 0;
 
+  /// Makes every appended byte durable and closes the file, leaving the storage
+  /// object unsealed so that a later open can append at its end. Unlike
+  /// close(), never finalizes the object, including when the call fails.
+  /// Throws on backends that cannot reopen an object for append.
+  ///
+  /// After the call returns or throws, the file accepts no more appends and
+  /// size() stays valid. A later close(), closeAppendable() or the destructor
+  /// must not finalize the object. After a call that threw, a later
+  /// closeAppendable() throws too, since the appended bytes may not be
+  /// durable.
+  virtual void closeAppendable() {
+    VELOX_NYI("{} is not implemented", __FUNCTION__);
+  }
+
   /// Current file size, i.e. the sum of all previous Appends.  No flush should
   /// be needed to get the exact size written, and this should be able to be
   /// called after the file close.
@@ -342,6 +356,7 @@ class InMemoryWriteFile final : public WriteFile {
   void append(std::unique_ptr<folly::IOBuf> data) final;
   void flush() final {}
   void close() final {}
+  void closeAppendable() final {}
   uint64_t size() const final;
 
  private:

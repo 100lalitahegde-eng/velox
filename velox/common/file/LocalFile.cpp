@@ -538,4 +538,28 @@ void LocalWriteFile::close() {
   }
 }
 
+void LocalWriteFile::closeAppendable() {
+  VELOX_CHECK(
+      !closeAppendableFailed_,
+      "closeAppendable() failed earlier, so the appended bytes may not be durable.");
+  if (closed_) {
+    return;
+  }
+
+  // Close even when fsync fails, whatever the error. After a failed fsync the
+  // kernel may drop the unwritten pages and let a retried fsync succeed, so no
+  // error leaves the appended bytes recoverable by more appends or a retry.
+  // Count the call as failed until both fsync and close succeed.
+  closeAppendableFailed_ = true;
+  const auto fsyncResult = ::fsync(fd_);
+  const auto fsyncErrno = errno;
+  close();
+  VELOX_CHECK_EQ(
+      fsyncResult,
+      0,
+      "fsync failed in LocalWriteFile::closeAppendable: {}.",
+      folly::errnoStr(fsyncErrno));
+  closeAppendableFailed_ = false;
+}
+
 } // namespace facebook::velox

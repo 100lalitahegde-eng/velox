@@ -142,6 +142,10 @@ void FaultyWriteFile::close() {
   delegatedFile_->close();
 }
 
+void FaultyWriteFile::closeAppendable() {
+  delegatedFile_->closeAppendable();
+}
+
 uint64_t FaultyWriteFile::size() const {
   return delegatedFile_->size();
 }
