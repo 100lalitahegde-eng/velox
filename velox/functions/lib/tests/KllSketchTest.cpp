@@ -15,8 +15,11 @@
  */
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <fstream>
 #include <limits>
+#include <numeric>
+#include <random>
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/HashStringAllocator.h"
@@ -382,6 +385,44 @@ TEST_F(KllSketchTest, mergeSparseSketchWithLargeK) {
   result.finish();
   EXPECT_EQ(result.estimateQuantile(0), 11);
   EXPECT_EQ(result.estimateQuantile(1), 17);
+}
+
+TEST_F(KllSketchTest, insertAfterSparseMerge) {
+  constexpr int32_t kRepeatedCount{512};
+  constexpr int32_t kNumInserted{500};
+  constexpr int32_t kTotalCount{kRepeatedCount + kNumInserted};
+  constexpr int32_t kNumQuantiles{101};
+
+  std::vector<int32_t> insertedValues(kNumInserted);
+  std::iota(insertedValues.begin(), insertedValues.end(), 1);
+  std::mt19937 generator{0};
+  std::shuffle(insertedValues.begin(), insertedValues.end(), generator);
+
+  KllSketch<int32_t> sketch(kDefaultK, {}, 0);
+  sketch.merge(
+      KllSketch<int32_t>::fromRepeatedValue(
+          0, kRepeatedCount, kDefaultK, {}, 0));
+  for (const int32_t value : insertedValues) {
+    sketch.insert(value);
+  }
+  sketch.finish();
+
+  ASSERT_EQ(sketch.totalCount(), kTotalCount);
+  const auto quantiles = linspace(kNumQuantiles);
+  const auto estimates = sketch.estimateQuantiles(
+      folly::Range(quantiles.begin(), quantiles.end()));
+  for (int32_t i = 0; i < kNumQuantiles; ++i) {
+    const int32_t estimatedValue = estimates[i];
+    if (estimatedValue == 0) {
+      EXPECT_LE(
+          quantiles[i],
+          static_cast<double>(kRepeatedCount) / kTotalCount + kEpsilon);
+    } else {
+      const double actualQuantile =
+          static_cast<double>(kRepeatedCount + estimatedValue) / kTotalCount;
+      EXPECT_NEAR(quantiles[i], actualQuantile, kEpsilon);
+    }
+  }
 }
 
 TEST_F(KllSketchTest, fromRepeatedValue) {
