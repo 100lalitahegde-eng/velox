@@ -19,6 +19,7 @@
 
 #include <memory>
 #include <string>
+#include <string_view>
 
 namespace facebook::nimble {
 
@@ -58,6 +59,22 @@ class Checksum {
   virtual uint32_t computeChecksum32(std::string_view data) = 0;
 
   virtual ChecksumType getType() const = 0;
+
+  /// Returns the number of bytes accumulated since the last reset.
+  virtual uint64_t numHashedBytes() const = 0;
+
+  /// Serializes the accumulated state, so that restoreState() on another
+  /// instance of the same type continues the same checksum. The bytes follow
+  /// a fixed format of this class, independent of the hash library's
+  /// in-memory layout, so they can be stored in files. They carry no version,
+  /// so a different format must be stored where readers of this one do not
+  /// look. They depend only on the bytes accumulated since the last reset.
+  virtual std::string saveState() const = 0;
+
+  /// Replaces the accumulated state with one that saveState() produced.
+  /// Reports CORRUPTED_FILE when 'state' has an unexpected size, or sizes and
+  /// counts that disagree with each other, and leaves the instance unchanged.
+  virtual void restoreState(std::string_view state) = 0;
 };
 
 class ChecksumFactory {
