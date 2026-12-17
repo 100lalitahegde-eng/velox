@@ -645,6 +645,10 @@ Spilling
      - integer
      - 268435456
      - Maximum scratch memory in bytes per spill run for prefix-sort when `spill_prefixsort_enabled` is true. 0 means unlimited.
+   * - spill_parallel_merge_enabled
+     - bool
+     - true
+     - Enable parallel single-copy gatherCopy batches during SortBuffer spill merge when a spill executor is configured.
    * - spiller_start_partition_bit
      - integer
      - 29
