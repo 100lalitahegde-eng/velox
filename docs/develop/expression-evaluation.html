@@ -55,6 +55,7 @@ input expressions (child nodes in the tree). Each expression can be one of:</p>
 <li><p>ConstantTypedExpr</p></li>
 <li><p>CallTypedExpr</p></li>
 <li><p>CastTypedExpr</p></li>
+<li><p>NullIfTypedExpr</p></li>
 <li><p>LambdaTypedExpr</p></li>
 </ul>
 <p><strong>FieldAccessTypedExpr</strong> represents a column of the input RowVector. The column is
@@ -113,6 +114,10 @@ returns TRUE most often.</p>
 <p>The error suppression logic in the AND and OR expressions is designed to deliver
 consistent results regardless of the order of the conjuncts.</p>
 <p><strong>CastTypedExpr</strong> - Same as CAST expression above.</p>
+<p><strong>NullIfTypedExpr</strong> represents NULLIF(a, b). Takes 2 input expressions and
+returns null for rows where a equals b, a otherwise. The comparison uses the
+common supertype of the inputs; the result has the type of a. Like COALESCE,
+it evaluates b only where needed: on rows where a is not null.</p>
 <p><strong>LambdaTypedExpr</strong> represents a lambda expression specified by input types
 (signature of the lambda) and an expression (body of the lambda). This is
 always a leaf node in the tree.</p>
@@ -165,7 +170,10 @@ the exec::Expr class.</p>
 <tr class="row-odd"><td><p>CastTypedExpr</p></td>
 <td><p>CastExpr</p></td>
 </tr>
-<tr class="row-even"><td><p>LambdaTypedExpr</p></td>
+<tr class="row-even"><td><p>NullIfTypedExpr</p></td>
+<td><p>NullIfExpr</p></td>
+</tr>
+<tr class="row-odd"><td><p>LambdaTypedExpr</p></td>
 <td><p>LambdaExpr</p></td>
 </tr>
 </tbody>
