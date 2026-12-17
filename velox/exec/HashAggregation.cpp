@@ -20,8 +20,8 @@
 #include "velox/common/testutil/TestValue.h"
 #include "velox/exec/HashAggregationStatNames.h"
 #include "velox/exec/OperatorType.h"
-#include "velox/exec/PrefixSort.h"
 #include "velox/exec/Task.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/expression/Expr.h"
 
 using facebook::velox::common::testutil::TestValue;

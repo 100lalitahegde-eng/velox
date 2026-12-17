@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/exec/prefixsort/tests/utils/EncoderTestUtils.h"
+#include "velox/exec/sort/tests/utils/EncoderTestUtils.h"
 
 namespace facebook::velox::exec::prefixsort::test {
 

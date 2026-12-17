@@ -18,7 +18,7 @@
 
 #include "velox/dwio/common/Writer.h"
 #include "velox/exec/MemoryReclaimer.h"
-#include "velox/exec/SortBuffer.h"
+#include "velox/exec/sort/SortBuffer.h"
 
 namespace facebook::velox::connector::hive {
 

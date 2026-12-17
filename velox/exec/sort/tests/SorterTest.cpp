@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/exec/Sorter.h"
+#include "velox/exec/sort/Sorter.h"
 
 #include <gtest/gtest.h>
 

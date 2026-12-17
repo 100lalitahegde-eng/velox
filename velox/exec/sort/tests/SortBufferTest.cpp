@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/exec/SortBuffer.h"
+#include "velox/exec/sort/SortBuffer.h"
 #include <folly/system/HardwareConcurrency.h>
 #include <gtest/gtest.h>
 #include <algorithm>

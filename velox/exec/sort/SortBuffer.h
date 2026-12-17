@@ -21,9 +21,9 @@
 #include "velox/exec/ContainerRowSerde.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/OperatorUtils.h"
-#include "velox/exec/PrefixSort.h"
 #include "velox/exec/RowContainer.h"
-#include "velox/exec/Sorter.h"
+#include "velox/exec/sort/PrefixSort.h"
+#include "velox/exec/sort/Sorter.h"
 #include "velox/vector/BaseVector.h"
 
 namespace facebook::velox::exec {

@@ -12,7 +12,32 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-add_library(velox_exec_prefixsort_test_lib EncoderTestUtils.cpp)
-velox_add_test_headers(velox_exec_prefixsort_test_lib EncoderTestUtils.h)
+add_subdirectory(utils)
 
-target_link_libraries(velox_exec_prefixsort_test_lib velox_vector_test_lib)
+add_executable(
+  velox_exec_sort_test
+  PrefixEncoderTest.cpp
+  PrefixSortAlgorithmTest.cpp
+  PrefixSortTest.cpp
+  SortBufferTest.cpp
+  SorterTest.cpp
+)
+
+add_test(
+  NAME velox_exec_sort_test
+  COMMAND velox_exec_sort_test
+  WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+)
+
+set_tests_properties(velox_exec_sort_test PROPERTIES TIMEOUT 3000)
+
+target_link_libraries(
+  velox_exec_sort_test
+  velox_exec_sort_test_lib
+  velox_exec
+  velox_exec_test_lib
+  velox_vector_fuzzer
+  velox_vector_test_lib
+  GTest::gtest
+  GTest::gtest_main
+)

@@ -22,8 +22,8 @@
 #include "velox/common/base/PrefixSortConfig.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/RowContainer.h"
-#include "velox/exec/prefixsort/PrefixSortAlgorithm.h"
-#include "velox/exec/prefixsort/PrefixSortEncoder.h"
+#include "velox/exec/sort/PrefixSortAlgorithm.h"
+#include "velox/exec/sort/PrefixSortEncoder.h"
 
 namespace facebook::velox::exec {
 

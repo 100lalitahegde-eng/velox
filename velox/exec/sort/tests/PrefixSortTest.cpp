@@ -17,7 +17,7 @@
 #include <fmt/ranges.h>
 #include <gtest/gtest.h>
 
-#include "velox/exec/PrefixSort.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 
 namespace facebook::velox::exec::prefixsort::test {

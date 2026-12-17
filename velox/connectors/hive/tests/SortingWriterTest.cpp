@@ -20,7 +20,7 @@
 #include <tuple>
 
 #include "velox/common/base/tests/GTestUtils.h"
-#include "velox/exec/SortBuffer.h"
+#include "velox/exec/sort/SortBuffer.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
 

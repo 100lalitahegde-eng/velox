@@ -12,7 +12,20 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-velox_add_library(velox_prefixsort INTERFACE HEADERS PrefixSortAlgorithm.h PrefixSortEncoder.h)
+velox_add_library(
+  velox_exec_sort
+  PrefixSort.cpp
+  SortBuffer.cpp
+  Sorter.cpp
+  HEADERS
+  PrefixSort.h
+  PrefixSortAlgorithm.h
+  PrefixSortEncoder.h
+  SortBuffer.h
+  Sorter.h
+)
+
+velox_link_libraries(velox_exec_sort velox_exec velox_vector)
 
 if(${VELOX_BUILD_TESTING})
   add_subdirectory(tests)
@@ -23,5 +36,3 @@ endif()
 if(${VELOX_ENABLE_BENCHMARKS})
   add_subdirectory(benchmarks)
 endif()
-
-velox_install_library_headers()

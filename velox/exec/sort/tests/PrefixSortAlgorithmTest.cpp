@@ -18,9 +18,9 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
-#include "velox/exec/prefixsort/PrefixSortAlgorithm.h"
-#include "velox/exec/prefixsort/PrefixSortEncoder.h"
-#include "velox/exec/prefixsort/tests/utils/EncoderTestUtils.h"
+#include "velox/exec/sort/PrefixSortAlgorithm.h"
+#include "velox/exec/sort/PrefixSortEncoder.h"
+#include "velox/exec/sort/tests/utils/EncoderTestUtils.h"
 #include "velox/vector/tests/VectorTestUtils.h"
 
 namespace facebook::velox::exec::prefixsort::test {

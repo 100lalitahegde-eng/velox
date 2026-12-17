@@ -24,7 +24,7 @@
 #include "velox/connectors/hive/HivePartitionFunction.h"
 #include "velox/connectors/hive/SortingWriter.h"
 #include "velox/connectors/hive/TableHandle.h"
-#include "velox/exec/SortBuffer.h"
+#include "velox/exec/sort/SortBuffer.h"
 
 namespace facebook::velox::connector::hive {
 namespace {

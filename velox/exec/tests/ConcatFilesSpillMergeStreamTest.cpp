@@ -17,8 +17,8 @@
 #include <folly/system/HardwareConcurrency.h>
 #include "velox/common/file/FileSystems.h"
 #include "velox/common/testutil/TempDirectoryPath.h"
-#include "velox/exec/SortBuffer.h"
 #include "velox/exec/Spill.h"
+#include "velox/exec/sort/SortBuffer.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/type/Type.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"

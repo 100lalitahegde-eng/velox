@@ -16,8 +16,8 @@
 #include <folly/Benchmark.h>
 #include <folly/init/Init.h>
 #include "velox/buffer/Buffer.h"
-#include "velox/exec/prefixsort/PrefixSortAlgorithm.h"
-#include "velox/exec/prefixsort/tests/utils/EncoderTestUtils.h"
+#include "velox/exec/sort/PrefixSortAlgorithm.h"
+#include "velox/exec/sort/tests/utils/EncoderTestUtils.h"
 
 DEFINE_int32(sort_data_seed, 1, "random test data generate seed.");
 

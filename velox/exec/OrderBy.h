@@ -18,8 +18,8 @@
 #include "velox/exec/ContainerRowSerde.h"
 #include "velox/exec/Operator.h"
 #include "velox/exec/RowContainer.h"
-#include "velox/exec/SortBuffer.h"
 #include "velox/exec/Spiller.h"
+#include "velox/exec/sort/SortBuffer.h"
 
 namespace facebook::velox::exec {
 /// OrderBy operator implementation: OrderBy stores all its inputs in a
