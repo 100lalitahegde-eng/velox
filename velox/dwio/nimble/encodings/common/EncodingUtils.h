@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <type_traits>
 #include <utility>
 
 #include "velox/dwio/nimble/common/DataTypeDispatch.h"
@@ -80,14 +81,25 @@ inline int dataTypeSize(DataType type) {
 }
 
 // Uses the stream's serialized type because it may differ in signedness from
-// the visitor type while sharing the same physical width.
-template <template <typename> class EncodingTemplate, typename F>
+// the visitor type while sharing the same physical width. The caller checks
+// that width, so only the signed and unsigned forms of 'T' can occur.
+// Dispatching just those two keeps every visitor from instantiating the
+// encoding for all eight integer types.
+template <typename T, template <typename> class EncodingTemplate, typename F>
 auto dispatchBySerializedIntegerType(Encoding& encoding, F&& callback) {
-  NIMBLE_RETURN_BY_INTEGER_DATA_TYPE(
-      encoding.dataType(),
-      EncodingDataType,
-      std::forward<F>(callback)(
-          static_cast<EncodingTemplate<EncodingDataType>&>(encoding)));
+  using SignedType = std::make_signed_t<T>;
+  using UnsignedType = std::make_unsigned_t<T>;
+  switch (encoding.dataType()) {
+    case TypeTraits<SignedType>::dataType:
+      return std::forward<F>(callback)(
+          static_cast<EncodingTemplate<SignedType>&>(encoding));
+    case TypeTraits<UnsignedType>::dataType:
+      return std::forward<F>(callback)(
+          static_cast<EncodingTemplate<UnsignedType>&>(encoding));
+    default:
+      NIMBLE_UNREACHABLE(
+          "Unsupported integer data type {}.", encoding.dataType());
+  }
 }
 
 template <typename F>
@@ -180,7 +192,7 @@ auto encodingTypeDispatchNonString(Encoding& encoding, F&& f) {
           encoding.dataType());
     case EncodingType::EliasFano:
       if constexpr (isIntegralType<T>()) {
-        return dispatchBySerializedIntegerType<EliasFanoEncoding>(
+        return dispatchBySerializedIntegerType<T, EliasFanoEncoding>(
             encoding, std::forward<F>(f));
       }
       NIMBLE_UNREACHABLE(
@@ -188,7 +200,7 @@ auto encodingTypeDispatchNonString(Encoding& encoding, F&& f) {
           encoding.dataType());
     case EncodingType::PartitionedEliasFano:
       if constexpr (isIntegralType<T>()) {
-        return dispatchBySerializedIntegerType<PartitionedEliasFanoEncoding>(
+        return dispatchBySerializedIntegerType<T, PartitionedEliasFanoEncoding>(
             encoding, std::forward<F>(f));
       }
       NIMBLE_UNREACHABLE(
@@ -196,7 +208,7 @@ auto encodingTypeDispatchNonString(Encoding& encoding, F&& f) {
           encoding.dataType());
     case EncodingType::Sequence:
       if constexpr (isIntegralType<T>()) {
-        return dispatchBySerializedIntegerType<SequenceEncoding>(
+        return dispatchBySerializedIntegerType<T, SequenceEncoding>(
             encoding, std::forward<F>(f));
       }
       NIMBLE_UNREACHABLE(
@@ -204,7 +216,7 @@ auto encodingTypeDispatchNonString(Encoding& encoding, F&& f) {
           encoding.dataType());
     case EncodingType::Reversed:
       if constexpr (isIntegralType<T>()) {
-        return dispatchBySerializedIntegerType<ReversedEncoding>(
+        return dispatchBySerializedIntegerType<T, ReversedEncoding>(
             encoding, std::forward<F>(f));
       }
       NIMBLE_UNREACHABLE(

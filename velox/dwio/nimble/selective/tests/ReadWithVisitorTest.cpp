@@ -4817,6 +4817,109 @@ TEST_F(
   checkMaterialize(kRows);
 }
 
+// Elias-Fano, partitioned Elias-Fano, Sequence and Reversed streams are read
+// with their serialized integer type, which may differ in signedness from the
+// visitor's type. A stream of another width than the visitor's is rejected.
+TEST_F(ReadWithVisitorTest, encodingLevelSerializedIntegerTypeOfVisitorWidth) {
+  constexpr int kRows{300};
+  const EncodingLayout eliasFano{
+      EncodingType::EliasFano, {}, CompressionType::Uncompressed};
+  // Each layout with whether its values must descend.
+  const std::vector<std::pair<EncodingLayout, bool>> layouts{
+      {eliasFano, false},
+      {EncodingLayout{
+           EncodingType::PartitionedEliasFano,
+           {},
+           CompressionType::Uncompressed,
+           {std::nullopt, std::nullopt}},
+       false},
+      {EncodingLayout{
+           EncodingType::Sequence, {}, CompressionType::Uncompressed},
+       false},
+      {EncodingLayout{
+           EncodingType::Reversed,
+           {},
+           CompressionType::Uncompressed,
+           {eliasFano}},
+       true},
+  };
+
+  const auto readAs = [&]<typename T, typename SerializedType>(
+                          T, SerializedType, const auto& layoutAndOrder) {
+    const auto& [layout, descending] = layoutAndOrder;
+    SCOPED_TRACE(
+        fmt::format(
+            "layout={}, visitorType={}, serializedType={}",
+            layout.encodingType(),
+            TypeTraits<T>::dataType,
+            TypeTraits<SerializedType>::dataType));
+    // Unsigned streams hold values with the top bit set, which the signed type
+    // of the same width reads differently.
+    const SerializedType first = std::is_unsigned_v<SerializedType>
+        ? std::numeric_limits<SerializedType>::max() - (kRows - 1)
+        : 0;
+    std::vector<SerializedType> data(kRows);
+    for (int row = 0; row < kRows; ++row) {
+      data[row] = first +
+          static_cast<SerializedType>(descending ? kRows - 1 - row : row);
+    }
+
+    auto input = makeRowVector({makeFlatVector<T>(
+        kRows, [](auto row) { return static_cast<T>(row); })});
+    auto rowType = asRowType(input->type());
+    auto context = makeFileContext(input);
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*rowType);
+    auto root = buildReader(*context, rowType, *scanSpec);
+    auto* structReader =
+        dynamic_cast<dwio::common::SelectiveStructColumnReaderBase*>(
+            root.get());
+    ASSERT_NE(structReader, nullptr);
+    auto* reader = static_cast<IntegerColumnReaderTestAccessor*>(
+        dynamic_cast<IntegerColumnReader*>(structReader->children()[0]));
+    ASSERT_NE(reader, nullptr);
+
+    std::vector<vector_size_t> rowNumbers(kRows);
+    std::iota(rowNumbers.begin(), rowNumbers.end(), 0);
+    const RowSet rows(rowNumbers.data(), rowNumbers.size());
+    reader->doPrepareRead<T>(0, rows, nullptr);
+
+    Buffer buffer(*pool());
+    auto encoding = createFromCustomLayout(layout, data, *pool(), buffer);
+    ASSERT_EQ(encoding->dataType(), TypeTraits<SerializedType>::dataType);
+
+    common::AlwaysTrue filter;
+    dwio::common::ExtractToReader extractValues(reader);
+    DecoderVisitor<
+        T,
+        common::AlwaysTrue,
+        dwio::common::ExtractToReader,
+        /*isDense=*/true>
+        visitor(filter, reader, rows, extractValues);
+    auto params = makeReadWithVisitorParams(visitor, rows, pool());
+
+    if constexpr (sizeof(T) == sizeof(SerializedType)) {
+      dispatchCallReadWithVisitor(*encoding, visitor, params);
+      const std::vector<T> expected(data.begin(), data.end());
+      EXPECT_THAT(getValues<T>(reader), testing::ElementsAreArray(expected));
+    } else {
+      NIMBLE_ASSERT_THROW(
+          dispatchCallReadWithVisitor(*encoding, visitor, params), " vs. ");
+    }
+  };
+
+  for (const auto& layoutAndOrder : layouts) {
+    readAs(int16_t{}, int16_t{}, layoutAndOrder);
+    readAs(int16_t{}, uint16_t{}, layoutAndOrder);
+    readAs(int32_t{}, int32_t{}, layoutAndOrder);
+    readAs(int32_t{}, uint32_t{}, layoutAndOrder);
+    readAs(int64_t{}, int64_t{}, layoutAndOrder);
+    readAs(int64_t{}, uint64_t{}, layoutAndOrder);
+    readAs(int32_t{}, int64_t{}, layoutAndOrder);
+    readAs(int32_t{}, uint16_t{}, layoutAndOrder);
+  }
+}
+
 TEST_F(ReadWithVisitorTest, encodingLevelAlpFloatingPointRangeSparse) {
   constexpr int kRows = 120;
   constexpr double kLower = -1.25;
