@@ -32,7 +32,7 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/common/time/Timer.h"
 #include "velox/exec/PrefixSort.h"
-#include "velox/exec/SortBuffer.h"
+#include "velox/exec/Sorter.h"
 
 DEFINE_bool(
     sort_benchmark_mmap_allocator,
@@ -111,7 +111,7 @@ memory::MemoryPool& inputPool() {
   return *kPool;
 }
 
-// Returns a new pool for one sort, under a root that all sorts share.
+// Returns a new pool for sorts, under a root that all sorts share.
 std::shared_ptr<memory::MemoryPool> makeSortPool() {
   static const auto kRoot =
       memory::memoryManager()->addRootPool("sort_benchmark");
@@ -124,62 +124,71 @@ struct PhaseNanos {
   uint64_t load{0};
   uint64_t sort{0};
   uint64_t output{0};
+  uint64_t teardown{0};
 
   PhaseNanos& operator+=(const PhaseNanos& other) {
     load += other.load;
     sort += other.sort;
     output += other.output;
+    teardown += other.teardown;
     return *this;
   }
 };
 
-// Sorts 'batches' through a SortBuffer and passes each output batch to
-// 'consumeOutput'. Raises 'peakBytes' to the peak memory of the sort.
+// Sorts 'batches' with a Sorter that allocates from 'pool', and passes each
+// output batch to 'consumeOutput'.
 PhaseNanos sortOnce(
     const SortBenchmarkCase& testCase,
     std::span<const RowVectorPtr> batches,
     const std::function<void(const RowVector&)>& consumeOutput,
-    int64_t& peakBytes) {
-  const auto pool = makeSortPool();
+    memory::MemoryPool& pool) {
+  const auto rowType = testCase.rowType();
   std::vector<column_index_t> sortColumns(testCase.numKeys());
   std::iota(sortColumns.begin(), sortColumns.end(), 0);
-  tsan_atomic<bool> nonReclaimableSection{false};
   PhaseNanos nanos;
 
-  // Load: create the buffer and copy the input into it.
-  std::optional<SortBuffer> sortBuffer;
+  // Load: create the sorter and copy the input into it.
+  std::optional<Sorter> sorter;
   {
     NanosecondWallTimer timer(&nanos.load);
-    sortBuffer.emplace(
-        testCase.rowType(),
+    sorter.emplace(
+        rowType,
         sortColumns,
         testCase.compareFlags(),
-        pool.get(),
-        &nonReclaimableSection,
-        testCase.prefixSortConfig);
+        testCase.prefixSortConfig,
+        &pool);
     for (const auto& batch : batches) {
-      sortBuffer->addInput(batch);
+      sorter->addInput(*batch);
     }
   }
 
   // Sort.
   {
     NanosecondWallTimer timer(&nanos.sort);
-    sortBuffer->noMoreInput();
+    sorter->sort();
   }
 
-  // Output: copy the sorted rows out in batches.
+  // Output: copy the sorted rows out in batches. Each batch is a new vector,
+  // as for an operator that passes its output on.
   {
     NanosecondWallTimer timer(&nanos.output);
-    while (auto output = sortBuffer->getOutput(kOutputBatchRows)) {
+    while (!sorter->remainingSortedRows().empty()) {
+      const auto numRows = std::min<size_t>(
+          sorter->remainingSortedRows().size(), kOutputBatchRows);
+      const auto output = std::static_pointer_cast<RowVector>(
+          BaseVector::create(rowType, numRows, &pool));
+      sorter->copyNextRows(*output);
       if (consumeOutput) {
         consumeOutput(*output);
       }
     }
   }
 
-  sortBuffer.reset();
-  peakBytes = std::max(peakBytes, pool->peakBytes());
+  // Teardown: free the rows.
+  {
+    NanosecondWallTimer timer(&nanos.teardown);
+    sorter.reset();
+  }
   return nanos;
 }
 
@@ -247,8 +256,7 @@ SortPath checkSorted(
   SCOPE_EXIT {
     setThreadLocalRunTimeStatWriter(nullptr);
   };
-  int64_t peakBytes{0};
-  sortOnce(testCase, batches, check, peakBytes);
+  sortOnce(testCase, batches, check, *makeSortPool());
   VELOX_CHECK_EQ(
       numOutputRows, numInputRows, "Sort benchmark output misses rows");
   VELOX_CHECK_EQ(
@@ -263,7 +271,7 @@ SortPath checkSorted(
     return it == stats.end() ? 0 : it->second.sum;
   };
   return {
-      .numPresortedRows = statSum(SortBuffer::kNumPresortedRows),
+      .numPresortedRows = statSum(Sorter::kNumPresortedRows),
       .numNormalizedKeys = statSum(PrefixSort::kNumPrefixSortKeys),
   };
 }
@@ -283,13 +291,12 @@ class SortCaseRunner {
 
     // Sort on one thread, or on each thread its own input.
     PhaseNanos nanos;
-    int64_t peakBytes{0};
     if (testCase_.numThreads == 1) {
       for (unsigned i = 0; i < times; ++i) {
-        nanos += sortInput(nextInput(), peakBytes);
+        nanos += sortInput(nextInput(), *pools_[0]);
       }
     } else {
-      nanos = runThreads(times, peakBytes);
+      nanos = runThreads(times);
     }
 
     // Report phase times per row.
@@ -305,11 +312,12 @@ class SortCaseRunner {
     counters["1-load"] = perRow(nanos.load);
     counters["2-sort"] = perRow(nanos.sort);
     counters["3-output"] = perRow(nanos.output);
+    counters["4-teardown"] = perRow(nanos.teardown);
     counters["rows"] = folly::UserMetric(
         static_cast<int64_t>(testCase_.rowsPerSort.value_or(numRows_)),
         folly::UserMetric::Type::METRIC);
     counters["peakMem"] =
-        folly::UserMetric(peakBytes, folly::UserMetric::Type::METRIC);
+        folly::UserMetric(peakBytes(), folly::UserMetric::Type::METRIC);
 
     // Report how the sort ran, as plain integers.
     counters["presorted"] = folly::UserMetric(
@@ -365,6 +373,14 @@ class SortCaseRunner {
       }
       inputs_.push_back(std::move(copy));
     }
+
+    // Create a pool for each thread, once.
+    if (pools_.empty()) {
+      pools_.reserve(testCase_.numThreads);
+      for (int32_t thread = 0; thread < testCase_.numThreads; ++thread) {
+        pools_.push_back(makeSortPool());
+      }
+    }
   }
 
   // Returns how many copies of 'input' the case sorts.
@@ -394,28 +410,35 @@ class SortCaseRunner {
   // Sorts 'input' as one sort, or as one sort per batch with 'rowsPerSort'.
   PhaseNanos sortInput(
       const std::vector<RowVectorPtr>& input,
-      int64_t& peakBytes) const {
+      memory::MemoryPool& pool) const {
     if (!testCase_.rowsPerSort.has_value()) {
-      return sortOnce(testCase_, input, nullptr, peakBytes);
+      return sortOnce(testCase_, input, nullptr, pool);
     }
     PhaseNanos nanos;
     for (const auto& batch : input) {
-      nanos += sortOnce(testCase_, std::span(&batch, 1), nullptr, peakBytes);
+      nanos += sortOnce(testCase_, std::span(&batch, 1), nullptr, pool);
     }
     return nanos;
   }
 
+  // Returns the peak memory of one sort.
+  int64_t peakBytes() const {
+    int64_t peak{0};
+    for (const auto& pool : pools_) {
+      peak = std::max(peak, pool->peakBytes());
+    }
+    return peak;
+  }
+
   // Sorts 'times' times on each thread, each thread its own input copy.
-  PhaseNanos runThreads(unsigned times, int64_t& peakBytes) {
+  PhaseNanos runThreads(unsigned times) {
     std::vector<PhaseNanos> threadNanos(testCase_.numThreads);
-    std::vector<int64_t> threadPeakBytes(testCase_.numThreads, 0);
     std::vector<std::thread> threads;
     threads.reserve(testCase_.numThreads);
     for (int32_t thread = 0; thread < testCase_.numThreads; ++thread) {
       threads.emplace_back([&, thread]() {
         for (unsigned i = 0; i < times; ++i) {
-          threadNanos[thread] +=
-              sortInput(inputs_[thread], threadPeakBytes[thread]);
+          threadNanos[thread] += sortInput(inputs_[thread], *pools_[thread]);
         }
       });
     }
@@ -423,11 +446,10 @@ class SortCaseRunner {
       thread.join();
     }
 
-    // Sum the phases; take the largest peak.
+    // Sum the phases.
     PhaseNanos nanos;
-    for (int32_t thread = 0; thread < testCase_.numThreads; ++thread) {
-      nanos += threadNanos[thread];
-      peakBytes = std::max(peakBytes, threadPeakBytes[thread]);
+    for (const auto& phases : threadNanos) {
+      nanos += phases;
     }
     return nanos;
   }
@@ -445,6 +467,10 @@ class SortCaseRunner {
 
   // How the check of the input sorted it.
   SortPath sortPath_;
+
+  // The pool of the sorts on each thread, kept across sorts as an operator
+  // keeps its pool.
+  std::vector<std::shared_ptr<memory::MemoryPool>> pools_;
 
   // Index in 'inputs_' of the next input to sort on one thread.
   size_t nextInput_{0};
