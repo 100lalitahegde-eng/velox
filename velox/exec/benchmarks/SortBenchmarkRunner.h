@@ -19,9 +19,9 @@
 #include "velox/exec/benchmarks/SortBenchmarkCase.h"
 
 /// Runs SortBenchmarkCases as folly benchmarks, grouped in sections, for the
-/// sort benchmarks. Each case sorts vectors through SortBuffer and reports the
-/// time per row of each phase: loading the input, sorting, and copying the
-/// sorted rows out.
+/// sort benchmarks. Each case sorts vectors with a Sorter and reports the time
+/// per row of each phase: loading the input, sorting, copying the sorted rows
+/// out, and freeing them.
 namespace facebook::velox::exec::sort_benchmark {
 
 /// Sizes of the data caches of one core.

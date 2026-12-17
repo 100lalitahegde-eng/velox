@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-// Benchmarks sorting through SortBuffer: vectors in, sorted vectors out.
+// Benchmarks sorting with Sorter: vectors in, sorted vectors out.
 //
 // Each section varies one dimension of a baseline case: one BIGINT key with
 // random values in ascending order, 5% nulls, no payload, flat input in batches
@@ -32,11 +32,12 @@
 // count of distinct values gives the same repeats per value on every machine.
 //
 // Columns of the output:
-//   time/iter   Wall time per sorted row: loading, sorting and output.
+//   time/iter   Wall time per sorted row, all phases included.
 //   iters/s     Sorted rows per second.
-//   1-load      Time per row to copy the input into the sort buffer.
+//   1-load      Time per row to create the sorter and copy the input into it.
 //   2-sort      Time per row to sort, including the check for sorted input.
 //   3-output    Time per row to copy the sorted rows out.
+//   4-teardown  Time per row to free the sorted rows.
 //   normKeys    Keys normalized into the prefix sort buffer. 0 means the rows
 //               were sorted with std::sort.
 //   peakMem     Peak memory of one sort, in bytes.
