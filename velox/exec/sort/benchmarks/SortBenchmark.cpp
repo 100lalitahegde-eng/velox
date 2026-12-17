@@ -59,7 +59,7 @@
 #include <folly/system/HardwareConcurrency.h>
 #include <gflags/gflags.h>
 
-#include "velox/exec/benchmarks/SortBenchmarkRunner.h"
+#include "velox/exec/sort/benchmarks/SortBenchmarkRunner.h"
 #include "velox/tpch/gen/TpchGen.h"
 
 DEFINE_int32(

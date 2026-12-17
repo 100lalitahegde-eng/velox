@@ -30,7 +30,7 @@
 #include <folly/init/Init.h>
 #include <gflags/gflags.h>
 
-#include "velox/exec/benchmarks/SortBenchmarkRunner.h"
+#include "velox/exec/sort/benchmarks/SortBenchmarkRunner.h"
 
 namespace facebook::velox::exec::sort_benchmark {
 namespace {

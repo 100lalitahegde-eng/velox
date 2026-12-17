@@ -14,10 +14,10 @@
  * limitations under the License.
  */
 
-#include "velox/exec/Sorter.h"
+#include "velox/exec/sort/Sorter.h"
 
 #include "velox/common/base/RuntimeMetrics.h"
-#include "velox/exec/PrefixSort.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::exec {

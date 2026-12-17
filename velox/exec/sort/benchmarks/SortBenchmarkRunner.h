@@ -16,7 +16,7 @@
 
 #pragma once
 
-#include "velox/exec/benchmarks/SortBenchmarkCase.h"
+#include "velox/exec/sort/benchmarks/SortBenchmarkCase.h"
 
 /// Runs SortBenchmarkCases as folly benchmarks, grouped in sections, for the
 /// sort benchmarks. Each case sorts vectors with a Sorter and reports the time

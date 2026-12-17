@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "SortBuffer.h"
+#include "velox/exec/sort/SortBuffer.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Spiller.h"
 

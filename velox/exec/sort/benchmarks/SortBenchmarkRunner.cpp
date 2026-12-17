@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include "velox/exec/benchmarks/SortBenchmarkRunner.h"
+#include "velox/exec/sort/benchmarks/SortBenchmarkRunner.h"
 
 #include <fmt/format.h>
 #include <folly/Benchmark.h>
@@ -31,8 +31,8 @@
 #include "velox/common/base/SuccinctPrinter.h"
 #include "velox/common/memory/Memory.h"
 #include "velox/common/time/Timer.h"
-#include "velox/exec/PrefixSort.h"
-#include "velox/exec/Sorter.h"
+#include "velox/exec/sort/PrefixSort.h"
+#include "velox/exec/sort/Sorter.h"
 
 DEFINE_bool(
     sort_benchmark_mmap_allocator,

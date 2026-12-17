@@ -15,7 +15,7 @@
  */
 #pragma once
 
-#include "velox/exec/prefixsort/PrefixSortEncoder.h"
+#include "velox/exec/sort/PrefixSortEncoder.h"
 
 namespace facebook::velox::exec::prefixsort::test {
 

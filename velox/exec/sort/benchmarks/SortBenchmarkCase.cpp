@@ -13,13 +13,13 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-#include "velox/exec/benchmarks/SortBenchmarkCase.h"
+#include "velox/exec/sort/benchmarks/SortBenchmarkCase.h"
 
 #include <limits>
 #include <numeric>
 #include <random>
 
-#include "velox/exec/PrefixSort.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/SelectivityVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"

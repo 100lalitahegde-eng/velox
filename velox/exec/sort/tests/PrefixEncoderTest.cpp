@@ -17,7 +17,7 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
-#include "velox/exec/prefixsort/PrefixSortEncoder.h"
+#include "velox/exec/sort/PrefixSortEncoder.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/VectorTestUtils.h"
 
