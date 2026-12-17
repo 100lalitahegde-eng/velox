@@ -335,9 +335,11 @@ NULL arguments render as <code class="docutils literal notranslate"><span class=
 <dl class="spark function">
 <dt class="sig sig-object spark" id="initcap">
 <span class="sig-name descname"><span class="pre">initcap</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">string</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">varchar</span></span></span><a class="headerlink" href="#initcap" title="Link to this definition">¶</a></dt>
-<dd><p>The <code class="docutils literal notranslate"><span class="pre">initcap</span></code> function converts the first character of each word to uppercase
+<dd><p>The <code class="docutils literal notranslate"><span class="pre">initcap</span></code> function converts the first character of each word to titlecase
 and all other characters in the word to lowercase. It supports UTF-8 multibyte
-characters, up to four bytes per character.</p>
+characters, up to four bytes per character. The titlecase conversion uses Unicode
+full case mapping, where one character can become several, as Spark does with
+<code class="docutils literal notranslate"><span class="pre">spark.sql.icu.caseMappings.enabled</span></code> set to true, its default since Spark 4.0.</p>
 <p>A <em>word</em> is defined as a sequence of characters separated by whitespace.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span>SELECT initcap('spark sql'); -- Spark Sql
 SELECT initcap('spARK sQL'); -- Spark Sql
@@ -867,8 +869,10 @@ The specified character is any character contained in <code class="docutils lite
 <dl class="spark function">
 <dt class="sig sig-object spark" id="upper">
 <span class="sig-name descname"><span class="pre">upper</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">string</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">string</span></span></span><a class="headerlink" href="#upper" title="Link to this definition">¶</a></dt>
-<dd><p>Returns string with all characters changed to uppercase.</p>
+<dd><p>Returns string with all characters changed to uppercase. Uses Unicode full
+case mapping, where one character can become several.</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">upper</span><span class="p">(</span><span class="s1">'SparkSql'</span><span class="p">);</span> <span class="o">--</span> <span class="n">SPARKSQL</span>
+<span class="n">SELECT</span> <span class="n">upper</span><span class="p">(</span><span class="s1">'straße'</span><span class="p">);</span> <span class="o">--</span> <span class="n">STRASSE</span>
 </pre></div>
 </div>
 </dd></dl>
