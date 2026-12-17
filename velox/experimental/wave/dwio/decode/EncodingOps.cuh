@@ -16,8 +16,8 @@
 
 #pragma once
 
-/// Device side access to Nimble encoding trees. Each encoding is an accessor
-/// type with
+/// Device side access to encoding trees of Nimble streams and Parquet pages.
+/// Each encoding is an accessor type with
 ///   template <typename R> static R get(context, node, row)
 /// that returns the value of 'row' of the encoding at node 'node' as R. A
 /// chunk's tree is the nested accessor type, e.g.
@@ -62,8 +62,8 @@ struct NimbleDataType {
   static constexpr uint8_t kString = 12;
 };
 
-struct NimbleContext {
-  const NimbleNode* nodes;
+struct EncodingContext {
+  const EncodingNode* nodes;
   const char* base;
   const char* aux;
 };
@@ -74,7 +74,7 @@ struct NimbleContext {
 template <typename T>
 struct NFbw {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     const auto& n = c.nodes[node];
     return static_cast<R>(
         loadBits<T>(c.base + n.dataOffset, row, n.bitWidth, n.value));
@@ -100,7 +100,7 @@ __device__ T readVarint(const char* data) {
 template <typename T>
 struct NVarint {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     const auto& n = c.nodes[node];
     auto* offsets = reinterpret_cast<const int32_t*>(c.aux + n.aux);
     return static_cast<R>(
@@ -114,7 +114,7 @@ struct NVarint {
 /// has fewer rows at the start of its 32 slots.
 template <typename T>
 __device__ T
-simdForValue(const NimbleContext& c, const NimbleNode& n, int32_t row) {
+simdForValue(const EncodingContext& c, const EncodingNode& n, int32_t row) {
   if (n.bitWidth == 0) {
     return static_cast<T>(n.value);
   }
@@ -126,7 +126,7 @@ simdForValue(const NimbleContext& c, const NimbleNode& n, int32_t row) {
 template <typename T>
 struct NSimdFor {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     return static_cast<R>(simdForValue<T>(c, c.nodes[node], row));
   }
 };
@@ -135,7 +135,7 @@ struct NSimdFor {
 /// SimdForBitpack, Delta or DeltaBlock node of unsigned values of up to 64
 /// bits. The values of Delta and DeltaBlock are made by their prepare op.
 inline __device__ uint64_t
-nimbleLeaf(const NimbleContext& c, int32_t node, int32_t row) {
+nimbleLeaf(const EncodingContext& c, int32_t node, int32_t row) {
   const auto& n = c.nodes[node];
   switch (n.encoding) {
     case NimbleEncoding::kConstant:
@@ -162,7 +162,7 @@ nimbleLeaf(const NimbleContext& c, int32_t node, int32_t row) {
 /// block may have fewer rows than the others.
 template <typename T>
 __device__ T
-blockBitsValue(const NimbleContext& c, const NimbleNode& n, int32_t row) {
+blockBitsValue(const EncodingContext& c, const EncodingNode& n, int32_t row) {
   const auto blockSize = static_cast<int32_t>(n.value & 0xffffffff);
   const auto firstBlockRows = static_cast<int32_t>(n.value >> 32);
   int32_t block = 0;
@@ -188,14 +188,14 @@ blockBitsValue(const NimbleContext& c, const NimbleNode& n, int32_t row) {
 template <typename T>
 struct NBlockBits {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     return static_cast<R>(blockBitsValue<T>(c, c.nodes[node], row));
   }
 };
 
 struct NConstant {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t) {
     return static_cast<R>(c.nodes[node].value);
   }
 };
@@ -203,7 +203,7 @@ struct NConstant {
 template <typename Indices, typename Alphabet>
 struct NDict {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     const auto& n = c.nodes[node];
     auto index = Indices::template get<uint32_t>(c, n.children[1], row);
     return Alphabet::template get<R>(c, n.children[0], index);
@@ -213,7 +213,7 @@ struct NDict {
 /// Returns the run of 'row' of RLE node 'n' by binary search in the run ends
 /// made by the prepare op.
 inline __device__ int32_t
-rleRun(const NimbleContext& c, const NimbleNode& n, int32_t row) {
+rleRun(const EncodingContext& c, const EncodingNode& n, int32_t row) {
   auto* ends = reinterpret_cast<const int32_t*>(c.aux + n.aux);
   int32_t low = 0;
   int32_t high = c.nodes[n.children[0]].numRows - 1;
@@ -231,8 +231,8 @@ rleRun(const NimbleContext& c, const NimbleNode& n, int32_t row) {
 /// Returns the bitmap of the runs of RLE node 'n' that pass the filter. It
 /// follows the run ends in the aux data if 'n' has kRunFilter.
 inline __device__ const uint32_t* rleRunFilterBits(
-    const NimbleContext& c,
-    const NimbleNode& n) {
+    const EncodingContext& c,
+    const EncodingNode& n) {
   const int32_t numRuns = c.nodes[n.children[0]].numRows;
   return reinterpret_cast<const uint32_t*>(
       c.aux + n.aux +
@@ -244,7 +244,7 @@ inline __device__ const uint32_t* rleRunFilterBits(
 template <typename Values>
 struct NRle {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     const auto& n = c.nodes[node];
     return Values::template get<R>(c, n.children[1], rleRun(c, n, row));
   }
@@ -254,7 +254,7 @@ struct NRle {
 /// aux data as 64 bits. A value of fewer bits is the low bits.
 struct NDelta {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     return static_cast<R>(
         reinterpret_cast<const uint64_t*>(c.aux + c.nodes[node].aux)[row]);
   }
@@ -265,7 +265,7 @@ struct NDelta {
 template <typename Others>
 struct NMainlyConstant {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     const auto& n = c.nodes[node];
     RankBitmap others(c.aux + n.aux, n.numRows);
     if (!others.isSet(row)) {
@@ -284,7 +284,7 @@ struct NNullable {};
 /// Values are StringViews.
 struct NString {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     const auto& n = c.nodes[node];
     auto* offsets = reinterpret_cast<const int32_t*>(c.aux + n.aux);
     const int32_t begin = offsets[row];
@@ -296,7 +296,7 @@ struct NString {
 /// A constant string. 'value' is its size and 'dataOffset' its position.
 struct NConstantString {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t) {
     const auto& n = c.nodes[node];
     return static_cast<R>(
         makeStringView(c.base + n.dataOffset, static_cast<int32_t>(n.value)));
@@ -307,7 +307,7 @@ struct NConstantString {
 template <typename Others>
 struct NMainlyConstantString {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     const auto& n = c.nodes[node];
     RankBitmap others(c.aux + n.aux, n.numRows);
     if (!others.isSet(row)) {
@@ -325,14 +325,14 @@ template <typename Accessor>
 struct NTop {
   template <typename R>
   static __device__ bool
-  read(const NimbleContext& c, int32_t node, int32_t row, R& value) {
+  read(const EncodingContext& c, int32_t node, int32_t row, R& value) {
     value = Accessor::template get<R>(c, node, row);
     return true;
   }
 
   template <typename R, WaveFilterKind kFilterKind>
   static __device__ bool readFiltered(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t row,
       const GpuDecode* op,
@@ -348,7 +348,7 @@ template <typename Values>
 struct NTop<NNullable<Values>> {
   template <typename R>
   static __device__ bool
-  read(const NimbleContext& c, int32_t node, int32_t row, R& value) {
+  read(const EncodingContext& c, int32_t node, int32_t row, R& value) {
     const auto& n = c.nodes[node];
     RankBitmap nonNulls(c.aux + n.aux, n.numRows);
     if (!nonNulls.isSet(row)) {
@@ -360,7 +360,7 @@ struct NTop<NNullable<Values>> {
 
   template <typename R, WaveFilterKind kFilterKind>
   static __device__ bool readFiltered(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t row,
       const GpuDecode* op,
@@ -383,14 +383,14 @@ template <typename Indices, typename Alphabet>
 struct NTop<NDict<Indices, Alphabet>> {
   template <typename R>
   static __device__ bool
-  read(const NimbleContext& c, int32_t node, int32_t row, R& value) {
+  read(const EncodingContext& c, int32_t node, int32_t row, R& value) {
     value = NDict<Indices, Alphabet>::template get<R>(c, node, row);
     return true;
   }
 
   template <typename R, WaveFilterKind kFilterKind>
   static __device__ bool readFiltered(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t row,
       const GpuDecode* op,
@@ -414,9 +414,9 @@ struct NTop<NDict<Indices, Alphabet>> {
 
 template <typename R, WaveFilterKind kFilterKind>
 __device__ bool
-testWithVerdict(const NimbleNode& n, const GpuDecode* op, R value) {
-  if (n.flags & NimbleNodeFlags::kHasVerdict) {
-    return (n.flags & NimbleNodeFlags::kPasses) != 0;
+testWithVerdict(const EncodingNode& n, const GpuDecode* op, R value) {
+  if (n.flags & EncodingNodeFlags::kHasVerdict) {
+    return (n.flags & EncodingNodeFlags::kPasses) != 0;
   }
   return ColumnFilter<R, kFilterKind>::test(op, value);
 }
@@ -425,14 +425,14 @@ template <>
 struct NTop<NConstant> {
   template <typename R>
   static __device__ bool
-  read(const NimbleContext& c, int32_t node, int32_t row, R& value) {
+  read(const EncodingContext& c, int32_t node, int32_t row, R& value) {
     value = NConstant::template get<R>(c, node, row);
     return true;
   }
 
   template <typename R, WaveFilterKind kFilterKind>
   static __device__ bool readFiltered(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t row,
       const GpuDecode* op,
@@ -448,14 +448,14 @@ template <typename Others>
 struct NTop<NMainlyConstant<Others>> {
   template <typename R>
   static __device__ bool
-  read(const NimbleContext& c, int32_t node, int32_t row, R& value) {
+  read(const EncodingContext& c, int32_t node, int32_t row, R& value) {
     value = NMainlyConstant<Others>::template get<R>(c, node, row);
     return true;
   }
 
   template <typename R, WaveFilterKind kFilterKind>
   static __device__ bool readFiltered(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t row,
       const GpuDecode* op,
@@ -479,14 +479,14 @@ template <typename Values>
 struct NTop<NRle<Values>> {
   template <typename R>
   static __device__ bool
-  read(const NimbleContext& c, int32_t node, int32_t row, R& value) {
+  read(const EncodingContext& c, int32_t node, int32_t row, R& value) {
     value = NRle<Values>::template get<R>(c, node, row);
     return true;
   }
 
   template <typename R, WaveFilterKind kFilterKind>
   static __device__ bool readFiltered(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t row,
       const GpuDecode* op,
@@ -494,7 +494,7 @@ struct NTop<NRle<Values>> {
       bool& nonNull) {
     const auto& n = c.nodes[node];
     nonNull = true;
-    if ((n.flags & NimbleNodeFlags::kRunFilter) == 0) {
+    if ((n.flags & EncodingNodeFlags::kRunFilter) == 0) {
       value = NRle<Values>::template get<R>(c, node, row);
       return ColumnFilter<R, kFilterKind>::test(op, value);
     }
@@ -509,9 +509,9 @@ struct NTop<NRle<Values>> {
 
 /// Reads the top of the tree of accessor 'shape' of Accessors.
 template <typename R, typename First, typename... Rest>
-__device__ bool nimbleRead(
+__device__ bool encodedRead(
     int32_t shape,
-    const NimbleContext& c,
+    const EncodingContext& c,
     int32_t node,
     int32_t row,
     R& value) {
@@ -521,7 +521,7 @@ __device__ bool nimbleRead(
     if (shape == 0) {
       return NTop<First>::template read<R>(c, node, row, value);
     }
-    return nimbleRead<R, Rest...>(shape - 1, c, node, row, value);
+    return encodedRead<R, Rest...>(shape - 1, c, node, row, value);
   }
 }
 
@@ -530,9 +530,9 @@ template <
     WaveFilterKind kFilterKind,
     typename First,
     typename... Rest>
-__device__ bool nimbleReadFiltered(
+__device__ bool encodedReadFiltered(
     int32_t shape,
-    const NimbleContext& c,
+    const EncodingContext& c,
     int32_t node,
     int32_t row,
     const GpuDecode* op,
@@ -546,38 +546,38 @@ __device__ bool nimbleReadFiltered(
       return NTop<First>::template readFiltered<R, kFilterKind>(
           c, node, row, op, value, nonNull);
     }
-    return nimbleReadFiltered<R, kFilterKind, Rest...>(
+    return encodedReadFiltered<R, kFilterKind, Rest...>(
         shape - 1, c, node, row, op, value, nonNull);
   }
 }
 
-/// The format type of decodeColumn() for Nimble encoding trees.
-struct NimbleFormat {
-  static __device__ NimbleContext context(const GpuDecode* op) {
-    const auto& nimble = op->data.nimble;
+/// The format type of decodeColumn() for encoding trees.
+struct EncodedFormat {
+  static __device__ EncodingContext context(const GpuDecode* op) {
+    const auto& nimble = op->data.encoded;
     return {nimble.nodes, nimble.column.base, nimble.column.aux};
   }
 
   template <typename R, typename... Accessors>
   static __device__ bool read(
       int32_t shape,
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t row,
       R& value) {
-    return nimbleRead<R, Accessors...>(shape, c, node, row, value);
+    return encodedRead<R, Accessors...>(shape, c, node, row, value);
   }
 
   template <typename R, WaveFilterKind kFilterKind, typename... Accessors>
   static __device__ bool readFiltered(
       int32_t shape,
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t row,
       const GpuDecode* op,
       R& value,
       bool& nonNull) {
-    return nimbleReadFiltered<R, kFilterKind, Accessors...>(
+    return encodedReadFiltered<R, kFilterKind, Accessors...>(
         shape, c, node, row, op, value, nonNull);
   }
 };
@@ -585,7 +585,7 @@ struct NimbleFormat {
 /// encoding of nimbleLeaf() or BlockBitPacking. Used by prepare ops, where
 /// the encoding of a child is not a template parameter.
 inline __device__ uint64_t
-nimbleScalar(const NimbleContext& c, int32_t node, int32_t row) {
+nimbleScalar(const EncodingContext& c, int32_t node, int32_t row) {
   const auto& n = c.nodes[node];
   if (n.encoding == NimbleEncoding::kBlockBitPacking ||
       n.encoding == NimbleEncoding::kBlockBitPackingV2) {
@@ -598,17 +598,25 @@ nimbleScalar(const NimbleContext& c, int32_t node, int32_t row) {
 /// encodings whose encoding is not a template parameter.
 struct NScalar {
   template <typename R>
-  static __device__ R get(const NimbleContext& c, int32_t node, int32_t row) {
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
     return static_cast<R>(nimbleScalar(c, node, row));
   }
 };
 
-/// Bool encodings of nulls and isCommon flags. setBits() sets bits [first,
-/// first + numRows) of 'bits' for the rows whose value is 'polarity'.
+/// Bool encodings of nulls, isCommon flags and BOOLEAN values. setBits() sets
+/// bits [first, first + numRows) of 'bits' for the rows whose value is
+/// 'polarity'. get() returns the value of a row as 0 or 1.
 struct NBoolTrivial {
+  template <typename R>
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
+    const auto* bytes =
+        reinterpret_cast<const uint8_t*>(c.base + c.nodes[node].dataOffset);
+    return static_cast<R>((bytes[row >> 3] >> (row & 7)) & 1);
+  }
+
   template <int32_t kBlockSize>
   static __device__ void setBits(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t first,
       int32_t numRows,
@@ -624,9 +632,16 @@ struct NBoolTrivial {
 };
 
 struct NBoolConstant {
+  template <typename R>
+  static __device__ R
+  get(const EncodingContext& c, int32_t node, int32_t
+      /*row*/) {
+    return static_cast<R>(c.nodes[node].value != 0);
+  }
+
   template <int32_t kBlockSize>
   static __device__ void setBits(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t first,
       int32_t numRows,
@@ -642,9 +657,32 @@ struct NBoolConstant {
 /// The rows at 'Positions' have 'value', the others the opposite.
 template <typename Positions>
 struct NSparseBool {
+  // The positions ascend. A row has the sparse value if it is one of them.
+  template <typename R>
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
+    const auto& n = c.nodes[node];
+    const bool sparse = n.value != 0;
+    int32_t low{0};
+    int32_t high = c.nodes[n.children[0]].numRows - 1;
+    while (low <= high) {
+      const int32_t middle = (low + high) / 2;
+      const auto position =
+          Positions::template get<int32_t>(c, n.children[0], middle);
+      if (position == row) {
+        return static_cast<R>(sparse);
+      }
+      if (position < row) {
+        low = middle + 1;
+      } else {
+        high = middle - 1;
+      }
+    }
+    return static_cast<R>(!sparse);
+  }
+
   template <int32_t kBlockSize>
   static __device__ void setBits(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t first,
       int32_t numRows,
@@ -672,9 +710,18 @@ struct NSparseBool {
 /// Runs of 'Lengths' alternate, starting with the initial value in 'value'.
 template <typename Lengths>
 struct NBoolRle {
+  // The run of a row is found in the run ends made by prepareRunEnds, which
+  // runs only for BOOLEAN values, not for nulls.
+  template <typename R>
+  static __device__ R get(const EncodingContext& c, int32_t node, int32_t row) {
+    const auto& n = c.nodes[node];
+    const bool initial = n.value != 0;
+    return static_cast<R>(initial != ((rleRun(c, n, row) & 1) != 0));
+  }
+
   template <int32_t kBlockSize>
   static __device__ void setBits(
-      const NimbleContext& c,
+      const EncodingContext& c,
       int32_t node,
       int32_t first,
       int32_t /*numRows*/,
@@ -707,7 +754,7 @@ struct NBoolRle {
 /// time.
 template <int32_t kBlockSize>
 __device__ void nimbleBoolBits(
-    const NimbleContext& c,
+    const EncodingContext& c,
     int32_t node,
     int32_t first,
     int32_t numRows,
@@ -739,8 +786,8 @@ __device__ void nimbleBoolBits(
 // template parameters. A prepare op of a node runs after the prepare ops of
 // the nodes below it. See DecodeSignature::call().
 
-inline __device__ NimbleContext prepareContext(const GpuDecode* op) {
-  const auto& nimble = op->data.nimble;
+inline __device__ EncodingContext prepareContext(const GpuDecode* op) {
+  const auto& nimble = op->data.encoded;
   return {nimble.nodes, nimble.column.base, nimble.column.aux};
 }
 
@@ -750,7 +797,7 @@ inline __device__ NimbleContext prepareContext(const GpuDecode* op) {
 /// flag per row. 'Accessors' are the shapes of the chunks.
 template <int32_t kBlockSize, typename... Accessors>
 __device__ void prepareLengths(GpuDecode* op) {
-  const auto& nimble = op->data.nimble;
+  const auto& nimble = op->data.encoded;
   const auto c = prepareContext(op);
   auto* offsets = nimble.column.offsets;
   auto* nulls =
@@ -765,7 +812,7 @@ __device__ void prepareLengths(GpuDecode* op) {
       uint32_t length = 0;
       bool nonNull = false;
       if (row < numRows) {
-        nonNull = nimbleRead<uint32_t, Accessors...>(
+        nonNull = encodedRead<uint32_t, Accessors...>(
             chunk.shape, c, chunk.root, row, length);
         nulls[chunk.firstRow + row] = nonNull ? kNotNull : kNull;
       }
@@ -794,7 +841,7 @@ __device__ void prepareLengths(GpuDecode* op) {
 /// array instead of reading out of bounds.
 template <int32_t kBlockSize, typename... Accessors>
 __device__ void prepareArrayOffsets(GpuDecode* op) {
-  const auto& nimble = op->data.nimble;
+  const auto& nimble = op->data.encoded;
   const auto c = prepareContext(op);
   const int32_t streamRows = nimble.column.streamRows;
   auto* starts = nimble.column.offsets;
@@ -806,7 +853,7 @@ __device__ void prepareArrayOffsets(GpuDecode* op) {
     const int32_t numRows = c.nodes[chunk.root].numRows;
     for (auto row = threadIdx.x; row < numRows; row += kBlockSize) {
       uint32_t index = 0;
-      const bool nonNull = nimbleRead<uint32_t, Accessors...>(
+      const bool nonNull = encodedRead<uint32_t, Accessors...>(
           chunk.shape, c, chunk.root, row, index);
       int32_t start = 0;
       int32_t end = 0;
@@ -829,7 +876,7 @@ __device__ void prepareArrayOffsets(GpuDecode* op) {
 /// encodings of its chunks. The bitmap is at the start of the aux data.
 template <int32_t kBlockSize>
 __device__ void prepareStructNulls(GpuDecode* op) {
-  const auto& nimble = op->data.nimble;
+  const auto& nimble = op->data.encoded;
   const auto c = prepareContext(op);
   const auto& last = nimble.column.chunks[nimble.column.numChunks - 1];
   const int32_t numRows = last.firstRow + c.nodes[last.root].numRows;
@@ -857,9 +904,9 @@ __device__ void prepareStructNulls(GpuDecode* op) {
 template <int32_t kBlockSize, typename Lengths>
 __device__ void prepareStringOffsets(GpuDecode* op) {
   const auto c = prepareContext(op);
-  const auto& n = c.nodes[op->data.nimble.node];
+  const auto& n = c.nodes[op->data.encoded.node];
   auto* offsets =
-      reinterpret_cast<int32_t*>(op->data.nimble.column.aux + n.aux);
+      reinterpret_cast<int32_t*>(op->data.encoded.column.aux + n.aux);
   __shared__ int32_t total;
   int32_t start = 0;
   for (int32_t first = 0; first < n.numRows; first += kBlockSize) {
@@ -887,8 +934,8 @@ __device__ void prepareStringOffsets(GpuDecode* op) {
 template <int32_t kBlockSize, bool kNullable, typename Bools>
 __device__ void prepareRankBitmap(GpuDecode* op) {
   const auto c = prepareContext(op);
-  const auto& n = c.nodes[op->data.nimble.node];
-  char* aux = op->data.nimble.column.aux + n.aux;
+  const auto& n = c.nodes[op->data.encoded.node];
+  char* aux = op->data.encoded.column.aux + n.aux;
   auto* counts = reinterpret_cast<int32_t*>(aux);
   auto* bits =
       reinterpret_cast<uint64_t*>(aux + RankBitmap::countBytes(n.numRows));
@@ -909,8 +956,8 @@ __device__ void prepareRankBitmap(GpuDecode* op) {
 /// run lengths in child 0.
 template <int32_t kBlockSize, typename Lengths>
 __device__ void
-makeRunEnds(GpuDecode* op, const NimbleContext& c, const NimbleNode& n) {
-  auto* ends = reinterpret_cast<int32_t*>(op->data.nimble.column.aux + n.aux);
+makeRunEnds(GpuDecode* op, const EncodingContext& c, const EncodingNode& n) {
+  auto* ends = reinterpret_cast<int32_t*>(op->data.encoded.column.aux + n.aux);
   __shared__ int32_t total;
   const int32_t numRuns = c.nodes[n.children[0]].numRows;
   int32_t start = 0;
@@ -935,7 +982,7 @@ makeRunEnds(GpuDecode* op, const NimbleContext& c, const NimbleNode& n) {
 template <int32_t kBlockSize, typename Lengths>
 __device__ void prepareRunEnds(GpuDecode* op) {
   const auto c = prepareContext(op);
-  makeRunEnds<kBlockSize, Lengths>(op, c, c.nodes[op->data.nimble.node]);
+  makeRunEnds<kBlockSize, Lengths>(op, c, c.nodes[op->data.encoded.node]);
 }
 
 /// Returns true if 'value' passes the filter of 'op'. A number is tested as
@@ -963,7 +1010,7 @@ template <
     typename Values>
 __device__ void prepareRunFilter(GpuDecode* op) {
   const auto c = prepareContext(op);
-  const auto& n = c.nodes[op->data.nimble.node];
+  const auto& n = c.nodes[op->data.encoded.node];
   makeRunEnds<kBlockSize, Lengths>(op, c, n);
   const int32_t numRuns = c.nodes[n.children[0]].numRows;
   auto* passing = const_cast<uint32_t*>(rleRunFilterBits(c, n));
@@ -1044,9 +1091,9 @@ template <
     typename Bools>
 __device__ void prepareDelta(GpuDecode* op) {
   const auto c = prepareContext(op);
-  const auto& n = c.nodes[op->data.nimble.node];
+  const auto& n = c.nodes[op->data.encoded.node];
   auto* values =
-      reinterpret_cast<uint64_t*>(op->data.nimble.column.aux + n.aux);
+      reinterpret_cast<uint64_t*>(op->data.encoded.column.aux + n.aux);
   auto* runBases = values + n.numRows;
   auto* isRestatement = runBases + c.nodes[n.children[1]].numRows;
   Bools::template setBits<kBlockSize>(
@@ -1078,9 +1125,9 @@ __device__ void prepareDelta(GpuDecode* op) {
 template <int32_t kBlockSize>
 __device__ void prepareDeltaBlock(GpuDecode* op) {
   const auto c = prepareContext(op);
-  const auto& n = c.nodes[op->data.nimble.node];
+  const auto& n = c.nodes[op->data.encoded.node];
   auto* values =
-      reinterpret_cast<uint64_t*>(op->data.nimble.column.aux + n.aux);
+      reinterpret_cast<uint64_t*>(op->data.encoded.column.aux + n.aux);
   const auto blockSize = static_cast<int32_t>(n.value);
   // The base value, payload offset and bit width of each block.
   const auto* blocks = reinterpret_cast<const uint64_t*>(c.base + n.dataOffset);
@@ -1109,9 +1156,9 @@ __device__ void prepareDeltaBlock(GpuDecode* op) {
 template <int32_t kBlockSize>
 __device__ void prepareVarintOffsets(GpuDecode* op) {
   const auto c = prepareContext(op);
-  const auto& n = c.nodes[op->data.nimble.node];
+  const auto& n = c.nodes[op->data.encoded.node];
   auto* offsets =
-      reinterpret_cast<int32_t*>(op->data.nimble.column.aux + n.aux);
+      reinterpret_cast<int32_t*>(op->data.encoded.column.aux + n.aux);
   auto* bytes = reinterpret_cast<const uint8_t*>(c.base + n.dataOffset);
   __shared__ int32_t total;
   if (threadIdx.x == 0) {
@@ -1144,10 +1191,10 @@ template <
     typename Alphabet>
 __device__ void prepareAlphabet(GpuDecode* op) {
   const auto c = prepareContext(op);
-  const auto& n = c.nodes[op->data.nimble.node];
+  const auto& n = c.nodes[op->data.encoded.node];
   const int32_t numValues = c.nodes[n.children[0]].numRows;
   auto* passing =
-      reinterpret_cast<uint32_t*>(op->data.nimble.column.aux + n.aux);
+      reinterpret_cast<uint32_t*>(op->data.encoded.column.aux + n.aux);
   for (int32_t first = 0; first < numValues; first += kBlockSize) {
     const auto i = first + threadIdx.x;
     bool pass = false;

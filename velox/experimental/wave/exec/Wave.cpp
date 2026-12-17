@@ -620,8 +620,10 @@ void WaveStream::ensureVector(
       (op.type->isArray() || op.type->isMap())) {
     vector->ensureOverrides();
   }
-  if (!op.inputs.empty() && op.type->isRow()) {
-    vector->ensureFields();
+  // A struct from an expression or a whole struct column of a scan, whose
+  // field vectors the scan fills.
+  if (op.type->isRow()) {
+    vector->ensureFields(!op.inputs.empty());
   }
   if (op.varlenAllocates || op.varlenMayGiveUp) {
     std::vector<WaveVector::BodySite> body;
