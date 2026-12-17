@@ -407,8 +407,7 @@ bool FileSplitReader::filterOnStats(
           *baseReader_->rowType(),
           fileSplit_->partitionKeys,
           *partitionKeys_,
-          fileConfig_->readTimestampPartitionValueAsLocalTime(
-              connectorQueryCtx_->sessionProperties())) &&
+          readTimestampPartitionValueAsLocalTime()) &&
       common::testFilters(*scanSpec_, *baseReader_)) {
     ++runtimeStats.processedSplits;
     return true;
@@ -530,10 +529,14 @@ void FileSplitReader::setPartitionValue(
       type,
       value,
       connectorQueryCtx_->memoryPool(),
-      fileConfig_->readTimestampPartitionValueAsLocalTime(
-          connectorQueryCtx_->sessionProperties()),
+      readTimestampPartitionValueAsLocalTime(),
       it->second->isPartitionDateValueDaysSinceEpoch());
   spec->setConstantValue(constant);
+}
+
+bool FileSplitReader::readTimestampPartitionValueAsLocalTime() const {
+  return fileConfig_->readTimestampPartitionValueAsLocalTime(
+      connectorQueryCtx_->sessionProperties());
 }
 
 namespace {

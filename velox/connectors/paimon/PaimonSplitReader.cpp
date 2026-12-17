@@ -314,12 +314,10 @@ PaimonSplitReader::makeFileConnectorSplit(
   // that reads survive renamed and dropped columns. Paimon ORC files keep the
   // IDs in "paimon.id" attributes, and the ORC reader reads only "iceberg.id".
 
-  // Primary-key files put the key, sequence number and row kind columns
-  // before the table columns, so bind table columns to file columns by name.
-  std::optional<dwio::common::ColumnMappingMode> columnMappingMode;
-  if (paimonSplit.tableType() == PaimonTableType::kPrimaryKey) {
-    columnMappingMode = dwio::common::ColumnMappingMode::kName;
-  }
+  // Files bind table columns by name: primary-key files put the key, sequence
+  // number and row kind columns before the table columns, and the table schema
+  // of a scan leaves out columns the engine cannot read, which shifts the
+  // positions of later columns.
   return std::make_shared<connector::FileConnectorSplit>(
       paimonSplit.connectorId,
       dataFile.path,
@@ -330,7 +328,7 @@ PaimonSplitReader::makeFileConnectorSplit(
       /*cacheable=*/true,
       /*_properties=*/std::nullopt,
       paimonSplit.partitionKeys(),
-      columnMappingMode);
+      dwio::common::ColumnMappingMode::kName);
 }
 
 } // namespace facebook::velox::connector::paimon
