@@ -405,12 +405,13 @@ struct FormatDateTimeFunction : public TimestampWithTimezoneSupport<T> {
   }
 
   FOLLY_ALWAYS_INLINE void setFormatter(const arg_type<Varchar>& formatString) {
-    buildJodaDateTimeFormatter(
-        std::string_view(formatString.data(), formatString.size()))
-        .thenOrThrow([this](auto formatter) {
-          jodaDateTime_ = formatter;
-          maxResultSize_ = jodaDateTime_->maxResultSize(sessionTimeZone_);
-        });
+    jodaDateTime_ =
+        buildJodaDateTimeFormatter(
+            std::string_view(formatString.data(), formatString.size()))
+            .thenOrThrow(std::identity{}, [&](const Status& status) {
+              VELOX_USER_FAIL("{}", status.message());
+            });
+    maxResultSize_ = jodaDateTime_->maxResultSize(sessionTimeZone_);
   }
 
   void format(

@@ -5299,10 +5299,12 @@ TEST_F(DateTimeFunctionsTest, formatDateTime) {
           parseTimestamp("1970-01-01 00:00:00"), "YYYY-MM-dd HH:mm:ss"));
 
   // User format errors or unsupported errors.
-  EXPECT_THROW(
-      formatDatetime(parseTimestamp("1970-01-01"), "q"), VeloxUserError);
-  EXPECT_THROW(
-      formatDatetime(parseTimestamp("1970-01-01"), "'abcd"), VeloxUserError);
+  VELOX_ASSERT_THROW(
+      formatDatetime(parseTimestamp("1970-01-01"), "q"),
+      "Specifier q is not supported.");
+  VELOX_ASSERT_THROW(
+      formatDatetime(parseTimestamp("1970-01-01"), "'abcd"),
+      "No closing single quote for literal");
 
   // Time zone name patterns aren't supported when there isn't a time zone
   // available.
