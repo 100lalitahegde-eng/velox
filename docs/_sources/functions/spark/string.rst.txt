@@ -620,6 +620,7 @@ String Functions
     of the final delimiter (counting from the right). If ``count`` is 0 or ``delim`` is empty,
     returns empty string.
     If ``delim`` is not found or found fewer times than ``count``, returns the original input string.
+    Spark 3.5 to 4.2 throw ``NegativeArraySizeException`` instead when ``count`` is -2147483648.
     ``delim`` is case-sensitive. It also takes into account overlapping strings. ::
 
         SELECT substring_index('Spark.SQL', '.', 1); -- "Spark"
