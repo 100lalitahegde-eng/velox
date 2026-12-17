@@ -915,6 +915,22 @@ TEST_F(E2EWriterTest, flatMapVectorIntoMapColumn) {
       BaseVector::wrapInDictionary(nullptr, indices, map->size(), flatMap),
       BaseVector::wrapInDictionary(nullptr, indices, map->size(), map),
       false);
+  testRoundTrip(
+      BaseVector::wrapInDictionary(nullptr, indices, map->size(), flatMap),
+      BaseVector::wrapInDictionary(nullptr, indices, map->size(), map),
+      true);
+
+  auto noNullsMap =
+      maker.mapVector({0, 2, 2, 4, 4, 5}, map->mapKeys(), map->mapValues());
+  auto noNullsFlatMap = FlatMapVector::fromMapVector(*noNullsMap);
+  for (const auto flatColumn : {false, true}) {
+    testRoundTrip(
+        BaseVector::wrapInDictionary(
+            nullptr, indices, noNullsMap->size(), noNullsFlatMap),
+        BaseVector::wrapInDictionary(
+            nullptr, indices, noNullsMap->size(), noNullsMap),
+        flatColumn);
+  }
 }
 
 TEST_F(E2EWriterTest, flatMapConfigSingleColumn) {
