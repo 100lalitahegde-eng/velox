@@ -94,7 +94,6 @@ TEST(IcebergTableHandleTest, defaultFields) {
 
   auto handle = makeMinimal();
 
-  ASSERT_EQ(handle->tableName(), "test_table");
   ASSERT_EQ(handle->name(), "test_table");
   ASSERT_FALSE(handle->isChangelogQuery());
   ASSERT_TRUE(handle->dataColumnHandles().empty());
@@ -242,7 +241,7 @@ TEST(IcebergTableHandleTest, serdeMinimal) {
       handle->serialize(), /*context=*/nullptr);
 
   ASSERT_EQ(clone->connectorId(), handle->connectorId());
-  ASSERT_EQ(clone->tableName(), handle->tableName());
+  ASSERT_EQ(clone->name(), handle->name());
   ASSERT_TRUE(clone->subfieldFilters().empty());
   ASSERT_EQ(clone->remainingFilter(), nullptr);
   ASSERT_EQ(clone->dataColumns(), nullptr);
@@ -309,7 +308,7 @@ TEST(IcebergTableHandleTest, serdeFullyPopulated) {
 
   // HiveTableHandle fields.
   ASSERT_EQ(clone->connectorId(), handle->connectorId());
-  ASSERT_EQ(clone->tableName(), handle->tableName());
+  ASSERT_EQ(clone->name(), handle->name());
   ASSERT_EQ(clone->dataColumns()->toString(), dataColumns->toString());
   ASSERT_EQ(clone->dataColumnFieldIds(), handle->dataColumnFieldIds());
   ASSERT_EQ(clone->indexColumns(), handle->indexColumns());
