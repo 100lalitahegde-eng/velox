@@ -1628,7 +1628,9 @@ VectorPtr MapVector::slice(vector_size_t offset, vector_size_t length) const {
       sizes_ ? Buffer::slice<vector_size_t>(sizes_, offset, length, pool_)
              : sizes_,
       keys_,
-      values_);
+      values_,
+      std::nullopt,
+      sortedKeys_);
 }
 
 void MapVector::validate(const VectorValidateOptions& options) const {
