@@ -2165,6 +2165,136 @@ TEST_P(NimbleRowIteratorTest, progressiveSeekAndSetForGet) {
   nimbleIter->setProgressiveDecode(false);
 }
 
+// Narrow subfield projection (< 80% of stripe bytes) caches and reads only the
+// projected streams individually instead of pulling the full stripe into cache.
+TEST_P(NimbleRowIteratorTest, projectedSubfieldsCacheStreamsIndividually) {
+  const auto rowType = ROW(
+      {{"key", BIGINT()},
+       {"c1", INTEGER()},
+       {"c2", VARCHAR()},
+       {"c3", VARCHAR()},
+       {"c4", VARCHAR()},
+       {"c1Copy", INTEGER()}});
+  constexpr int32_t kNumRows = 128;
+  std::vector<int64_t> keys;
+  std::vector<int32_t> c1s;
+  std::vector<std::string> c2s;
+  std::vector<std::string> c3s;
+  std::vector<std::string> c4s;
+  std::mt19937 rng{42};
+  auto randomPayload = [&rng]() {
+    std::string out(256, '\0');
+    for (char& ch : out) {
+      ch = static_cast<char>('!' + (rng() % 90));
+    }
+    return out;
+  };
+  for (int32_t i = 0; i < kNumRows; ++i) {
+    keys.push_back(i * 2);
+    c1s.push_back(i * 10);
+    c2s.push_back(randomPayload());
+    c3s.push_back(randomPayload());
+    c4s.push_back(randomPayload());
+  }
+  auto batch = vectorMaker_->rowVector(
+      {"key", "c1", "c2", "c3", "c4", "c1Copy"},
+      {vectorMaker_->flatVector<int64_t>(keys),
+       vectorMaker_->flatVector<int32_t>(c1s),
+       vectorMaker_->flatVector<std::string>(c2s),
+       vectorMaker_->flatVector<std::string>(c3s),
+       vectorMaker_->flatVector<std::string>(c4s),
+       vectorMaker_->flatVector<int32_t>(c1s)});
+
+  // Use deterministic encoded bytes so the identical columns share a stream.
+  WriterOptions writerOptions;
+  writerOptions.encodingSelectionPolicyCreator =
+      [encodingFactory = ManualEncodingSelectionPolicyFactory{
+           {{EncodingType::Trivial, 1.0f}},
+           /*compressionOptions=*/std::nullopt}](DataType dataType) {
+        return encodingFactory.createPolicy(dataType);
+      };
+  writerOptions.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  writerOptions.clusterIndexKeyStreamLayout = index::KeyStreamLayout::kStripe;
+  writerOptions.enableStreamChecksums = false;
+  writerOptions.enableStreamDeduplication = true;
+  writeBatches({batch}, std::move(writerOptions));
+  ASSERT_EQ(countDeduplicatedStreams(), 1);
+
+  const auto createCachedRowIterator =
+      [&](const std::vector<Subfield>& subfields) {
+        auto projector = createProjectorWithFileHandle(
+            subfields,
+            makeFileHandle(),
+            /*setDataIoStats=*/true,
+            /*setMetadataIoStats=*/true,
+            /*setIndexIoStats=*/true,
+            /*cacheData=*/true);
+        NimbleIterator::Options options;
+        options.cacheEncodingView = currentTestParam().cacheEncodingView;
+        return NimbleIterator::createRowIterator(
+            std::move(projector),
+            leafPool_.get(),
+            compactRowDecoder(),
+            options);
+      };
+
+  std::vector<Subfield> narrowSubfields;
+  narrowSubfields.emplace_back("c1");
+  narrowSubfields.emplace_back("c1Copy");
+  uint64_t narrowBytes{0};
+  uint64_t narrowStorageBytes{0};
+  {
+    TestNimbleIterator narrowIter{createCachedRowIterator(narrowSubfields)};
+    const auto bytesBeforeNarrow = dataIoStats_->rawBytesRead();
+    const auto storageBytesBeforeNarrow = dataIoStats_->read().sum();
+    narrowIter.seek(makePointLookup(rowType, {"key"}, 20));
+    ASSERT_TRUE(narrowIter.valid());
+    auto actual = velox::row::CompactRow::deserialize(
+        {narrowIter.value()},
+        ROW({"c1", "c1Copy"}, INTEGER()),
+        leafPool_.get());
+    EXPECT_EQ(actual->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 100);
+    EXPECT_EQ(actual->childAt(1)->asFlatVector<int32_t>()->valueAt(0), 100);
+    narrowBytes = dataIoStats_->rawBytesRead() - bytesBeforeNarrow;
+    narrowStorageBytes = dataIoStats_->read().sum() - storageBytesBeforeNarrow;
+  }
+
+  std::vector<Subfield> fullSubfields;
+  fullSubfields.emplace_back("c1");
+  fullSubfields.emplace_back("c2");
+  fullSubfields.emplace_back("c3");
+  fullSubfields.emplace_back("c4");
+  fullSubfields.emplace_back("c1Copy");
+  uint64_t fullBytes{0};
+  uint64_t fullStorageBytes{0};
+  {
+    TestNimbleIterator fullIter{createCachedRowIterator(fullSubfields)};
+    const auto bytesBeforeFull = dataIoStats_->rawBytesRead();
+    const auto storageBytesBeforeFull = dataIoStats_->read().sum();
+    fullIter.seek(makePointLookup(rowType, {"key"}, 20));
+    ASSERT_TRUE(fullIter.valid());
+    auto actual = velox::row::CompactRow::deserialize(
+        {fullIter.value()},
+        ROW(
+            {{"c1", INTEGER()},
+             {"c2", VARCHAR()},
+             {"c3", VARCHAR()},
+             {"c4", VARCHAR()},
+             {"c1Copy", INTEGER()}}),
+        leafPool_.get());
+    EXPECT_EQ(actual->childAt(0)->asFlatVector<int32_t>()->valueAt(0), 100);
+    EXPECT_EQ(
+        actual->childAt(1)->asFlatVector<velox::StringView>()->valueAt(0).str(),
+        c2s[10]);
+    EXPECT_EQ(actual->childAt(4)->asFlatVector<int32_t>()->valueAt(0), 100);
+    fullBytes = dataIoStats_->rawBytesRead() - bytesBeforeFull;
+    fullStorageBytes = dataIoStats_->read().sum() - storageBytesBeforeFull;
+  }
+  EXPECT_LT(narrowBytes, fullBytes);
+  EXPECT_GT(narrowStorageBytes, 0);
+  EXPECT_LT(narrowStorageBytes, fullStorageBytes);
+}
+
 INSTANTIATE_TEST_SUITE_P(
     AllCacheParams,
     NimbleRowIteratorTest,

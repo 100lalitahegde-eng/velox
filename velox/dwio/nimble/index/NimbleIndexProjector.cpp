@@ -1859,6 +1859,70 @@ void NimbleIndexProjector::enqueueStripeStreams(
     std::span<std::optional<uint32_t>> dataInputIndices) {
   NIMBLE_CHECK_EQ(dataInputIndices.size(), streams.size());
   if (dataInput_->cached()) {
+    std::vector<std::pair<size_t, velox::common::Region>> projectedRegions;
+    projectedRegions.reserve(streams.size());
+    for (size_t streamIndex = 0; streamIndex < streams.size(); ++streamIndex) {
+      const auto& stream = streams[streamIndex];
+      if (stream.size == 0) {
+        continue;
+      }
+      projectedRegions.emplace_back(
+          streamIndex,
+          velox::common::Region{
+              stripeOffset + stream.offset,
+              uint64_t{stream.size} + streamTrailerSize_});
+    }
+    std::sort(
+        projectedRegions.begin(),
+        projectedRegions.end(),
+        [](const auto& lhs, const auto& rhs) {
+          if (lhs.second.offset != rhs.second.offset) {
+            return lhs.second.offset < rhs.second.offset;
+          }
+          return lhs.second.length > rhs.second.length;
+        });
+    // Merge any identical or overlapping stream extents into disjoint groups
+    // so aliased or contained regions are neither double-counted nor split
+    // across overlapping cache groups.
+    std::vector<velox::common::Region> mergedGroups;
+    mergedGroups.reserve(projectedRegions.size());
+    uint64_t projectedBytes{0};
+    for (const auto& [_, region] : projectedRegions) {
+      const uint64_t regionEnd = region.offset + region.length;
+      if (mergedGroups.empty() ||
+          region.offset >=
+              mergedGroups.back().offset + mergedGroups.back().length) {
+        mergedGroups.push_back(region);
+      } else {
+        auto& back = mergedGroups.back();
+        const uint64_t mergedEnd =
+            std::max(back.offset + back.length, regionEnd);
+        back.length = mergedEnd - back.offset;
+      }
+    }
+    for (const auto& group : mergedGroups) {
+      projectedBytes += group.length;
+    }
+    // When subfield projection selects < 80% of the stripe's bytes, cache and
+    // read each projected stream group individually so narrow projections avoid
+    // pulling and caching unused column streams on cache miss.
+    if (!mergedGroups.empty() && projectedBytes * 5 < stripeSize * 4) {
+      size_t groupIndex{0};
+      bool groupStarted{false};
+      for (const auto& [streamIndex, region] : projectedRegions) {
+        while (region.offset >= mergedGroups[groupIndex].offset +
+                   mergedGroups[groupIndex].length) {
+          ++groupIndex;
+          groupStarted = false;
+        }
+        if (!groupStarted) {
+          dataInput_->startGroup(mergedGroups[groupIndex]);
+          groupStarted = true;
+        }
+        dataInputIndices[streamIndex] = dataInput_->enqueue(region);
+      }
+      return;
+    }
     dataInput_->startGroup(velox::common::Region{stripeOffset, stripeSize});
   } else {
     dataInput_->startGroup();
