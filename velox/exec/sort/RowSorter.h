@@ -45,13 +45,12 @@ class RowSorter {
     std::vector<CompareFlags> compareFlags;
 
     /// Normalizes the keys into a buffer that is sorted with fast word
-    /// comparisons, when the config allows it for the container. Otherwise
-    /// compares rows directly.
+    /// comparisons, when the config allows it for the container: the
+    /// container has at least 'minNumRows' rows and the first key normalizes.
+    /// Otherwise compares rows directly.
     std::optional<common::PrefixSortConfig> prefixSortConfig;
 
-    /// The algorithm when comparing rows directly without a prefix sort
-    /// config. With a config, rows that are not normalized are sorted with
-    /// std::sort.
+    /// The algorithm when comparing rows directly.
     RowCompareAlgorithm compareAlgorithm{RowCompareAlgorithm::kStdSort};
 
     /// Skips sorting when the rows are already in order, so that rows that tie
@@ -69,8 +68,8 @@ class RowSorter {
   /// order, and so left as they were.
   static constexpr std::string_view kNumPresortedRows{"numPresortedRows"};
 
-  /// Sorts 'rows', pointers to rows of the container. A sort with normalized
-  /// keys throws if 'cancellationToken' is cancelled during the sort.
+  /// Sorts 'rows', pointers to rows of the container. Checks
+  /// 'cancellationToken' periodically and throws if it observes cancellation.
   void sort(
       std::span<char*> rows,
       const folly::CancellationToken& cancellationToken = {}) const;
@@ -80,6 +79,10 @@ class RowSorter {
   uint64_t maxRequiredBytes() const;
 
  private:
+  // Returns true if the config allows normalizing the keys of the container's
+  // rows.
+  bool mayNormalizeKeys() const;
+
   const RowContainer* const rowContainer_;
   const Options options_;
   memory::MemoryPool* const pool_;

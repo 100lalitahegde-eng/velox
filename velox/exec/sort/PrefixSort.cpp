@@ -15,6 +15,8 @@
  */
 #include "velox/exec/sort/PrefixSort.h"
 
+#include "velox/exec/sort/RowSorter.h"
+
 using namespace facebook::velox::exec::prefixsort;
 
 namespace facebook::velox::exec {
@@ -253,7 +255,9 @@ FOLLY_ALWAYS_INLINE int PrefixSort::compareAllNormalizedKeys(
       (uint64_t*)left, (uint64_t*)right, sortLayout_.normalizedBufferSize);
 }
 
-int PrefixSort::comparePartNormalizedKeys(char* left, char* right) {
+FOLLY_ALWAYS_INLINE int PrefixSort::comparePartNormalizedKeys(
+    char* left,
+    char* right) {
   int result = compareAllNormalizedKeys(left, right);
   if (result != 0) {
     return result;
@@ -277,7 +281,11 @@ PrefixSort::PrefixSort(
     const RowContainer* rowContainer,
     const PrefixSortLayout& sortLayout,
     memory::MemoryPool* pool)
-    : rowContainer_(rowContainer), sortLayout_(sortLayout), pool_(pool) {}
+    : rowContainer_(rowContainer), sortLayout_(sortLayout), pool_(pool) {
+  VELOX_CHECK(
+      sortLayout_.hasNormalizedKeys,
+      "The prefix sort layout must normalize at least one key");
+}
 
 void PrefixSort::extractRowAndEncodePrefixKeys(char* row, char* prefixBuffer) {
   for (auto i = 0; i < sortLayout_.numNormalizedKeys; ++i) {
@@ -309,73 +317,31 @@ void PrefixSort::extractRowAndEncodePrefixKeys(char* row, char* prefixBuffer) {
 }
 
 // static.
+void PrefixSort::sort(
+    const RowContainer* rowContainer,
+    const std::vector<CompareFlags>& compareFlags,
+    const velox::common::PrefixSortConfig& config,
+    memory::MemoryPool* pool,
+    std::span<char*> rows,
+    const folly::CancellationToken& cancellationToken) {
+  RowSorter(
+      rowContainer,
+      {.compareFlags = compareFlags, .prefixSortConfig = config},
+      pool)
+      .sort(rows, cancellationToken);
+}
+
+// static.
 uint64_t PrefixSort::maxRequiredBytes(
     const RowContainer* rowContainer,
     const std::vector<CompareFlags>& compareFlags,
     const velox::common::PrefixSortConfig& config,
     memory::MemoryPool* pool) {
-  if (rowContainer->numRows() < config.minNumRows) {
-    return 0;
-  }
-  const auto sortLayout =
-      generateSortLayout(rowContainer, compareFlags, config);
-  if (!sortLayout.hasNormalizedKeys) {
-    return 0;
-  }
-
-  const PrefixSort prefixSort(rowContainer, sortLayout, pool);
-  return prefixSort.maxRequiredBytes();
-}
-
-namespace {
-// Checks cancellation once every kCancellationCheckRowInterval comparisons.
-class CancellationChecker {
- public:
-  static constexpr uint32_t kCancellationCheckRowInterval{1 << 16};
-
-  explicit CancellationChecker(const folly::CancellationToken& token)
-      : token_{token} {}
-
-  FOLLY_ALWAYS_INLINE void tick() {
-    if (FOLLY_UNLIKELY(--countdown_ == 0)) {
-      countdown_ = kCancellationCheckRowInterval;
-      if (FOLLY_UNLIKELY(token_.isCancellationRequested())) {
-        VELOX_USER_FAIL("Task cancelled");
-      }
-    }
-  }
-
- private:
-  const folly::CancellationToken& token_;
-  uint32_t countdown_{kCancellationCheckRowInterval};
-};
-} // namespace
-
-// static
-void PrefixSort::stdSort(
-    std::span<char*> rows,
-    const RowContainer* rowContainer,
-    const std::vector<CompareFlags>& compareFlags,
-    const folly::CancellationToken& cancellationToken) {
-  const auto less = [&](const char* leftRow, const char* rightRow) {
-    for (auto i = 0; i < compareFlags.size(); ++i) {
-      if (auto result =
-              rowContainer->compare(leftRow, rightRow, i, compareFlags[i])) {
-        return result < 0;
-      }
-    }
-    return false;
-  };
-  if (!cancellationToken.canBeCancelled()) {
-    std::sort(rows.begin(), rows.end(), less);
-    return;
-  }
-  CancellationChecker cancellationChecker{cancellationToken};
-  std::sort(
-      rows.begin(), rows.end(), [&](const char* leftRow, const char* rightRow) {
-        cancellationChecker.tick();
-        return less(leftRow, rightRow);
-      });
+  return RowSorter(
+             rowContainer,
+             {.compareFlags = compareFlags, .prefixSortConfig = config},
+             pool)
+      .maxRequiredBytes();
 }
 
 uint64_t PrefixSort::maxRequiredBytes() const {
@@ -390,9 +356,15 @@ uint64_t PrefixSort::maxRequiredBytes() const {
       2 * pool_->alignment();
 }
 
-void PrefixSort::sortInternal(
+void PrefixSort::sort(
     std::span<char*> rows,
     const folly::CancellationToken& cancellationToken) {
+  // Fewer than two rows are in order, and no buffer can be allocated for no
+  // rows.
+  if (rows.size() < 2) {
+    return;
+  }
+
   const auto numRows = rows.size();
   const auto entrySize = sortLayout_.entrySize;
   memory::ContiguousAllocation prefixBufferAlloc;
@@ -436,7 +408,7 @@ void PrefixSort::sortInternal(
         sortRunner.quickSort(prefixBufferStart, prefixBufferEnd, compare);
         return;
       }
-      CancellationChecker cancellationChecker{cancellationToken};
+      detail::CancellationChecker cancellationChecker{cancellationToken};
       sortRunner.quickSort(
           prefixBufferStart, prefixBufferEnd, [&](char* lhs, char* rhs) {
             cancellationChecker.tick();

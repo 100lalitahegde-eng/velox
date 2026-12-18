@@ -331,6 +331,22 @@ TEST_F(PrefixSortTest, fuzzMulti) {
   runFuzzTest(0.0);
 }
 
+TEST_F(PrefixSortTest, fewRows) {
+  // Two rows out of order, and a layout that normalizes their key.
+  RowContainer rowContainer({BIGINT()}, {}, pool_.get());
+  auto rows = storeRows(
+      2, makeRowVector({makeFlatVector<int64_t>({2, 1})}), &rowContainer);
+  const auto layout = PrefixSortLayout::generate(
+      {BIGINT()}, {false}, {kAsc}, 1'024, 12, {std::nullopt});
+  PrefixSort prefixSort(&rowContainer, layout, pool_.get());
+
+  // Spans of no rows and of one row are left as they are.
+  const std::vector<char*> expected{rows.begin(), rows.end()};
+  prefixSort.sort(std::span<char*>(rows.data(), 0));
+  prefixSort.sort(std::span<char*>(rows.data(), 1));
+  ASSERT_EQ(std::vector<char*>(rows.begin(), rows.end()), expected);
+}
+
 TEST_F(PrefixSortTest, checkMaxNormalizedKeySizeForMultipleKeys) {
   // Test the normalizedKeySize doesn't exceed the MaxNormalizedKeySize.
   // The normalizedKeySize for BIGINT should be 8 + 1.
