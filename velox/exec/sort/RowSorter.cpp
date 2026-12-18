@@ -66,7 +66,43 @@ bool isSorted(
   return true;
 }
 
+// Returns the layout that normalizes the keys of 'data' within the limits of
+// 'config'.
+PrefixSortLayout makeLayout(
+    const RowContainer& data,
+    const std::vector<CompareFlags>& compareFlags,
+    const common::PrefixSortConfig& config) {
+  // Strings are normalized up to their longest value in the container.
+  const auto& keyTypes = data.keyTypes();
+  std::vector<std::optional<uint32_t>> maxStringLengths;
+  maxStringLengths.reserve(keyTypes.size());
+  std::vector<bool> columnHasNulls;
+  columnHasNulls.reserve(keyTypes.size());
+  for (auto i = 0; i < keyTypes.size(); ++i) {
+    std::optional<uint32_t> maxStringLength;
+    if (keyTypes[i]->kind() == TypeKind::VARBINARY ||
+        keyTypes[i]->kind() == TypeKind::VARCHAR) {
+      maxStringLength = data.columnStats(i).maxBytes();
+    }
+    maxStringLengths.emplace_back(maxStringLength);
+    columnHasNulls.emplace_back(data.columnHasNulls(i));
+  }
+
+  return PrefixSortLayout::generate(
+      keyTypes,
+      columnHasNulls,
+      compareFlags,
+      config.maxNormalizedKeyBytes,
+      config.maxStringPrefixLength,
+      maxStringLengths);
+}
+
 } // namespace
+
+bool RowSorter::mayNormalizeKeys() const {
+  return options_.prefixSortConfig.has_value() &&
+      rowContainer_->numRows() >= options_.prefixSortConfig->minNumRows;
+}
 
 void RowSorter::sort(
     std::span<char*> rows,
@@ -87,42 +123,61 @@ void RowSorter::sort(
     return;
   }
 
-  // Normalized keys, when the config allows them.
-  if (options_.prefixSortConfig.has_value()) {
-    PrefixSort::sort(
-        rowContainer_,
-        options_.compareFlags,
-        options_.prefixSortConfig.value(),
-        pool_,
-        rows,
-        cancellationToken);
+  // Normalized keys, when the config allows them and the first key normalizes.
+  if (mayNormalizeKeys()) {
+    const auto layout = makeLayout(
+        *rowContainer_, options_.compareFlags, *options_.prefixSortConfig);
+    if (layout.hasNormalizedKeys) {
+      PrefixSort(rowContainer_, layout, pool_).sort(rows, cancellationToken);
+      return;
+    }
+  }
+
+  // Otherwise compare rows directly, key by key.
+  const auto lessThan = [&](const char* left, const char* right) {
+    for (auto i = 0; i < options_.compareFlags.size(); ++i) {
+      if (const auto result = rowContainer_->compare(
+              left, right, i, options_.compareFlags[i])) {
+        return result < 0;
+      }
+    }
+    return false;
+  };
+  const auto sortRows = [&](const auto& compare) {
+    switch (options_.compareAlgorithm) {
+      case RowCompareAlgorithm::kStdSort:
+        std::sort(rows.begin(), rows.end(), compare);
+        return;
+      case RowCompareAlgorithm::kTimSort:
+        gfx::timsort(rows.begin(), rows.end(), compare);
+        return;
+    }
+    VELOX_UNREACHABLE();
+  };
+  if (!cancellationToken.canBeCancelled()) {
+    sortRows(lessThan);
     return;
   }
 
-  // Otherwise compare rows directly.
-  const auto lessThan = [&](const char* left, const char* right) {
-    return rowContainer_->compareRows(left, right, options_.compareFlags) < 0;
-  };
-  switch (options_.compareAlgorithm) {
-    case RowCompareAlgorithm::kStdSort:
-      std::sort(rows.begin(), rows.end(), lessThan);
-      return;
-    case RowCompareAlgorithm::kTimSort:
-      gfx::timsort(rows.begin(), rows.end(), lessThan);
-      return;
-  }
-  VELOX_UNREACHABLE();
+  // A sort that can be cancelled checks the token as it compares.
+  detail::CancellationChecker cancellationChecker{cancellationToken};
+  sortRows([&](const char* left, const char* right) {
+    cancellationChecker.tick();
+    return lessThan(left, right);
+  });
 }
 
 uint64_t RowSorter::maxRequiredBytes() const {
-  if (!options_.prefixSortConfig.has_value()) {
+  // Only normalized keys need a buffer.
+  if (!mayNormalizeKeys()) {
     return 0;
   }
-  return PrefixSort::maxRequiredBytes(
-      rowContainer_,
-      options_.compareFlags,
-      options_.prefixSortConfig.value(),
-      pool_);
+  const auto layout = makeLayout(
+      *rowContainer_, options_.compareFlags, *options_.prefixSortConfig);
+  if (!layout.hasNormalizedKeys) {
+    return 0;
+  }
+  return PrefixSort(rowContainer_, layout, pool_).maxRequiredBytes();
 }
 
 } // namespace facebook::velox::exec

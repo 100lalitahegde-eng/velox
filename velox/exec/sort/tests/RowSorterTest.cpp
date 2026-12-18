@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include "velox/common/base/ConcurrentRuntimeStatWriter.h"
+#include "velox/exec/sort/PrefixSort.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/vector/DecodedVector.h"
 
@@ -158,6 +159,83 @@ TEST_F(RowSorterTest, fewRows) {
   makeSorter(alwaysNormalize_, RowCompareAlgorithm::kStdSort, false)
       .sort(rows_);
   velox::test::assertEqualVectors(one, extract(asRowType(one->type())));
+}
+
+TEST_F(RowSorterTest, normalizesKeysOnlyWhenConfigAllows) {
+  const auto bigintInput = makeRowVector({
+      makeFlatVector<int64_t>({3, 1, 2}),
+  });
+  const auto booleanInput = makeRowVector({
+      makeFlatVector<bool>({true, false, true}),
+  });
+
+  // Rows that normalize, rows below the minimum and keys that do not
+  // normalize. Each sorts.
+  struct {
+    RowVectorPtr input;
+    common::PrefixSortConfig config;
+    bool normalizes;
+  } testSettings[] = {
+      {bigintInput, alwaysNormalize_, true},
+      {bigintInput, common::PrefixSortConfig{128, 4, 16}, false},
+      {booleanInput, alwaysNormalize_, false},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(
+        fmt::format(
+            "{}, minNumRows {}",
+            testData.input->childAt(0)->type()->toString(),
+            testData.config.minNumRows));
+    ConcurrentRuntimeStatWriter statWriter;
+    setThreadLocalRunTimeStatWriter(&statWriter);
+    SCOPE_EXIT {
+      setThreadLocalRunTimeStatWriter(nullptr);
+    };
+    store(testData.input);
+    const auto sorter = makeSorter(
+        testData.config,
+        RowCompareAlgorithm::kStdSort,
+        /*checkPresorted=*/false);
+
+    EXPECT_EQ(sorter.maxRequiredBytes() > 0, testData.normalizes);
+    sorter.sort(rows_);
+    EXPECT_EQ(
+        statWriter.runtimeStats().contains(
+            std::string(PrefixSort::kNumPrefixSortKeys)),
+        testData.normalizes);
+    const auto sorted = extract(asRowType(testData.input->type()));
+    for (vector_size_t i = 1; i < sorted->size(); ++i) {
+      EXPECT_LE(sorted->compare(sorted.get(), i - 1, i, CompareFlags{}), 0);
+    }
+  }
+}
+
+TEST_F(RowSorterTest, timSortBelowMinNumRowsKeepsTiesInOrder) {
+  // Few distinct keys over enough rows that std::sort would reorder ties.
+  constexpr vector_size_t kNumRows{1'000};
+  const auto input = makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, [](auto row) { return row * 7 % 3; }),
+      makeFlatVector<int32_t>(kNumRows, [](auto row) { return row; }),
+  });
+  store(input);
+
+  // A config whose minimum the rows do not reach, so rows compare directly.
+  makeSorter(
+      common::PrefixSortConfig{128, 2 * kNumRows, 16},
+      RowCompareAlgorithm::kTimSort,
+      /*checkPresorted=*/false)
+      .sort(rows_);
+
+  // Keys ascend, and rows with equal keys keep their input order.
+  const auto sorted = extract(asRowType(input->type()));
+  const auto* keys = sorted->childAt(0)->asFlatVector<int64_t>();
+  const auto* order = sorted->childAt(1)->asFlatVector<int32_t>();
+  for (vector_size_t i = 1; i < kNumRows; ++i) {
+    ASSERT_LE(keys->valueAt(i - 1), keys->valueAt(i));
+    if (keys->valueAt(i - 1) == keys->valueAt(i)) {
+      ASSERT_LT(order->valueAt(i - 1), order->valueAt(i));
+    }
+  }
 }
 
 TEST_F(RowSorterTest, maxRequiredBytes) {
