@@ -224,14 +224,14 @@ class StripeStreams {
     stripeIdentifier_ = readerBase_->tablet().stripeIdentifier(stripe_);
   }
 
-  bool hasStream(int streamId) const {
+  bool hasStream(uint32_t streamId) const {
     return streamRegion(streamId).has_value();
   }
 
   /// Enqueue a stream for loading. When lazyColumnIo is true, routes to the
   /// lazy input clone; otherwise to the main (eager) input.
   std::unique_ptr<velox::dwio::common::SeekableInputStream> enqueue(
-      int streamId,
+      uint32_t streamId,
       bool lazyColumnIo = false);
 
   /// Returns the physical file location of each requested stream in the
@@ -263,7 +263,7 @@ class StripeStreams {
     return readerBase_->tablet().clusterIndex();
   }
 
-  std::shared_ptr<index::StreamIndex> streamIndex(int streamId) const;
+  std::shared_ptr<index::StreamIndex> streamIndex(uint32_t streamId) const;
 
   /// Returns a lazy alphabet loader for a value stream, or nullptr if it has
   /// no dictionary binding in the current stripe.
@@ -278,7 +278,7 @@ class StripeStreams {
     uint64_t size{};
   };
 
-  std::optional<velox::common::Region> streamRegion(int streamId) const;
+  std::optional<velox::common::Region> streamRegion(uint32_t streamId) const;
 
   const std::shared_ptr<ReaderBase> readerBase_;
 

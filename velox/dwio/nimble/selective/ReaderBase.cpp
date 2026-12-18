@@ -281,11 +281,12 @@ LazyInput* StripeStreams::createLazyInput() {
   return lazyInput_.get();
 }
 
-std::optional<common::Region> StripeStreams::streamRegion(int streamId) const {
+std::optional<common::Region> StripeStreams::streamRegion(
+    uint32_t streamId) const {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
   const auto& tablet = readerBase_->tablet();
-  const TabletReader::StreamMetadata location = tablet.streamLocation(
-      *stripeIdentifier_, static_cast<uint32_t>(streamId));
+  const TabletReader::StreamMetadata location =
+      tablet.streamLocation(*stripeIdentifier_, streamId);
   if (location.size == 0) {
     return std::nullopt;
   }
@@ -296,16 +297,17 @@ std::optional<common::Region> StripeStreams::streamRegion(int streamId) const {
 }
 
 std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
-    int streamId,
+    uint32_t streamId,
     bool lazyColumnIo) {
   const auto region = streamRegion(streamId);
   if (!region.has_value()) {
     return nullptr;
   }
-  dwio::common::StreamIdentifier sid(streamId);
+  dwio::common::StreamIdentifier streamIdentifier(
+      static_cast<int32_t>(streamId));
   auto& input =
       lazyColumnIo ? *lazyInput_->bufferedInput() : readerBase_->input();
-  auto valueInput = input.enqueue(*region, &sid);
+  auto valueInput = input.enqueue(*region, &streamIdentifier);
 
   const auto dictionaryStreamId =
       readerBase_->tablet().stripeDictionaryStreamId(streamId);
@@ -313,8 +315,7 @@ std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
     return valueInput;
   }
   const auto dictionaryStreamOffset = dictionaryStreamId.value();
-  const auto dictionaryStreamRegion =
-      streamRegion(static_cast<int>(dictionaryStreamOffset));
+  const auto dictionaryStreamRegion = streamRegion(dictionaryStreamOffset);
   // A value stream can use a stripe dictionary in some stripes and direct
   // encoding in others. Direct-encoded stripes omit the dictionary stream.
   if (!dictionaryStreamRegion.has_value()) {
@@ -322,16 +323,15 @@ std::unique_ptr<dwio::common::SeekableInputStream> StripeStreams::enqueue(
   }
   // Each projected value stream is enqueued once and owns a distinct stripe
   // dictionary stream.
-  const auto valueStreamId = static_cast<uint32_t>(streamId);
   NIMBLE_DCHECK(
-      !dictionaryInputs_.contains(valueStreamId),
+      !dictionaryInputs_.contains(streamId),
       "Stripe dictionary stream is already enqueued.");
-  dwio::common::StreamIdentifier dictionarySid{
-      static_cast<int>(dictionaryStreamOffset)};
+  dwio::common::StreamIdentifier dictionaryStreamIdentifier{
+      static_cast<int32_t>(dictionaryStreamOffset)};
   dictionaryInputs_.emplace(
-      valueStreamId,
+      streamId,
       DictionaryInput{
-          input.enqueue(*dictionaryStreamRegion, &dictionarySid),
+          input.enqueue(*dictionaryStreamRegion, &dictionaryStreamIdentifier),
           dictionaryStreamRegion->length});
   return valueInput;
 }
@@ -391,7 +391,7 @@ std::vector<std::optional<StreamLocation>> StripeStreams::locateStreams(
 }
 
 std::shared_ptr<index::StreamIndex> StripeStreams::streamIndex(
-    int streamId) const {
+    uint32_t streamId) const {
   NIMBLE_CHECK(stripeIdentifier_.has_value());
 
   const auto& chunkStats = stripeIdentifier_->chunkStats();
