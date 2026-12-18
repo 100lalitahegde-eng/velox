@@ -18,6 +18,7 @@
 #include <folly/CancellationToken.h>
 
 #include <optional>
+#include <span>
 
 #include "velox/common/base/PrefixSortConfig.h"
 #include "velox/exec/Operator.h"
@@ -134,7 +135,7 @@ class PrefixSort {
       const std::vector<CompareFlags>& compareFlags,
       const velox::common::PrefixSortConfig& config,
       memory::MemoryPool* pool,
-      std::vector<char*, memory::StlAllocator<char*>>& rows,
+      std::span<char*> rows,
       const folly::CancellationToken& cancellationToken = {}) {
     if (rowContainer->numRows() < config.minNumRows) {
       stdSort(rows, rowContainer, compareFlags, cancellationToken);
@@ -171,7 +172,7 @@ class PrefixSort {
   /// are not satisfied. stdSort provides >2X performance win than std::sort for
   /// user experienced data.
   static void stdSort(
-      std::vector<char*, memory::StlAllocator<char*>>& rows,
+      std::span<char*> rows,
       const RowContainer* rowContainer,
       const std::vector<CompareFlags>& compareFlags,
       const folly::CancellationToken& cancellationToken);
@@ -209,7 +210,7 @@ class PrefixSort {
   uint64_t maxRequiredBytes() const;
 
   void sortInternal(
-      std::vector<char*, memory::StlAllocator<char*>>& rows,
+      std::span<char*> rows,
       const folly::CancellationToken& cancellationToken);
 
   int compareAllNormalizedKeys(char* left, char* right);

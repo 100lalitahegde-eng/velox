@@ -16,8 +16,7 @@
 
 #include "velox/exec/sort/Sorter.h"
 
-#include "velox/common/base/RuntimeMetrics.h"
-#include "velox/exec/sort/PrefixSort.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::exec {
@@ -29,7 +28,6 @@ Sorter::Sorter(
     common::PrefixSortConfig prefixSortConfig,
     memory::MemoryPool* pool)
     : sortCompareFlags_(sortCompareFlags),
-      prefixSortConfig_(prefixSortConfig),
       pool_(pool),
       sortedRows_(0, memory::StlAllocator<char*>(*pool)) {
   VELOX_CHECK_GE(inputType->size(), sortCompareFlags_.size());
@@ -81,6 +79,16 @@ Sorter::Sorter(
       sortedColumnTypes, nonSortedColumnTypes, pool_);
   rowContainerType_ =
       ROW(std::move(rowContainerNames), std::move(rowContainerTypes));
+
+  // Sorts the rows of 'data_' with prefix sort, keeping presorted input as is.
+  rowSorter_.emplace(
+      data_.get(),
+      RowSorter::Options{
+          .compareFlags = sortCompareFlags_,
+          .prefixSortConfig = prefixSortConfig,
+          .checkPresorted = true,
+      },
+      pool_);
 }
 
 void Sorter::addInput(const RowVector& input) {
@@ -113,41 +121,6 @@ int64_t Sorter::estimateInputGrowthBytes(const RowVector& input) const {
   return data_->maxGrowthBytes(input.size(), variableWidthBytes);
 }
 
-namespace {
-
-// Returns true if 'rows' are in the order of 'compareFlags'. Ties may be in any
-// order.
-bool inSortOrder(
-    const RowContainer& data,
-    const std::vector<CompareFlags>& compareFlags,
-    std::span<char* const> rows) {
-  // Compares rows spread across 'rows' before comparing every neighbor, so
-  // that most input that is not in order is rejected after a few comparisons.
-  // Any small number works. 10 costs 9 comparisons, which is little next to a
-  // sort or a full scan.
-  constexpr size_t kNumSamples{10};
-  if (rows.size() > kNumSamples) {
-    for (size_t i = 1; i < kNumSamples; ++i) {
-      if (data.compareRows(
-              rows[rows.size() * (i - 1) / kNumSamples],
-              rows[rows.size() * i / kNumSamples],
-              compareFlags) > 0) {
-        return false;
-      }
-    }
-  }
-
-  // Compare every row with the next.
-  for (size_t i = 1; i < rows.size(); ++i) {
-    if (data.compareRows(rows[i - 1], rows[i], compareFlags) > 0) {
-      return false;
-    }
-  }
-  return true;
-}
-
-} // namespace
-
 void Sorter::sort(const folly::CancellationToken& cancellationToken) {
   VELOX_CHECK(!sorted_, "sort() must not be called twice before clear()");
   sorted_ = true;
@@ -163,19 +136,7 @@ void Sorter::sort(const folly::CancellationToken& cancellationToken) {
   data_->listRows(&iter, std::span(sortedRows_.data(), numRows));
 
   // Sort them, unless they are in order already.
-  if (inSortOrder(*data_, sortCompareFlags_, sortedRows_)) {
-    addThreadLocalRuntimeStat(
-        kNumPresortedRows,
-        RuntimeCounter(numRows, RuntimeCounter::Unit::kNone));
-    return;
-  }
-  PrefixSort::sort(
-      data_.get(),
-      sortCompareFlags_,
-      prefixSortConfig_,
-      pool_,
-      sortedRows_,
-      cancellationToken);
+  rowSorter_->sort(sortedRows_, cancellationToken);
 }
 
 void Sorter::copyNextRows(RowVector& output) {
@@ -200,9 +161,7 @@ void Sorter::clear() {
 }
 
 uint64_t Sorter::sortRequiredBytes() const {
-  return data_->numRows() * sizeof(char*) +
-      PrefixSort::maxRequiredBytes(
-             data_.get(), sortCompareFlags_, prefixSortConfig_, pool_);
+  return data_->numRows() * sizeof(char*) + rowSorter_->maxRequiredBytes();
 }
 
 } // namespace facebook::velox::exec

@@ -19,6 +19,7 @@ add_executable(
   PrefixEncoderTest.cpp
   PrefixSortAlgorithmTest.cpp
   PrefixSortTest.cpp
+  RowSorterTest.cpp
   SortBufferTest.cpp
   SorterTest.cpp
 )

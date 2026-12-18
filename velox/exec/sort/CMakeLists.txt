@@ -15,12 +15,14 @@
 velox_add_library(
   velox_exec_sort
   PrefixSort.cpp
+  RowSorter.cpp
   SortBuffer.cpp
   Sorter.cpp
   HEADERS
   PrefixSort.h
   PrefixSortAlgorithm.h
   PrefixSortEncoder.h
+  RowSorter.h
   SortBuffer.h
   Sorter.h
 )
