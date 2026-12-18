@@ -385,6 +385,15 @@ struct RPCResponse {
   /// responses, so that a sum over the responses counts each attempt once.
   int32_t numOverloadedAttempts{0};
 
+  /// The attempts counted in 'numOverloadedAttempts' that timed out, on the
+  /// transport or a deadline, or with the backend's own request timeout. The
+  /// others are overload feedback other than a timeout: rate limits, shed
+  /// requests, and errors a transport counts without knowing their cause, such
+  /// as errors without an error code. A transport that reports
+  /// 'numOverloadedAttempts' reports this count on the same response; it is
+  /// zero otherwise.
+  int32_t numTimedOutAttempts{0};
+
   /// Returns a successful response containing the function-owned payload.
   template <typename T>
   static RPCResponse ok(int64_t rowId, T&& payload) {

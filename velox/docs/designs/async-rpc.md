@@ -291,18 +291,21 @@ the success must still recover shared admission capacity.
 A transport that retries inside one RPC hides those retries from congestion
 control, which sees only the final outcome. The transport can report in
 `RPCResponse::numOverloadedAttempts` how many attempts before the final one it
-counted as overloaded, such as rate-limited, timed-out or shed attempts. Model
-API also counts errors that carry no error code, which include its load
-shedding. The operator counts them for PER_ROW rows in two stats, which stay
+counted as overloaded, such as rate-limited, timed-out or shed attempts, and in
+`RPCResponse::numTimedOutAttempts` how many of those timed out. A transport may
+also count an error without an error code as an overloaded attempt that did not
+time out, since such an error can be load shedding. The operator reads only the
+overloaded attempts. It counts them for PER_ROW rows in two stats, which stay
 zero in BATCH mode and for transports that do not report:
 
 - `rpcOverloadedAttempts` sums the reported overloaded attempts, failed rows
   included.
 - `rpcSuccessesAfterOverload` counts successes that needed at least one.
 
-In BATCH mode, `rpcBatchOverloadedAttempts` sums them over each completed flush
-instead, since a flush can be one job for many rows. A transport that reports
-them for a whole job puts them on one of the job's rows.
+In BATCH mode, `rpcBatchOverloadedAttempts` sums the overloaded attempts over
+each completed flush instead, since a flush can be one job for many rows. A
+transport that reports the counts for a whole job puts them on one of the job's
+rows.
 
 The counts do not cut the driver window or the shared limiter the way an
 overload error does.
