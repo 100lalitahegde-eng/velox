@@ -148,8 +148,8 @@ the instant and ``zone``, so it is the same with either
     SELECT hour(TIMESTAMP '2027-03-14 02:30 UTC', 'UTC');           -- 2
     SELECT hour(TIMESTAMP '2027-03-14 02:30 UTC', 'Asia/Kolkata');  -- 8
 
-``zone`` is a zone name or an offset such as ``+05:30``, given as a constant or
-a column. An unknown zone is an error.
+``zone`` is a constant zone name or offset such as ``+05:30``. An unknown
+zone is an error.
 
 .. function:: at_timezone(value, zone)
 
