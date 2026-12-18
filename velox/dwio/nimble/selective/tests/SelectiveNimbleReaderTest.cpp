@@ -3315,6 +3315,34 @@ TEST_P(SelectiveNimbleReaderTest, schemaEvolutionAddNestedStruct) {
       });
 }
 
+// A subfield added in the middle of a struct reads as null, and the subfields
+// after it bind by name.
+TEST_P(SelectiveNimbleReaderTest, schemaEvolutionAddNestedFieldInMiddle) {
+  runTestCase(
+      [&](bool hasNulls) {
+        return makeRowVector(
+            {"a", "c"},
+            {
+                makeFlatIdentityVector<int32_t>(101),
+                makeFlatVector<int64_t>(101, [](auto i) { return i * 10; }),
+            },
+            hasNulls ? nullEvery(11) : nullptr);
+      },
+      common::IsNotNull(),
+      23,
+      [&](auto& data, auto i) { return !data->isNullAt(i); },
+      [&](bool hasNulls) {
+        return makeRowVector(
+            {"a", "b", "c"},
+            {
+                makeFlatIdentityVector<int32_t>(101),
+                makeNullConstant(TypeKind::REAL, 101),
+                makeFlatVector<int64_t>(101, [](auto i) { return i * 10; }),
+            },
+            hasNulls ? nullEvery(11) : nullptr);
+      });
+}
+
 TEST_P(SelectiveNimbleReaderTest, schemaEvolutionFilterOnMissingSubfield) {
   // Toplevel missing fields are checked and the whole file is potentially
   // skipped in SplitReader::filterOnStats.  Maybe we should check subfields

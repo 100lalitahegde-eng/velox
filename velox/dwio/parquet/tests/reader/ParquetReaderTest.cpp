@@ -383,6 +383,70 @@ TEST_F(ParquetReaderTest, nestedNameColumnMapping) {
       outputType, *readerBundle.rowReader, expected, *leafPool_);
 }
 
+// A subfield missing in the middle of a file struct reads as null, and the
+// subfields after it bind by name. In position mode, a file schema first
+// renames the file subfields by position.
+TEST_F(ParquetReaderTest, nestedFieldMissingInMiddle) {
+  auto data = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeFlatVector<int32_t>({10, 20, 30})}));
+  auto* sink = write(data);
+
+  const auto outputType = ROW("nested", ROW({"a", "b", "c"}, INTEGER()));
+  const auto byName = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "b", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeNullableFlatVector<int32_t>(
+               {std::nullopt, std::nullopt, std::nullopt}),
+           makeFlatVector<int32_t>({10, 20, 30})}));
+  const auto byPosition = makeNamedRowVector(
+      "nested",
+      makeRowVector(
+          {"a", "b", "c"},
+          {makeFlatVector<int32_t>({1, 2, 3}),
+           makeFlatVector<int32_t>({10, 20, 30}),
+           makeNullableFlatVector<int32_t>(
+               {std::nullopt, std::nullopt, std::nullopt})}));
+
+  struct TestParam {
+    ColumnMappingMode mappingMode;
+    // Names the file subfields take by position, or null to keep the file
+    // names.
+    RowTypePtr fileSchema;
+    RowVectorPtr expected;
+
+    std::string debugString() const {
+      return fmt::format(
+          "mappingMode {}, fileSchema {}",
+          mappingMode,
+          fileSchema == nullptr ? "null" : fileSchema->toString());
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {ColumnMappingMode::kPosition, nullptr, byName},
+      {ColumnMappingMode::kPosition,
+       ROW("nested", ROW({"a", "c", "b"}, INTEGER())),
+       byName},
+      {ColumnMappingMode::kPosition, outputType, byPosition},
+      {ColumnMappingMode::kName, outputType, byName},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto readerOptions = makeDefaultReaderOptions(makeScanSpec(outputType));
+    readerOptions.setFileSchema(testData.fileSchema);
+    readerOptions.setColumnMappingMode(testData.mappingMode);
+    auto readerBundle =
+        readerBuilder(*sink, outputType).options(readerOptions).build();
+    assertReadWithReaderAndExpected(
+        outputType, *readerBundle.rowReader, testData.expected, *leafPool_);
+  }
+}
+
 TEST_F(ParquetReaderTest, parseEmptyNestedList) {
   // parse_empty_nested_list.parquet holds 1,000 rows of the following data:
   //
