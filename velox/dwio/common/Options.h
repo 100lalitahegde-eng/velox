@@ -37,10 +37,10 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/common/ColumnSelector.h"
 #include "velox/dwio/common/ErrorTolerance.h"
+#include "velox/dwio/common/FieldId.h"
 #include "velox/dwio/common/FlatMapHelper.h"
 #include "velox/dwio/common/FlushPolicy.h"
 #include "velox/dwio/common/InputStream.h"
-#include "velox/dwio/common/ParquetFieldId.h"
 #include "velox/dwio/common/ScanSpec.h"
 #include "velox/dwio/common/UnitLoader.h"
 #include "velox/dwio/common/encryption/Encryption.h"
@@ -803,9 +803,9 @@ class ReaderOptions : public io::ReaderOptions {
   }
 
   /// Sets the requested (table) schema field ids for
-  /// ColumnMappingMode::kFieldId, one ParquetFieldId tree per top-level column,
+  /// ColumnMappingMode::kFieldId, one FieldId tree per top-level column,
   /// aligned to fileSchema().
-  ReaderOptions& setFieldIds(std::vector<ParquetFieldId> fieldIds) {
+  ReaderOptions& setFieldIds(std::vector<FieldId> fieldIds) {
     fieldIds_ = std::move(fieldIds);
     return *this;
   }
@@ -858,7 +858,7 @@ class ReaderOptions : public io::ReaderOptions {
   }
 
   /// Gets the requested schema field ids for ColumnMappingMode::kFieldId.
-  const std::vector<ParquetFieldId>& fieldIds() const {
+  const std::vector<FieldId>& fieldIds() const {
     return fieldIds_;
   }
 
@@ -1115,7 +1115,7 @@ class ReaderOptions : public io::ReaderOptions {
   uint64_t tailLocation_{std::numeric_limits<uint64_t>::max()};
   FileFormat fileFormat_{FileFormat::UNKNOWN};
   RowTypePtr fileSchema_;
-  std::vector<ParquetFieldId> fieldIds_;
+  std::vector<FieldId> fieldIds_;
   std::string fieldIdAttributeKey_;
   SerDeOptions serDeOptions_;
   std::unordered_map<std::string, std::string> properties_{};

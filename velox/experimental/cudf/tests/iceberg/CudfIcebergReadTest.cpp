@@ -956,13 +956,13 @@ TEST_F(CudfIcebergReadTest, partitionEvolutionPreservesMigratedIdentityColumn) {
       "country",
       HiveColumnHandle::ColumnType::kRegular,
       VARCHAR(),
-      dwio::common::ParquetFieldId{.fieldId = 2, .children = {}});
+      dwio::common::FieldId{.fieldId = 2, .children = {}});
   ::facebook::velox::connector::ColumnHandleMap fileAssignments;
   fileAssignments["c0"] = std::make_shared<IcebergColumnHandle>(
       "c0",
       HiveColumnHandle::ColumnType::kRegular,
       BIGINT(),
-      dwio::common::ParquetFieldId{.fieldId = 1, .children = {}});
+      dwio::common::FieldId{.fieldId = 1, .children = {}});
   auto fullAssignments = fileAssignments;
   fullAssignments["country"] = countryHandle;
 

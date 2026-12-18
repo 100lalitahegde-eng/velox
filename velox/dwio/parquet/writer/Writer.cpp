@@ -254,7 +254,7 @@ std::shared_ptr<WriterProperties> getArrowParquetWriterOptions(
 
 void validateSchemaRecursive(
     const RowTypePtr& schema,
-    const std::vector<ParquetFieldId>& parquetFieldIds) {
+    const std::vector<dwio::common::FieldId>& parquetFieldIds) {
   // Check the schema's field names are not empty and unique.
   VELOX_USER_CHECK_NOT_NULL(schema, "Schema must not be empty.");
   const auto& fieldNames = schema->names();
@@ -313,7 +313,7 @@ void validateSchemaRecursive(
 std::shared_ptr<::arrow::Field> updateFieldNameAndIdRecursive(
     const std::shared_ptr<::arrow::Field>& field,
     const Type& type,
-    const ParquetFieldId* fieldId,
+    const dwio::common::FieldId* fieldId,
     const std::string& name = "") {
   auto newField = name.empty() ? field : field->WithName(name);
 
