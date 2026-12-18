@@ -190,7 +190,7 @@ FOLLY_ALWAYS_INLINE const FullCaseMapping* findFullCaseMapping(
   if (!inFullCaseMappingClusters(codePoint)) {
     return nullptr;
   }
-  const auto* it = std::lower_bound(
+  auto it = std::lower_bound(
       kFullCaseMappings.begin(),
       kFullCaseMappings.end(),
       codePoint,
@@ -198,7 +198,7 @@ FOLLY_ALWAYS_INLINE const FullCaseMapping* findFullCaseMapping(
         return entry.codePoint < value;
       });
   if (it != kFullCaseMappings.end() && it->codePoint == codePoint) {
-    return it;
+    return &*it;
   }
   return nullptr;
 }
