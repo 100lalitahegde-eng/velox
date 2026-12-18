@@ -1401,7 +1401,7 @@ DEBUG_ONLY_TEST_F(OrderByTest, orderByWithLazyInput) {
 
   std::atomic_bool nonReclaimableSectionEntered{false};
   SCOPED_TESTVALUE_SET(
-      "facebook::velox::exec::SortBuffer::addInput",
+      "facebook::velox::exec::ExternalSorter::addInput",
       std::function<void(void*)>(
           ([&](void* /* unused */) { nonReclaimableSectionEntered = true; })));
 
