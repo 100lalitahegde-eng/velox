@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <optional>
 #include <span>
 
 #include <folly/CancellationToken.h>
@@ -23,6 +24,7 @@
 #include "velox/common/base/IdentityProjection.h"
 #include "velox/common/base/PrefixSortConfig.h"
 #include "velox/exec/RowContainer.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/vector/ComplexVector.h"
 
 namespace facebook::velox::exec {
@@ -46,7 +48,8 @@ class Sorter {
 
   /// The runtime stat with the number of rows that sort() found already in
   /// sort order, and so output without sorting.
-  static constexpr std::string_view kNumPresortedRows{"numPresortedRows"};
+  static constexpr std::string_view kNumPresortedRows{
+      RowSorter::kNumPresortedRows};
 
   /// Copies the rows of 'input', which has the input type, into the row
   /// container. Not allowed after sort().
@@ -126,7 +129,6 @@ class Sorter {
 
  private:
   const std::vector<CompareFlags> sortCompareFlags_;
-  const common::PrefixSortConfig prefixSortConfig_;
   memory::MemoryPool* const pool_;
 
   // Maps the columns of 'data_' to the columns of the input.
@@ -137,6 +139,9 @@ class Sorter {
 
   // The input rows, with the sort columns first.
   std::unique_ptr<RowContainer> data_;
+
+  // Sorts the rows of 'data_'. Set by the constructor, after 'data_'.
+  std::optional<RowSorter> rowSorter_;
 
   // Pointers to the rows of 'data_' in sort order, set by sort().
   std::vector<char*, memory::StlAllocator<char*>> sortedRows_;

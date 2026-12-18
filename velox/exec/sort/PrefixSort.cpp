@@ -353,7 +353,7 @@ class CancellationChecker {
 
 // static
 void PrefixSort::stdSort(
-    std::vector<char*, memory::StlAllocator<char*>>& rows,
+    std::span<char*> rows,
     const RowContainer* rowContainer,
     const std::vector<CompareFlags>& compareFlags,
     const folly::CancellationToken& cancellationToken) {
@@ -391,7 +391,7 @@ uint64_t PrefixSort::maxRequiredBytes() const {
 }
 
 void PrefixSort::sortInternal(
-    std::vector<char*, memory::StlAllocator<char*>>& rows,
+    std::span<char*> rows,
     const folly::CancellationToken& cancellationToken) {
   const auto numRows = rows.size();
   const auto entrySize = sortLayout_.entrySize;
