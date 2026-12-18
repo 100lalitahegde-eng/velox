@@ -895,6 +895,76 @@ TEST_P(NimbleIndexProjectorTest, pointLookupsRequireNoDuplicateKey) {
   }
 }
 
+// With maxLoadBytes, co_projectRows() loads the planned stripes in groups that
+// stay within the cap, at least one stripe each, and returns the rows that one
+// load of every stripe returns.
+TEST_P(NimbleIndexProjectorTest, projectsRowsInLoadGroups) {
+  constexpr uint32_t kRowsPerStripe{4};
+  constexpr uint32_t kNumStripes{3};
+  writeResumeKeyTestData(kRowsPerStripe, kNumStripes);
+  const auto rowType = ROW({{"key", BIGINT()}, {"value", INTEGER()}});
+  std::vector<Subfield> projectedSubfields;
+  projectedSubfields.emplace_back("value");
+
+  // A range over every stripe, then a key of the first stripe again.
+  const auto request = index::IndexLookup::LookupRequest::rangeScan({
+      makeRangeLookup(rowType, {"key"}, 1, 11),
+      makePointLookup(rowType, {"key"}, 2),
+  });
+  std::vector<int32_t> expectedValues;
+  for (int64_t key{1}; key < 11; ++key) {
+    expectedValues.push_back(static_cast<int32_t>(key * 10));
+  }
+  expectedValues.push_back(20);
+  const auto expected = vectorMaker_->rowVector(
+      {"value"}, {vectorMaker_->flatVector<int32_t>(expectedValues)});
+
+  uint64_t plannedBytes{0};
+  {
+    auto projector =
+        createProjector(projectedSubfields, /*coLoadKeyStreams=*/false);
+    projectRows(*projector, *request, {});
+    plannedBytes = projector->stats().numPlannedBytes;
+  }
+  ASSERT_GT(plannedBytes, kNumStripes);
+
+  struct TestCase {
+    uint64_t maxLoadBytes;
+    uint32_t numStreamLoads;
+
+    std::string debugString() const {
+      return fmt::format(
+          "maxLoadBytes {}, numStreamLoads {}", maxLoadBytes, numStreamLoads);
+    }
+  };
+  // A cap of every stripe's bytes but one takes the first two stripes, and a
+  // cap below any stripe's bytes still takes one stripe per load.
+  const std::vector<TestCase> testCases{
+      {0, 1},
+      {plannedBytes, 1},
+      {plannedBytes - 1, 2},
+      {1, kNumStripes},
+  };
+  for (const auto& testCase : testCases) {
+    SCOPED_TRACE(testCase.debugString());
+    auto projector =
+        createProjector(projectedSubfields, /*coLoadKeyStreams=*/false);
+    const auto result = projectRows(
+        *projector, *request, {.maxLoadBytes = testCase.maxLoadBytes});
+    velox::test::assertEqualVectors(expected, result.values);
+    std::vector<vector_size_t> responseSizes;
+    for (const auto& response : result.responses) {
+      responseSizes.push_back(response.size);
+    }
+    EXPECT_EQ(responseSizes, std::vector<vector_size_t>({10, 1}));
+    const auto stats = projector->stats();
+    EXPECT_EQ(stats.numStreamLoads, testCase.numStreamLoads);
+    EXPECT_EQ(stats.numLoadedStripes, kNumStripes);
+    EXPECT_EQ(stats.numReadStripes, kNumStripes);
+    EXPECT_EQ(stats.projectionTiming.count, 1);
+  }
+}
+
 TEST_P(NimbleIndexProjectorTest, projectsRowsWithCachedEncodingViews) {
   auto rowType =
       ROW({"key", "value", "nullable_value"}, {BIGINT(), INTEGER(), TINYINT()});
@@ -7233,6 +7303,7 @@ TEST_P(NimbleIndexProjectorTest, statsToString) {
   NimbleIndexProjector::Stats stats;
   stats.numReadStripes = 3;
   stats.numLoadedStripes = 5;
+  stats.numStreamLoads = 2;
   stats.numSlicedStripes = 1;
   stats.numReadRows = 1'000;
   stats.numProjectedRows = 800;
@@ -7243,9 +7314,9 @@ TEST_P(NimbleIndexProjectorTest, statsToString) {
   stats.numReusedFlatMapKeyNodes = 6;
   EXPECT_EQ(
       stats.toString(),
-      "Stats(numReadStripes=3, numLoadedStripes=5, numSlicedStripes=1, "
-      "slicedStripePct=33.33%, numReadRows=1000, numProjectedRows=800, "
-      "numOutputBytes=8.00KB, numPlannedBytes=16.00KB, "
+      "Stats(numReadStripes=3, numLoadedStripes=5, numStreamLoads=2, "
+      "numSlicedStripes=1, slicedStripePct=33.33%, numReadRows=1000, "
+      "numProjectedRows=800, numOutputBytes=8.00KB, numPlannedBytes=16.00KB, "
       "numMaxBytesTruncations=2, "
       "numKeyStreamCoLoads=4, numReusedFlatMapKeyNodes=6, "
       "lookupTiming=[count: 0, wallTime: 0ns, cpuTime: 0ns], "

@@ -71,6 +71,11 @@ class ReaderBase {
     return *tablet_;
   }
 
+  /// Returns the options of the file reader that created this ReaderBase.
+  const velox::dwio::common::ReaderOptions& options() const {
+    return options_;
+  }
+
   velox::memory::MemoryPool* pool() const {
     return pool_;
   }
@@ -156,7 +161,8 @@ class ReaderBase {
       std::shared_ptr<const Type> nimbleSchema,
       velox::RowTypePtr fileSchema,
       bool lazyFileStats,
-      velox::memory::MemoryPool* pool);
+      velox::memory::MemoryPool* pool,
+      const velox::dwio::common::ReaderOptions& options);
 
   const std::unique_ptr<velox::dwio::common::BufferedInput> input_;
   const std::shared_ptr<TabletReader> tablet_;
@@ -171,6 +177,9 @@ class ReaderBase {
   // Null in eager mode, or if the file has no stats section. Holds the
   // section, and its cache pin when cached.
   const std::unique_ptr<VectorizedFileStats> lazyStats_;
+  // Options of the file reader that created this ReaderBase. The index reader
+  // creates its NimbleIndexProjector with them.
+  const velox::dwio::common::ReaderOptions options_;
   mutable std::shared_ptr<const velox::dwio::common::TypeWithId>
       fileSchemaWithId_;
 };
