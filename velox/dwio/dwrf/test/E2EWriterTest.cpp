@@ -296,7 +296,7 @@ RowTypePtr readWithFieldIds(
         uint32_t,
         std::vector<std::pair<std::string, std::string>>>& schemaAttributes,
     const RowTypePtr& tableSchema,
-    const std::vector<dwio::common::ParquetFieldId>& fieldIds) {
+    const std::vector<dwio::common::FieldId>& fieldIds) {
   auto sink = std::make_unique<MemorySink>(
       16 * 1024 * 1024, dwio::common::FileSink::Options{.pool = leafPool});
   auto* sinkPtr = sink.get();
@@ -384,8 +384,7 @@ TEST_F(E2EWriterTest, fieldIdMappingNestedStruct) {
   // Requested struct reorders children and renames y->y2; ids: s=10, x=11,
   // y=12.
   auto tableSchema = ROW({"s"}, {ROW({"y2", "x"}, {INTEGER(), INTEGER()})});
-  std::vector<dwio::common::ParquetFieldId> fieldIds{
-      {10, {{12, {}}, {11, {}}}}};
+  std::vector<dwio::common::FieldId> fieldIds{{10, {{12, {}}, {11, {}}}}};
   auto rowType = readWithFieldIds(
       rootPool_.get(),
       leafPool_.get(),

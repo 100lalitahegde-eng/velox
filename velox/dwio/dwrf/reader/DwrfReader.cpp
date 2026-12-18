@@ -1047,7 +1047,7 @@ TypePtr renameByFieldId(
     const dwio::common::TypeWithId& fileNode,
     const AttributesByNode& attributesByNode,
     const TypePtr& tableType,
-    const std::vector<dwio::common::ParquetFieldId>& tableChildFieldIds) {
+    const std::vector<dwio::common::FieldId>& tableChildFieldIds) {
   const auto& fileType = fileNode.type();
   if (fileType->kind() != tableType->kind()) {
     return fileType;
