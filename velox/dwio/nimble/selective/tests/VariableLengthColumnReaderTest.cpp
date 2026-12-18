@@ -815,6 +815,43 @@ TEST_F(VariableLengthColumnReaderTest, deduplicatedMapAllNonNullWithIsNull) {
   validateWithFilter(*input, *readers.rowReader, 4, [](auto) { return false; });
 }
 
+// Deduplicated arrays and maps with null rows, in runs of equal rows. The
+// filter on c2 makes their readers skip 99, 3'899, 99 and 749 rows, so later
+// skips both reallocate and reuse the buffer of the skipped nulls.
+TEST_F(VariableLengthColumnReaderTest, deduplicatedSkipNullRows) {
+  constexpr int64_t kNumRows{5'000};
+  std::vector<NullableArray<int64_t>> arrays;
+  std::vector<NullableMap<int64_t>> maps;
+  for (int64_t row{0}; row < kNumRows; ++row) {
+    const auto run = row / 4;
+    arrays.push_back(
+        row % 3 == 0 ? std::nullopt
+                     : makeNullableArray<int64_t>({run, run + 1}));
+    maps.push_back(
+        row % 4 == 1 ? std::nullopt
+                     : makeNullableMap<int64_t>({{0, run}, {1, run + 1}}));
+  }
+  auto input = makeRowVector({
+      makeNullableArrayVector<int64_t>(arrays),
+      makeNullableMapVector<int64_t, int64_t>(maps),
+      makeFlatIdentityVector<int64_t>(kNumRows),
+  });
+  auto file = test::createNimbleFile(
+      *rootPool(),
+      input,
+      {.dictionaryArrayColumns = {"c0"}, .deduplicatedMapColumns = {"c1"}});
+  const std::vector<int64_t> selectedRows{0, 100, 4'000, 4'150, 4'999};
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c2")->setFilter(
+      common::createBigintValues(selectedRows, /*nullAllowed=*/false));
+  auto readers = makeReaders(input, file, scanSpec);
+  validateWithFilter(*input, *readers.rowReader, 100, [&](auto i) {
+    return std::find(selectedRows.begin(), selectedRows.end(), i) !=
+        selectedRows.end();
+  });
+}
+
 TEST_F(VariableLengthColumnReaderTest, deduplicatedArrayReuseAfterFullLoad) {
   auto input = makeRowVector({makeArrayVector<int64_t>(
       1'100,
