@@ -103,7 +103,7 @@ AggregateRegistrationResult registerAggregateFunction(
             name, signatures, companionMetadata, overwrite);
     registered.extractFunction =
         CompanionFunctionsRegistrar::registerExtractFunction(
-            name, signatures, overwrite);
+            name, signatures, companionMetadata, overwrite);
     registered.mergeExtractFunction =
         CompanionFunctionsRegistrar::registerMergeExtractFunction(
             name, signatures, companionMetadata, overwrite);

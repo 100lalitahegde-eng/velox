@@ -126,8 +126,15 @@ class SimpleFunctionRegistry {
   std::vector<const FunctionSignature*> getFunctionSignatures(
       const std::string& name) const;
 
+  /// Returns one metadata entry per logical signature registered under the
+  /// given name, using its first physical implementation.
   std::vector<std::pair<VectorFunctionMetadata, const FunctionSignature*>>
   getFunctionSignaturesAndMetadata(const std::string& name) const;
+
+  /// Returns metadata and the logical signature for every registered physical
+  /// implementation. Multiple entries may share the same logical signature.
+  std::vector<std::pair<VectorFunctionMetadata, const FunctionSignature*>>
+  getFunctionImplementationMetadata(const std::string& name) const;
 
   class ResolvedSimpleFunction {
    public:

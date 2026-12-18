@@ -429,6 +429,14 @@ void registerArbitraryAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions,
     bool overwrite) {
+  registerArbitraryAggregate(names, withCompanionFunctions, overwrite, {});
+}
+
+void registerArbitraryAggregate(
+    const std::vector<std::string>& names,
+    bool withCompanionFunctions,
+    bool overwrite,
+    std::string_view owner) {
   std::vector<std::shared_ptr<exec::AggregateFunctionSignature>> signatures{
       exec::AggregateFunctionSignatureBuilder()
           .typeVariable("T")
@@ -490,7 +498,7 @@ void registerArbitraryAggregate(
                 inputType->kindName());
         }
       },
-      {.ignoreNullInputs = true},
+      {.ignoreNullInputs = true, .owner = owner},
       withCompanionFunctions,
       overwrite);
 }

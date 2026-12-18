@@ -179,7 +179,7 @@ TEST_F(AggregateCompanionRegistryTest, metadata) {
          const core::QueryConfig&) {
         return std::make_unique<DummyDicitonaryFunction>(resultType);
       },
-      {.ignoreNullInputs = true},
+      {.ignoreNullInputs = true, .owner = "test-owner"},
       /*registerCompanionFunctions=*/true,
       /*overwrite=*/false);
 
@@ -194,6 +194,20 @@ TEST_F(AggregateCompanionRegistryTest, metadata) {
   EXPECT_TRUE(
       getAggregateFunctionMetadata("aggregateFuncMetadata_merge_extract")
           .ignoreNullInputs);
+  EXPECT_EQ(
+      getVectorFunctionMetadata("aggregateFuncMetadata_extract")->owner,
+      "test-owner");
+
+  EXPECT_TRUE(
+      CompanionFunctionsRegistrar::registerExtractFunction(
+          "aggregateFuncMetadata", signatures, /*overwrite=*/true));
+  const auto metadata =
+      getVectorFunctionMetadata("aggregateFuncMetadata_extract");
+  ASSERT_TRUE(metadata.has_value());
+  EXPECT_TRUE(metadata->owner.empty());
+  EXPECT_FALSE(metadata->defaultNullBehavior);
+  EXPECT_TRUE(metadata->deterministic);
+  EXPECT_TRUE(metadata->companionFunction);
 }
 
 TEST_F(AggregateCompanionRegistryTest, extractFunctionNameWithSuffix) {

@@ -486,6 +486,7 @@ VectorFunctionFactory getVectorFunctionFactory(
 bool CompanionFunctionsRegistrar::registerExtractFunctionWithSuffix(
     const std::string& originalName,
     const std::vector<AggregateFunctionSignaturePtr>& signatures,
+    const AggregateFunctionMetadata& metadata,
     bool overwrite) {
   auto groupedSignatures =
       CompanionSignatures::groupSignaturesByReturnType(signatures);
@@ -505,6 +506,7 @@ bool CompanionFunctionsRegistrar::registerExtractFunctionWithSuffix(
         exec::VectorFunctionMetadataBuilder()
             .defaultNullBehavior(false)
             .companionFunction(true)
+            .owner(metadata.owner)
             .build(),
         overwrite);
   }
@@ -515,10 +517,18 @@ bool CompanionFunctionsRegistrar::registerExtractFunction(
     const std::string& originalName,
     const std::vector<AggregateFunctionSignaturePtr>& signatures,
     bool overwrite) {
+  return registerExtractFunction(originalName, signatures, {}, overwrite);
+}
+
+bool CompanionFunctionsRegistrar::registerExtractFunction(
+    const std::string& originalName,
+    const std::vector<AggregateFunctionSignaturePtr>& signatures,
+    const AggregateFunctionMetadata& metadata,
+    bool overwrite) {
   if (CompanionSignatures::hasSameIntermediateTypesAcrossSignatures(
           signatures)) {
     return registerExtractFunctionWithSuffix(
-        originalName, signatures, overwrite);
+        originalName, signatures, metadata, overwrite);
   }
 
   auto extractSignatures =
@@ -535,6 +545,7 @@ bool CompanionFunctionsRegistrar::registerExtractFunction(
       exec::VectorFunctionMetadataBuilder()
           .defaultNullBehavior(false)
           .companionFunction(true)
+          .owner(metadata.owner)
           .build(),
       overwrite);
 }

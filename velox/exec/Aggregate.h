@@ -15,6 +15,8 @@
  */
 #pragma once
 
+#include <string_view>
+
 #include <folly/Synchronized.h>
 
 #include "velox/common/memory/HashStringAllocator.h"
@@ -555,6 +557,10 @@ struct AggregateFunctionMetadata {
 
   /// Indicates if this is a companion function.
   bool companionFunction{false};
+
+  /// The owner/team responsible for this function. Companion functions inherit
+  /// this owner when they are registered in their secondary registries.
+  std::string_view owner{""};
 };
 /// Register an aggregate function with the specified name and signatures. If
 /// registerCompanionFunctions is true, also register companion aggregate and

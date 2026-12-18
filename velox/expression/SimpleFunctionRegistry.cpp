@@ -151,6 +151,31 @@ SimpleFunctionRegistry::getFunctionSignaturesAndMetadata(
   return result;
 }
 
+std::vector<std::pair<VectorFunctionMetadata, const FunctionSignature*>>
+SimpleFunctionRegistry::getFunctionImplementationMetadata(
+    const std::string& name) const {
+  std::vector<std::pair<VectorFunctionMetadata, const FunctionSignature*>>
+      result;
+  registeredFunctions_.withRLock([&](const auto& map) {
+    if (const auto* signatureMap = getSignatureMap(name, map)) {
+      result.reserve(signatureMap->size());
+      for (const auto& [signature, functions] : *signatureMap) {
+        for (const auto& function : functions) {
+          VectorFunctionMetadata metadata{
+              .supportsFlattening = false,
+              .deterministic = function->getMetadata().isDeterministic(),
+              .defaultNullBehavior =
+                  function->getMetadata().defaultNullBehavior(),
+              .companionFunction = false,
+              .owner = function->owner()};
+          result.emplace_back(metadata, &signature);
+        }
+      }
+    }
+  });
+  return result;
+}
+
 namespace {
 
 // Same as Type::kindEquals, but matches UNKNOWN in 'physicalType' to any type.

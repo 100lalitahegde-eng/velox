@@ -224,6 +224,13 @@ class CompanionFunctionsRegistrar {
       const std::vector<AggregateFunctionSignaturePtr>& signatures,
       bool overwrite = false);
 
+  /// Registers extract companions using the supplied owner metadata.
+  static bool registerExtractFunction(
+      const std::string& originalName,
+      const std::vector<AggregateFunctionSignaturePtr>& signatures,
+      const AggregateFunctionMetadata& metadata,
+      bool overwrite = false);
+
   /// If there are multiple signatures of the original aggregate function
   /// with the same intermediate type, register merge-extract functions with
   // suffix of their result types in the function names for each of them. When
@@ -247,6 +254,7 @@ class CompanionFunctionsRegistrar {
   static bool registerExtractFunctionWithSuffix(
       const std::string& originalName,
       const std::vector<AggregateFunctionSignaturePtr>& signatures,
+      const AggregateFunctionMetadata& metadata,
       bool overwrite);
 
   static bool registerMergeExtractFunctionWithSuffix(

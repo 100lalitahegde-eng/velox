@@ -17,6 +17,7 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace facebook::velox::aggregate::prestosql {
@@ -31,6 +32,13 @@ void registerArrayAggAggregate(
     const std::vector<std::string>& names,
     bool withCompanionFunctions = true,
     bool overwrite = true);
+
+/// Registers array_agg and propagates 'owner' to its companion functions.
+void registerArrayAggAggregate(
+    const std::vector<std::string>& names,
+    bool withCompanionFunctions,
+    bool overwrite,
+    std::string_view owner);
 
 void registerInternalArrayAggAggregate(
     const std::vector<std::string>& names,
