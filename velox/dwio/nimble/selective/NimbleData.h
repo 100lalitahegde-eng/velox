@@ -164,6 +164,12 @@ class NimbleData : public velox::dwio::common::FormatData {
   /// already returns the lengths.
   std::unique_ptr<ChunkedDecoder> makeLengthDecoder();
 
+  /// Makes a decoder of a non-nullable metadata stream of this Hybrid FlatMap
+  /// column, such as a group's key-presence or in-map stream, or returns null
+  /// when the stripe lacks the stream.
+  std::unique_ptr<ChunkedDecoder> makeMetadataDecoder(
+      const StreamDescriptor& descriptor);
+
   bool nimblePreserveDictionaryEncoding() const {
     return preserveDictionaryEncoding_;
   }
@@ -190,9 +196,10 @@ class NimbleData : public velox::dwio::common::FormatData {
 
   const std::shared_ptr<const Type> nimbleType_;
 
-  // Descriptor of the stream that 'nullsDecoder_' decodes: the nulls of a row
-  // or flat map, or the lengths or offsets, with their nulls, of the other
-  // kinds. Null for the kinds that decode their nulls with their values.
+  // Descriptor of the stream that 'nullsDecoder_' decodes: the nulls of a row,
+  // flat map or Hybrid FlatMap, or the lengths or offsets, with their nulls, of
+  // the other kinds. Null for the kinds that decode their nulls with their
+  // values.
   const StreamDescriptor* const nullsDescriptor_;
 
   StripeStreams* const streams_;
