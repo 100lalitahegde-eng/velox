@@ -204,12 +204,10 @@ precision.</p>
 <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code> stores a wall clock. Existing <code class="docutils literal notranslate"><span class="pre">to_unixtime</span></code> and field
 extraction functions can violate the coercion invariant for these values,
 including wall clocks skipped by daylight-saving transitions.</p>
-<p><a class="reference internal" href="#date" title="date"><code class="xref py py-func docutils literal notranslate"><span class="pre">date()</span></code></a>, <a class="reference internal" href="#date_add" title="date_add"><code class="xref py py-func docutils literal notranslate"><span class="pre">date_add()</span></code></a>, <a class="reference internal" href="#date_diff" title="date_diff"><code class="xref py py-func docutils literal notranslate"><span class="pre">date_diff()</span></code></a>, <a class="reference internal" href="#date_format" title="date_format"><code class="xref py py-func docutils literal notranslate"><span class="pre">date_format()</span></code></a>,
-<a class="reference internal" href="#date_trunc" title="date_trunc"><code class="xref py py-func docutils literal notranslate"><span class="pre">date_trunc()</span></code></a>, <a class="reference internal" href="#format_datetime" title="format_datetime"><code class="xref py py-func docutils literal notranslate"><span class="pre">format_datetime()</span></code></a>, <a class="reference internal" href="#to_iso8601" title="to_iso8601"><code class="xref py py-func docutils literal notranslate"><span class="pre">to_iso8601()</span></code></a> and the
-convenience extraction functions other than <a class="reference internal" href="#timezone_hour" title="timezone_hour"><code class="xref py py-func docutils literal notranslate"><span class="pre">timezone_hour()</span></code></a> and
-<a class="reference internal" href="#timezone_minute" title="timezone_minute"><code class="xref py py-func docutils literal notranslate"><span class="pre">timezone_minute()</span></code></a> accept a <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span> <span class="pre">WITH</span> <span class="pre">TIME</span> <span class="pre">ZONE</span></code> followed by a
-<code class="docutils literal notranslate"><span class="pre">zone</span></code> argument. They read the value’s instant in <code class="docutils literal notranslate"><span class="pre">zone</span></code>. The result
-depends only on the instant and <code class="docutils literal notranslate"><span class="pre">zone</span></code>, so it is the same with either
+<p><a class="reference internal" href="#date" title="date"><code class="xref py py-func docutils literal notranslate"><span class="pre">date()</span></code></a>, <a class="reference internal" href="#date_format" title="date_format"><code class="xref py py-func docutils literal notranslate"><span class="pre">date_format()</span></code></a>, <a class="reference internal" href="#date_trunc" title="date_trunc"><code class="xref py py-func docutils literal notranslate"><span class="pre">date_trunc()</span></code></a>, <a class="reference internal" href="#format_datetime" title="format_datetime"><code class="xref py py-func docutils literal notranslate"><span class="pre">format_datetime()</span></code></a>
+and <a class="reference internal" href="#hour" title="hour"><code class="xref py py-func docutils literal notranslate"><span class="pre">hour()</span></code></a> accept a <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span> <span class="pre">WITH</span> <span class="pre">TIME</span> <span class="pre">ZONE</span></code> followed by a <code class="docutils literal notranslate"><span class="pre">zone</span></code>
+argument. They read the value’s instant in <code class="docutils literal notranslate"><span class="pre">zone</span></code>. The result depends only on
+the instant and <code class="docutils literal notranslate"><span class="pre">zone</span></code>, so it is the same with either
 <code class="docutils literal notranslate"><span class="pre">ignore_time_zone_label</span></code> setting and any session time zone:</p>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">hour</span><span class="p">(</span><span class="n">TIMESTAMP</span> <span class="s1">'2027-03-14 02:30 UTC'</span><span class="p">,</span> <span class="s1">'UTC'</span><span class="p">);</span>           <span class="o">--</span> <span class="mi">2</span>
 <span class="n">SELECT</span> <span class="n">hour</span><span class="p">(</span><span class="n">TIMESTAMP</span> <span class="s1">'2027-03-14 02:30 UTC'</span><span class="p">,</span> <span class="s1">'Asia/Kolkata'</span><span class="p">);</span>  <span class="o">--</span> <span class="mi">8</span>
@@ -389,15 +387,6 @@ DATE, TIMESTAMP, TIMESTAMP WITH TIME ZONE.</p>
 </dd></dl>
 
 <dl class="py function">
-<dt class="sig sig-object py">
-<span class="sig-name descname"><span class="pre">to_iso8601</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">zone</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">varchar</span></span></span></dt>
-<dd><blockquote>
-<div><p>Formats <code class="docutils literal notranslate"><span class="pre">x</span></code> in <code class="docutils literal notranslate"><span class="pre">zone</span></code> as an ISO 8601 string. <code class="docutils literal notranslate"><span class="pre">x</span></code> is a timestamp with
-time zone.</p>
-</div></blockquote>
-</dd></dl>
-
-<dl class="py function">
 <dt class="sig sig-object py" id="to_milliseconds">
 <span class="sig-name descname"><span class="pre">to_milliseconds</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">interval</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">bigint</span></span></span><a class="headerlink" href="#to_milliseconds" title="Link to this definition">¶</a></dt>
 <dd><p>Returns the day-to-second <code class="docutils literal notranslate"><span class="pre">interval</span></code> as milliseconds.</p>
@@ -546,27 +535,9 @@ Subtraction can be performed by using a negative value.</p>
 </dd></dl>
 
 <dl class="py function">
-<dt class="sig sig-object py">
-<span class="sig-name descname"><span class="pre">date_add</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">unit</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">value</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">zone</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">timestamp</span> <span class="pre">with</span> <span class="pre">time</span> <span class="pre">zone</span></span></span></dt>
-<dd><blockquote>
-<div><p>Adds <code class="docutils literal notranslate"><span class="pre">value</span></code> <code class="docutils literal notranslate"><span class="pre">unit</span></code> to <code class="docutils literal notranslate"><span class="pre">x</span></code> on the calendar of <code class="docutils literal notranslate"><span class="pre">zone</span></code> and labels the
-result with <code class="docutils literal notranslate"><span class="pre">zone</span></code>. <code class="docutils literal notranslate"><span class="pre">x</span></code> is a timestamp with time zone.</p>
-</div></blockquote>
-</dd></dl>
-
-<dl class="py function">
 <dt class="sig sig-object py" id="date_diff">
 <span class="sig-name descname"><span class="pre">date_diff</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">unit</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x2</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">bigint</span></span></span><a class="headerlink" href="#date_diff" title="Link to this definition">¶</a></dt>
 <dd><p>Returns <code class="docutils literal notranslate"><span class="pre">x2</span> <span class="pre">-</span> <span class="pre">x1</span></code> in terms of <code class="docutils literal notranslate"><span class="pre">unit</span></code>. The supported types for <code class="docutils literal notranslate"><span class="pre">x</span></code> are TIMESTAMP and DATE.</p>
-</dd></dl>
-
-<dl class="py function">
-<dt class="sig sig-object py">
-<span class="sig-name descname"><span class="pre">date_diff</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">unit</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">x2</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">zone</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">bigint</span></span></span></dt>
-<dd><blockquote>
-<div><p>Returns <code class="docutils literal notranslate"><span class="pre">x2</span> <span class="pre">-</span> <span class="pre">x1</span></code> in terms of <code class="docutils literal notranslate"><span class="pre">unit</span></code> on the calendar of <code class="docutils literal notranslate"><span class="pre">zone</span></code>. <code class="docutils literal notranslate"><span class="pre">x1</span></code>
-and <code class="docutils literal notranslate"><span class="pre">x2</span></code> are timestamps with time zone.</p>
-</div></blockquote>
 </dd></dl>
 
 </section>
@@ -805,10 +776,7 @@ fields print <code class="docutils literal notranslate"><span class="pre">zone</
 </section>
 <section id="convenience-extraction-functions">
 <h2>Convenience Extraction Functions<a class="headerlink" href="#convenience-extraction-functions" title="Link to this heading">¶</a></h2>
-<p>These functions support TIMESTAMP, DATE, and TIMESTAMP WITH TIME ZONE input types.
-Except <a class="reference internal" href="#timezone_hour" title="timezone_hour"><code class="xref py py-func docutils literal notranslate"><span class="pre">timezone_hour()</span></code></a> and <a class="reference internal" href="#timezone_minute" title="timezone_minute"><code class="xref py py-func docutils literal notranslate"><span class="pre">timezone_minute()</span></code></a>, they also take a
-<code class="docutils literal notranslate"><span class="pre">zone</span></code> argument, such as <code class="docutils literal notranslate"><span class="pre">year(x,</span> <span class="pre">zone)</span></code>; see
-<a class="reference internal" href="#timestamp-with-time-zone-semantics">Timestamp With Time Zone Semantics</a>.</p>
+<p>These functions support TIMESTAMP, DATE, and TIMESTAMP WITH TIME ZONE input types.</p>
 <p>For these functions, the input timestamp has range limitations on seconds and nanoseconds.
 Seconds should be in the range [INT64_MIN/1000 - 1, INT64_MAX/1000], nanoseconds should
 be in the range [0, 999999999]. This behavior is different from Presto Java that allows
@@ -858,6 +826,15 @@ The value ranges from <code class="docutils literal notranslate"><span class="pr
 <dd><p>Returns the hour of the day from <code class="docutils literal notranslate"><span class="pre">x</span></code>. The value ranges from 0 to 23.
 Supported types for <code class="docutils literal notranslate"><span class="pre">x</span></code> are: DATE, TIMESTAMP, TIMESTAMP WITH TIME ZONE,
 INTERVAL DAY TO SECOND¶.</p>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py">
+<span class="sig-name descname"><span class="pre">hour</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">zone</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">bigint</span></span></span></dt>
+<dd><blockquote>
+<div><p>Returns the hour of the day of <code class="docutils literal notranslate"><span class="pre">x</span></code> in <code class="docutils literal notranslate"><span class="pre">zone</span></code>. <code class="docutils literal notranslate"><span class="pre">x</span></code> is a timestamp with
+time zone.</p>
+</div></blockquote>
 </dd></dl>
 
 <dl class="py function">
