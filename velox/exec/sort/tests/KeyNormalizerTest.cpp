@@ -17,11 +17,15 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
-#include "velox/exec/sort/PrefixSortEncoder.h"
+#include "velox/common/memory/ByteStream.h"
+#include "velox/common/memory/HashStringAllocator.h"
+#include "velox/exec/RowContainer.h"
+#include "velox/exec/sort/KeyNormalizer.h"
+#include "velox/vector/DecodedVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/VectorTestUtils.h"
 
-namespace facebook::velox::exec::prefixsort::test {
+namespace facebook::velox::exec::test {
 
 namespace {
 // Since 'std::numeric_limit<Timestamp>' has not yet implemented: is_integer,
@@ -66,9 +70,41 @@ struct TypeLimits<Timestamp> {
     VELOX_UNSUPPORTED("Timestamp not support nan()");
   }
 };
+// Encodes values of one key with the given sort order.
+struct Encoder {
+  bool ascending;
+  bool nullsFirst;
+
+  template <typename T>
+  void encode(
+      std::optional<T> value,
+      char* dest,
+      uint32_t encodeSize,
+      bool includeNullByte) const {
+    KeyNormalizer::encode(
+        value,
+        dest,
+        encodeSize,
+        includeNullByte,
+        {.nullsFirst = nullsFirst, .ascending = ascending});
+  }
+
+  template <typename T>
+  void encodeNoNulls(T value, char* dest, uint32_t encodeSize) const {
+    KeyNormalizer::encodeNoNulls(value, dest, encodeSize, ascending);
+  }
+
+  bool isAscending() const {
+    return ascending;
+  }
+
+  bool isNullsFirst() const {
+    return nullsFirst;
+  }
+};
 } // namespace
 
-class PrefixEncoderTest : public testing::Test,
+class KeyNormalizerTest : public testing::Test,
                           public velox::test::VectorTestBase {
  public:
   template <typename T>
@@ -241,7 +277,7 @@ class PrefixEncoderTest : public testing::Test,
       return result < 0 ? -1 : (result > 0 ? 1 : 0);
     };
 
-    auto test = [&](const PrefixSortEncoder& encoder) {
+    auto test = [&](const Encoder& encoder) {
       TypePtr type = TypeTraits<Kind>::ImplType::create();
       VectorFuzzer fuzzer(
           {.vectorSize = vectorSize, .nullRatio = 0.1, .stringLength = 16},
@@ -293,19 +329,19 @@ class PrefixEncoderTest : public testing::Test,
     test(descNullsLastEncoder_);
   }
 
-  const PrefixSortEncoder& ascNullsFirstEncoder() const {
+  const Encoder& ascNullsFirstEncoder() const {
     return ascNullsFirstEncoder_;
   }
 
-  const PrefixSortEncoder ascNullsLastEncoder() const {
+  const Encoder ascNullsLastEncoder() const {
     return ascNullsLastEncoder_;
   }
 
-  const PrefixSortEncoder descNullsFirstEncoder() const {
+  const Encoder descNullsFirstEncoder() const {
     return descNullsFirstEncoder_;
   }
 
-  const PrefixSortEncoder descNullsLastEncoder() const {
+  const Encoder descNullsLastEncoder() const {
     return descNullsLastEncoder_;
   }
 
@@ -315,13 +351,13 @@ class PrefixEncoderTest : public testing::Test,
   }
 
  private:
-  const PrefixSortEncoder ascNullsFirstEncoder_ = {true, true};
-  const PrefixSortEncoder ascNullsLastEncoder_ = {true, false};
-  const PrefixSortEncoder descNullsFirstEncoder_ = {false, true};
-  const PrefixSortEncoder descNullsLastEncoder_ = {false, false};
+  const Encoder ascNullsFirstEncoder_ = {true, true};
+  const Encoder ascNullsLastEncoder_ = {true, false};
+  const Encoder descNullsFirstEncoder_ = {false, true};
+  const Encoder descNullsLastEncoder_ = {false, false};
 };
 
-TEST_F(PrefixEncoderTest, encode) {
+TEST_F(KeyNormalizerTest, encode) {
   {
     uint64_t ascExpected = 0x8877665544332211;
     uint64_t descExpected = 0x778899aabbccddee;
@@ -390,7 +426,7 @@ TEST_F(PrefixEncoderTest, encode) {
   }
 }
 
-TEST_F(PrefixEncoderTest, encodeString) {
+TEST_F(KeyNormalizerTest, encodeString) {
   constexpr uint32_t kEncodeSize = 13;
   StringView testValue = StringView("aaaaaabbbbbb");
   char expectedAsc[kEncodeSize] = "aaaaaabbbbbb";
@@ -430,7 +466,73 @@ TEST_F(PrefixEncoderTest, encodeString) {
   ASSERT_EQ(std::memcmp(encoded + 1, expectedDesc, kEncodeSize - 1), 0);
 }
 
-TEST_F(PrefixEncoderTest, encodeWithColumnNoNulls) {
+TEST_F(KeyNormalizerTest, encodeStringOutOfLine) {
+  // A string out of line in memory of its own, as in a vector, after bytes
+  // that are not the header of a HashStringAllocator block.
+  const std::string storage =
+      std::string(4, '\0') + "a string too long to be inline";
+  const StringView value(storage.data() + 4, storage.size() - 4);
+  ASSERT_FALSE(value.isInline());
+
+  // The encoding is the first bytes of the string.
+  constexpr uint32_t kEncodeSize{16};
+  char encoded[kEncodeSize];
+  ascNullsFirstEncoder().encode(
+      std::optional(value), encoded, kEncodeSize, false);
+  ASSERT_EQ(
+      std::string_view(encoded, kEncodeSize),
+      std::string_view(value.data(), kEncodeSize));
+}
+
+TEST_F(KeyNormalizerTest, normalizeRowsStringInPieces) {
+  // A string longer than the first piece of a write to the container's
+  // allocator, and a layout whose key holds more than that piece.
+  std::string text(200, '\0');
+  for (auto i = 0; i < text.size(); ++i) {
+    text[i] = static_cast<char>('a' + i % 26);
+  }
+  RowContainer container({VARCHAR()}, pool());
+  const auto layout = NormalizedKeyLayout::generate(
+      {VARCHAR()}, {false}, {CompareFlags{}}, 1'024, 64, {text.size()});
+
+  // Two rows with the string: one stores it in one piece, the other in
+  // pieces.
+  const auto input = makeFlatVector<std::string>({text});
+  const DecodedVector decoded(*input);
+  const std::vector<char*> rows{container.newRow(), container.newRow()};
+  for (auto* row : rows) {
+    container.store(decoded, 0, row, 0);
+  }
+  // Leave the allocator only small free blocks, so that the write takes several
+  // of them.
+  auto& allocator = container.stringAllocator();
+  std::vector<HashStringAllocator::Header*> blocks;
+  for (auto i = 0; i < 16; ++i) {
+    blocks.push_back(allocator.allocate(56));
+  }
+  for (auto i = 0; i < blocks.size(); i += 2) {
+    allocator.free(blocks[i]);
+  }
+  ByteOutputStream stream(&allocator);
+  const auto position = allocator.newWrite(stream);
+  stream.appendStringView(StringView(text));
+  allocator.finishWrite(stream, 0);
+  const StringView inPieces(
+      reinterpret_cast<char*>(position.position), text.size());
+  ASSERT_LT(HashStringAllocator::headerOf(inPieces.data())->size(), 64);
+  *reinterpret_cast<StringView*>(rows[1] + container.columnAt(0).offset()) =
+      inPieces;
+
+  // Both rows normalize to the same key.
+  std::vector<char> entries(2 * layout.entrySize);
+  KeyNormalizer(layout).normalizeRows(container, rows, entries.data());
+  ASSERT_EQ(
+      std::string_view(entries.data(), layout.normalizedBufferSize),
+      std::string_view(
+          entries.data() + layout.entrySize, layout.normalizedBufferSize));
+}
+
+TEST_F(KeyNormalizerTest, encodeWithColumnNoNulls) {
   {
     uint64_t ascExpected = 0x8877665544332211;
     uint64_t descExpected = 0x778899aabbccddee;
@@ -507,7 +609,7 @@ TEST_F(PrefixEncoderTest, encodeWithColumnNoNulls) {
   }
 }
 
-TEST_F(PrefixEncoderTest, compare) {
+TEST_F(KeyNormalizerTest, compare) {
   testCompare<uint64_t>();
   testCompare<uint32_t>();
   testCompare<uint16_t>();
@@ -520,40 +622,40 @@ TEST_F(PrefixEncoderTest, compare) {
   testCompare<Timestamp>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzySmallInt) {
+TEST_F(KeyNormalizerTest, fuzzySmallInt) {
   testFuzz<TypeKind::SMALLINT>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzyInteger) {
+TEST_F(KeyNormalizerTest, fuzzyInteger) {
   testFuzz<TypeKind::INTEGER>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzyBigint) {
+TEST_F(KeyNormalizerTest, fuzzyBigint) {
   testFuzz<TypeKind::BIGINT>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzyHugeInt) {
+TEST_F(KeyNormalizerTest, fuzzyHugeInt) {
   testFuzz<TypeKind::HUGEINT>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzyReal) {
+TEST_F(KeyNormalizerTest, fuzzyReal) {
   testFuzz<TypeKind::REAL>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzyDouble) {
+TEST_F(KeyNormalizerTest, fuzzyDouble) {
   testFuzz<TypeKind::DOUBLE>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzyTimestamp) {
+TEST_F(KeyNormalizerTest, fuzzyTimestamp) {
   testFuzz<TypeKind::TIMESTAMP>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzyStringView) {
+TEST_F(KeyNormalizerTest, fuzzyStringView) {
   testFuzz<TypeKind::VARCHAR>();
 }
 
-TEST_F(PrefixEncoderTest, fuzzyBinary) {
+TEST_F(KeyNormalizerTest, fuzzyBinary) {
   testFuzz<TypeKind::VARBINARY>();
 }
 
-} // namespace facebook::velox::exec::prefixsort::test
+} // namespace facebook::velox::exec::test

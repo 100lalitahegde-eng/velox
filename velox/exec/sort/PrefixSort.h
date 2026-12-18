@@ -106,8 +106,6 @@ class PrefixSort {
 
   int comparePartNormalizedKeys(char* left, char* right);
 
-  void extractRowAndEncodePrefixKeys(char* row, char* prefixBuffer);
-
   // Return the row address refenence in the prefix encoded buffer.
   FOLLY_ALWAYS_INLINE char*& getRowAddrFromPrefixBuffer(
       char* prefixBuffer) const {
