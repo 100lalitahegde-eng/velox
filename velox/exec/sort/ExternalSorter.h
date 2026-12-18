@@ -34,9 +34,9 @@ class SortOutputSpiller;
 /// Sorts in memory with a Sorter, and adds memory reservation and spilling:
 /// spilling would be triggered if spilling is enabled and memory usage exceeds
 /// limit.
-class SortBuffer {
+class ExternalSorter {
  public:
-  SortBuffer(
+  ExternalSorter(
       const RowTypePtr& input,
       const std::vector<column_index_t>& sortColumnIndices,
       const std::vector<CompareFlags>& sortCompareFlags,
@@ -46,7 +46,7 @@ class SortBuffer {
       const common::SpillConfig* spillConfig = nullptr,
       exec::SpillStats* spillStats = nullptr);
 
-  ~SortBuffer();
+  ~ExternalSorter();
 
   /// The runtime stat with the number of rows that noMoreInput() found
   /// already in sort order, and so output without sorting.
@@ -119,7 +119,7 @@ class SortBuffer {
   void spillOutput();
 
   // Finish spill, and we shouldn't get any rows from non-spilled partition as
-  // there is only one hash partition for SortBuffer.
+  // there is only one hash partition for ExternalSorter.
   void finishSpill();
 
   // Returns true if the sort buffer has spilled, regardless of during input or

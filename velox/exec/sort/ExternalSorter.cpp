@@ -14,13 +14,13 @@
  * limitations under the License.
  */
 
-#include "velox/exec/sort/SortBuffer.h"
+#include "velox/exec/sort/ExternalSorter.h"
 #include "velox/exec/MemoryReclaimer.h"
 #include "velox/exec/Spiller.h"
 
 namespace facebook::velox::exec {
 
-SortBuffer::SortBuffer(
+ExternalSorter::ExternalSorter(
     const RowTypePtr& input,
     const std::vector<column_index_t>& sortColumnIndices,
     const std::vector<CompareFlags>& sortCompareFlags,
@@ -43,13 +43,13 @@ SortBuffer::SortBuffer(
   VELOX_CHECK_NOT_NULL(nonReclaimableSection_);
 }
 
-SortBuffer::~SortBuffer() {
+ExternalSorter::~ExternalSorter() {
   pool_->release();
 }
 
-void SortBuffer::addInput(const VectorPtr& input) {
+void ExternalSorter::addInput(const VectorPtr& input) {
   velox::common::testutil::TestValue::adjust(
-      "facebook::velox::exec::SortBuffer::addInput", this);
+      "facebook::velox::exec::ExternalSorter::addInput", this);
 
   VELOX_CHECK(!noMoreInput_);
   const auto& rows = *input->asChecked<RowVector>();
@@ -58,10 +58,10 @@ void SortBuffer::addInput(const VectorPtr& input) {
   numInputRows_ += rows.size();
 }
 
-void SortBuffer::noMoreInput(
+void ExternalSorter::noMoreInput(
     const folly::CancellationToken& cancellationToken) {
   velox::common::testutil::TestValue::adjust(
-      "facebook::velox::exec::SortBuffer::noMoreInput", this);
+      "facebook::velox::exec::ExternalSorter::noMoreInput", this);
   VELOX_CHECK(!noMoreInput_);
   VELOX_CHECK_NULL(outputSpiller_);
 
@@ -93,7 +93,7 @@ void SortBuffer::noMoreInput(
   pool_->release();
 }
 
-RowVectorPtr SortBuffer::getOutput(vector_size_t maxOutputRows) {
+RowVectorPtr ExternalSorter::getOutput(vector_size_t maxOutputRows) {
   SCOPE_EXIT {
     pool_->release();
   };
@@ -122,7 +122,7 @@ RowVectorPtr SortBuffer::getOutput(vector_size_t maxOutputRows) {
   return std::move(output_);
 }
 
-bool SortBuffer::hasSpilled() const {
+bool ExternalSorter::hasSpilled() const {
   if (inputSpiller_ != nullptr) {
     VELOX_CHECK_NULL(outputSpiller_);
     return true;
@@ -130,9 +130,9 @@ bool SortBuffer::hasSpilled() const {
   return outputSpiller_ != nullptr;
 }
 
-void SortBuffer::spill() {
+void ExternalSorter::spill() {
   VELOX_CHECK_NOT_NULL(
-      spillConfig_, "spill config is null when SortBuffer spill is called");
+      spillConfig_, "spill config is null when ExternalSorter spill is called");
 
   // Check if sort buffer is empty or not, and skip spill if it is empty.
   if (sorter_.numRows() == 0) {
@@ -147,11 +147,11 @@ void SortBuffer::spill() {
   }
 }
 
-std::optional<uint64_t> SortBuffer::estimateOutputRowSize() const {
+std::optional<uint64_t> ExternalSorter::estimateOutputRowSize() const {
   return estimatedOutputRowSize_;
 }
 
-void SortBuffer::ensureInputFits(const RowVector& input) {
+void ExternalSorter::ensureInputFits(const RowVector& input) {
   // Check if spilling is enabled or not.
   if (spillConfig_ == nullptr) {
     return;
@@ -208,7 +208,7 @@ void SortBuffer::ensureInputFits(const RowVector& input) {
                << succinctBytes(pool()->root()->reservedBytes());
 }
 
-void SortBuffer::ensureOutputFits(vector_size_t batchSize) {
+void ExternalSorter::ensureOutputFits(vector_size_t batchSize) {
   VELOX_CHECK_GT(batchSize, 0);
   // Check if spilling is enabled or not.
   if (spillConfig_ == nullptr) {
@@ -243,7 +243,7 @@ void SortBuffer::ensureOutputFits(vector_size_t batchSize) {
                << succinctBytes(pool_->root()->reservedBytes());
 }
 
-void SortBuffer::ensureSortFits() {
+void ExternalSorter::ensureSortFits() {
   // Check if spilling is enabled or not.
   if (spillConfig_ == nullptr) {
     return;
@@ -276,7 +276,7 @@ void SortBuffer::ensureSortFits() {
       succinctBytes(pool_->reservedBytes()));
 }
 
-void SortBuffer::updateEstimatedOutputRowSize() {
+void ExternalSorter::updateEstimatedOutputRowSize() {
   const auto optionalRowSize = sorter_.estimateRowSize();
   if (!optionalRowSize.has_value() || optionalRowSize.value() == 0) {
     return;
@@ -290,7 +290,7 @@ void SortBuffer::updateEstimatedOutputRowSize() {
   }
 }
 
-void SortBuffer::spillInput() {
+void ExternalSorter::spillInput() {
   if (inputSpiller_ == nullptr) {
     VELOX_CHECK(!noMoreInput_);
     const auto sortingKeys =
@@ -306,7 +306,7 @@ void SortBuffer::spillInput() {
   sorter_.clear();
 }
 
-void SortBuffer::spillOutput() {
+void ExternalSorter::spillOutput() {
   if (hasSpilled()) {
     // Already spilled.
     return;
@@ -331,7 +331,7 @@ void SortBuffer::spillOutput() {
   finishSpill();
 }
 
-void SortBuffer::prepareOutput(vector_size_t batchSize) {
+void ExternalSorter::prepareOutput(vector_size_t batchSize) {
   if (output_ != nullptr) {
     VectorPtr output = std::move(output_);
     BaseVector::prepareForReuse(output, batchSize);
@@ -351,12 +351,12 @@ void SortBuffer::prepareOutput(vector_size_t batchSize) {
   VELOX_CHECK_LE(output_->size() + numOutputRows_, numInputRows_);
 }
 
-void SortBuffer::getOutputWithoutSpill() {
+void ExternalSorter::getOutputWithoutSpill() {
   sorter_.copyNextRows(*output_);
   numOutputRows_ += output_->size();
 }
 
-void SortBuffer::getOutputWithSpill() {
+void ExternalSorter::getOutputWithSpill() {
   VELOX_CHECK_NOT_NULL(spillMerger_);
   VELOX_DCHECK(!sorter_.isSorted());
 
@@ -401,7 +401,7 @@ void SortBuffer::getOutputWithSpill() {
   numOutputRows_ += output_->size();
 }
 
-void SortBuffer::finishSpill() {
+void ExternalSorter::finishSpill() {
   VELOX_CHECK_NULL(spillMerger_);
   VELOX_CHECK(spillPartitionSet_.empty());
   VELOX_CHECK_EQ(
@@ -420,7 +420,7 @@ void SortBuffer::finishSpill() {
   VELOX_CHECK_EQ(spillPartitionSet_.size(), 1);
 }
 
-void SortBuffer::prepareOutputWithSpill() {
+void ExternalSorter::prepareOutputWithSpill() {
   VELOX_CHECK(hasSpilled());
   if (spillMerger_ != nullptr) {
     VELOX_CHECK(spillPartitionSet_.empty());
