@@ -68,7 +68,7 @@ bool isSorted(
 
 // Returns the layout that normalizes the keys of 'data' within the limits of
 // 'config'.
-PrefixSortLayout makeLayout(
+NormalizedKeyLayout makeLayout(
     const RowContainer& data,
     const std::vector<CompareFlags>& compareFlags,
     const common::PrefixSortConfig& config) {
@@ -88,7 +88,7 @@ PrefixSortLayout makeLayout(
     columnHasNulls.emplace_back(data.columnHasNulls(i));
   }
 
-  return PrefixSortLayout::generate(
+  return NormalizedKeyLayout::generate(
       keyTypes,
       columnHasNulls,
       compareFlags,

@@ -19,7 +19,8 @@
 #include <numeric>
 #include <random>
 
-#include "velox/exec/sort/PrefixSort.h"
+#include "velox/common/base/PrefixSortConfig.h"
+#include "velox/exec/sort/NormalizedKeyLayout.h"
 #include "velox/vector/FlatVector.h"
 #include "velox/vector/SelectivityVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -420,7 +421,7 @@ vector_size_t SortBenchmarkCase::resolveNumRows() const {
             ? std::optional<uint32_t>(sharedStringPrefixLength + stringLength)
             : std::nullopt);
   }
-  const auto layout = PrefixSortLayout::generate(
+  const auto layout = NormalizedKeyLayout::generate(
       keyTypes,
       std::vector<bool>(keyTypes.size(), hasNulls),
       compareFlags(),

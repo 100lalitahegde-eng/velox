@@ -14,11 +14,13 @@
 
 velox_add_library(
   velox_exec_sort
+  NormalizedKeyLayout.cpp
   PrefixSort.cpp
   RowSorter.cpp
   SortBuffer.cpp
   Sorter.cpp
   HEADERS
+  NormalizedKeyLayout.h
   PrefixSort.h
   PrefixSortAlgorithm.h
   PrefixSortEncoder.h
