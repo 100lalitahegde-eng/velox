@@ -240,10 +240,14 @@ one outcome: a function-owned <code class="docutils literal notranslate"><span c
 containing an <code class="docutils literal notranslate"><span class="pre">RPCErrorKind</span></code> and diagnostic message on failure. A
 default-constructed response contains the defensive <code class="docutils literal notranslate"><span class="pre">kUnset</span></code> error, so
 “neither payload nor error” is not representable. A transport that retries
-internally may also report <code class="docutils literal notranslate"><span class="pre">numOverloadedAttempts</span></code>, the number of earlier
-attempts it counted as overloaded, such as rate-limited, timed-out or shed
-attempts, and <code class="docutils literal notranslate"><span class="pre">lastAttemptNanos</span></code>, the duration of its final attempt. The
-operator counts the first and does not read the second.</p>
+internally may also report:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">numOverloadedAttempts</span></code>: the earlier attempts it counted as overloaded,
+such as rate-limited, timed-out or shed attempts.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">numTimedOutAttempts</span></code>: how many of those timed out.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">lastAttemptNanos</span></code>: the duration of its final attempt.</p></li>
+</ul>
+<p>The operator counts the first and does not read the others.</p>
 <p><code class="docutils literal notranslate"><span class="pre">RpcPayload</span></code> is a move-only, type-erased value whose object representation is
 stored inline in the response, avoiding a wrapper allocation. The framework
 moves it from the function’s dispatch to the function’s <code class="docutils literal notranslate"><span class="pre">buildOutput</span></code> and

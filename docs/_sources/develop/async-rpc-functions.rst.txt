@@ -178,10 +178,14 @@ one outcome: a function-owned ``RpcPayload`` on success, or an ``RpcError``
 containing an ``RPCErrorKind`` and diagnostic message on failure. A
 default-constructed response contains the defensive ``kUnset`` error, so
 "neither payload nor error" is not representable. A transport that retries
-internally may also report ``numOverloadedAttempts``, the number of earlier
-attempts it counted as overloaded, such as rate-limited, timed-out or shed
-attempts, and ``lastAttemptNanos``, the duration of its final attempt. The
-operator counts the first and does not read the second.
+internally may also report:
+
+- ``numOverloadedAttempts``: the earlier attempts it counted as overloaded,
+  such as rate-limited, timed-out or shed attempts.
+- ``numTimedOutAttempts``: how many of those timed out.
+- ``lastAttemptNanos``: the duration of its final attempt.
+
+The operator counts the first and does not read the others.
 
 ``RpcPayload`` is a move-only, type-erased value whose object representation is
 stored inline in the response, avoiding a wrapper allocation. The framework
