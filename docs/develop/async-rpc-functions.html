@@ -527,7 +527,8 @@ canonical typed overload or a function-specific <code class="docutils literal no
 admission backoff. This keeps request-level reliability separate from
 cluster-level flow control. The overloaded attempts a transport reports are
 only counted, in the <code class="docutils literal notranslate"><span class="pre">rpcOverloadedAttempts</span></code> and <code class="docutils literal notranslate"><span class="pre">rpcSuccessesAfterOverload</span></code>
-runtime stats; they do not feed flow control.</p>
+runtime stats, or <code class="docutils literal notranslate"><span class="pre">rpcBatchOverloadedAttempts</span></code> for a BATCH flush; they do not
+feed flow control.</p>
 <p><code class="docutils literal notranslate"><span class="pre">PER_ROW</span></code> calls and ordinary <code class="docutils literal notranslate"><span class="pre">BATCH</span></code> flushes use the operator’s
 <code class="docutils literal notranslate"><span class="pre">requestTimeout()</span></code>. A function with <code class="docutils literal notranslate"><span class="pre">ownsBatchTimeout()</span></code> must enforce a
 strictly shorter deadline for every flush future and settle those futures on
