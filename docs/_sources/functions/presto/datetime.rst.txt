@@ -139,10 +139,12 @@ When :doc:`adjust_timestamp_to_session_timezone <../../configs>` is false,
 extraction functions can violate the coercion invariant for these values,
 including wall clocks skipped by daylight-saving transitions.
 
-:func:`date`, :func:`date_format`, :func:`date_trunc`, :func:`format_datetime`
-and :func:`hour` accept a ``TIMESTAMP WITH TIME ZONE`` followed by a ``zone``
-argument. They read the value's instant in ``zone``. The result depends only on
-the instant and ``zone``, so it is the same with either
+:func:`date`, :func:`date_add`, :func:`date_diff`, :func:`date_format`,
+:func:`date_trunc`, :func:`format_datetime`, :func:`to_iso8601` and the
+convenience extraction functions other than :func:`timezone_hour` and
+:func:`timezone_minute` accept a ``TIMESTAMP WITH TIME ZONE`` followed by a
+``zone`` argument. They read the value's instant in ``zone``. The result
+depends only on the instant and ``zone``, so it is the same with either
 ``ignore_time_zone_label`` setting and any session time zone::
 
     SELECT hour(TIMESTAMP '2027-03-14 02:30 UTC', 'UTC');           -- 2
@@ -293,6 +295,12 @@ zone is an error.
         SELECT to_iso8601(now()); -- 2024-06-06T20:25:46.726-07:00
         SELECT to_iso8601(now() + interval '6' month); -- 2024-12-06T20:27:11.992-08:00
 
+.. function:: to_iso8601(x, zone) -> varchar
+   :noindex:
+
+    Formats ``x`` in ``zone`` as an ISO 8601 string. ``x`` is a timestamp with
+    time zone.
+
 .. function:: to_milliseconds(interval) -> bigint
 
     Returns the day-to-second ``interval`` as milliseconds.
@@ -380,9 +388,21 @@ Unit            Description
     Adds an interval ``value`` of type ``unit`` to ``x``. The supported types for ``x`` are TIMESTAMP, DATE, and TIMESTAMP WITH TIME ZONE.
     Subtraction can be performed by using a negative value.
 
+.. function:: date_add(unit, value, x, zone) -> timestamp with time zone
+   :noindex:
+
+    Adds ``value`` ``unit`` to ``x`` on the calendar of ``zone`` and labels the
+    result with ``zone``. ``x`` is a timestamp with time zone.
+
 .. function:: date_diff(unit, x1, x2) -> bigint
 
     Returns ``x2 - x1`` in terms of ``unit``. The supported types for ``x`` are TIMESTAMP and DATE.
+
+.. function:: date_diff(unit, x1, x2, zone) -> bigint
+   :noindex:
+
+    Returns ``x2 - x1`` in terms of ``unit`` on the calendar of ``zone``. ``x1``
+    and ``x2`` are timestamps with time zone.
 
 Duration Function
 -----------------
@@ -511,6 +531,9 @@ Convenience Extraction Functions
 --------------------------------
 
 These functions support TIMESTAMP, DATE, and TIMESTAMP WITH TIME ZONE input types.
+Except :func:`timezone_hour` and :func:`timezone_minute`, they also take a
+``zone`` argument, such as ``year(x, zone)``; see
+`Timestamp With Time Zone Semantics`_.
 
 For these functions, the input timestamp has range limitations on seconds and nanoseconds.
 Seconds should be in the range [INT64_MIN/1000 - 1, INT64_MAX/1000], nanoseconds should
@@ -550,12 +573,6 @@ arbitrary large timestamps.
     Returns the hour of the day from ``x``. The value ranges from 0 to 23.
     Supported types for ``x`` are: DATE, TIMESTAMP, TIMESTAMP WITH TIME ZONE,
     INTERVAL DAY TO SECOND¶.
-
-.. function:: hour(x, zone) -> bigint
-   :noindex:
-
-    Returns the hour of the day of ``x`` in ``zone``. ``x`` is a timestamp with
-    time zone.
 
 .. function:: last_day_of_month(x) -> date
 
