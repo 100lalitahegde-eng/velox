@@ -17,6 +17,7 @@ add_library(
   ColumnReader.cpp
   CustomColumnDecoder.cpp
   EncodedStreamReader.cpp
+  EncodedValuesDecoder.cpp
   FlatMapColumnReader.cpp
   FlatMapKeyNode.cpp
   HybridFlatMapColumnReader.cpp
@@ -54,6 +55,7 @@ add_library(
   ColumnReader.h
   ColumnLoader.h
   EncodedStreamReader.h
+  EncodedValuesDecoder.h
   ChunkedDecoder.h
   ByteColumnReader.h
 )

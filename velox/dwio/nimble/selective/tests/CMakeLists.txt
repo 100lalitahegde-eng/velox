@@ -17,6 +17,7 @@ add_executable(
   ColumnReaderTest.cpp
   CustomColumnDecoderTest.cpp
   EncodedStreamReaderTest.cpp
+  EncodedValuesDecoderTest.cpp
   # This requires VELOX_BUILD_TEST_UTILS=ON but it also requires
   # VELOX_ENABLE_EXEC=ON. VELOX_ENABLE_EXEC is OFF by
   # VELOX_BUILD_MINIMAL_WITH_DWIO=ON.
