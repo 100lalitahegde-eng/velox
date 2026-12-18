@@ -2858,6 +2858,187 @@ TEST(SchemaUtilsTest, projectionEncodingHintsFlatMapValues) {
       projection.streamOffsets.size());
 }
 
+TEST(SchemaUtilsTest, projectionMatchesVeloxSourceProjection) {
+  // The source-schema projection builds its schema from the source schema
+  // directly. The velox-source projection builds the same schema from the
+  // velox type of the source and the encodings of its columns. The FlatMap
+  // keys are added out of name order.
+  SchemaBuilder schemaBuilder;
+  test::FlatMapChildAdder featuresAdder;
+  test::FlatMapChildAdder structsAdder;
+  test::FlatMapChildAdder idListsAdder;
+  test::FlatMapChildAdder scoreMapsAdder;
+  test::FlatMapChildAdder windowListsAdder;
+  NIMBLE_SCHEMA(
+      schemaBuilder,
+      NIMBLE_ROW({
+          {"id", NIMBLE_BIGINT()},
+          {"flag", NIMBLE_BOOLEAN()},
+          {"small", NIMBLE_TINYINT()},
+          {"medium", NIMBLE_SMALLINT()},
+          {"score", NIMBLE_REAL()},
+          {"ratio", NIMBLE_DOUBLE()},
+          {"name", NIMBLE_STRING()},
+          {"blob", NIMBLE_BINARY()},
+          {"time", NIMBLE_TIMESTAMPMICRONANO()},
+          {"info",
+           NIMBLE_ROW({
+               {"a", NIMBLE_INTEGER()},
+               {"nested",
+                NIMBLE_ROW({
+                    {"b", NIMBLE_STRING()},
+                    {"c", NIMBLE_ARRAY(NIMBLE_BIGINT())},
+                })},
+               {"d", NIMBLE_MAP(NIMBLE_STRING(), NIMBLE_DOUBLE())},
+           })},
+          {"list",
+           NIMBLE_ARRAY(NIMBLE_ROW({
+               {"x", NIMBLE_INTEGER()},
+               {"y", NIMBLE_STRING()},
+           }))},
+          {"tags", NIMBLE_OFFSETARRAY(NIMBLE_STRING())},
+          {"attrs", NIMBLE_MAP(NIMBLE_INTEGER(), NIMBLE_ARRAY(NIMBLE_REAL()))},
+          {"dedup", NIMBLE_SLIDINGWINDOWMAP(NIMBLE_STRING(), NIMBLE_INTEGER())},
+          {"windows", NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_BIGINT())},
+          {"features", NIMBLE_FLATMAP(String, NIMBLE_REAL(), featuresAdder)},
+          {"structs",
+           NIMBLE_FLATMAP(
+               Int32,
+               NIMBLE_ROW({
+                   {"u", NIMBLE_BIGINT()},
+                   {"v", NIMBLE_STRING()},
+               }),
+               structsAdder)},
+          {"idLists",
+           NIMBLE_FLATMAP(
+               Int64, NIMBLE_OFFSETARRAY(NIMBLE_BIGINT()), idListsAdder)},
+          {"scoreMaps",
+           NIMBLE_FLATMAP(
+               Int32,
+               NIMBLE_SLIDINGWINDOWMAP(NIMBLE_INTEGER(), NIMBLE_REAL()),
+               scoreMapsAdder)},
+          {"windowLists",
+           NIMBLE_FLATMAP(
+               Int64,
+               NIMBLE_SLIDINGWINDOWARRAY(NIMBLE_INTEGER()),
+               windowListsAdder)},
+      }));
+  featuresAdder.addChild("b");
+  featuresAdder.addChild("a");
+  featuresAdder.addChild("c");
+  structsAdder.addChild("2");
+  structsAdder.addChild("10");
+  structsAdder.addChild("1");
+  idListsAdder.addChild("5");
+  scoreMapsAdder.addChild("7");
+  windowListsAdder.addChild("3");
+  const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
+  const auto veloxSource = convertToVeloxType(*source);
+
+  ColumnEncodings encodings;
+  encodings.dictionaryArrayColumns = {"tags", "idLists"};
+  encodings.slidingWindowArrayColumns = {"windows", "windowLists"};
+  encodings.deduplicatedMapColumns = {"dedup", "scoreMaps"};
+  encodings.flatMapColumns = {
+      "features", "structs", "idLists", "scoreMaps", "windowLists"};
+
+  // Describes each schema node of 'type'.
+  const auto describeSchemaNodes = [](const Type& type) {
+    std::vector<std::string> nodes;
+    for (const auto& node : schemaNodes(type)) {
+      nodes.emplace_back(
+          fmt::format(
+              "{} offset={} {} name={} children={}",
+              nimble::toString(node.kind()),
+              node.offset(),
+              nimble::toString(node.scalarKind()),
+              node.name().value_or(""),
+              node.childrenCount()));
+    }
+    return nodes;
+  };
+
+  struct TestParam {
+    std::string testName;
+    std::vector<std::string> paths;
+
+    std::string debugString() const {
+      return fmt::format("{}: {}", testName, fmt::join(paths, ", "));
+    }
+  };
+  // The velox-source projection gives every key of a FlatMap the fields that
+  // any key selects, since the keys share one velox value type, so the cases
+  // select the same fields under every key of 'structs'.
+  const std::vector<TestParam> testSettings = {
+      {"every column",
+       {"id",
+        "flag",
+        "small",
+        "medium",
+        "score",
+        "ratio",
+        "name",
+        "blob",
+        "time",
+        "info",
+        "list",
+        "tags",
+        "attrs",
+        "dedup",
+        "features[\"c\"]",
+        "features[\"a\"]",
+        "features[\"b\"]",
+        "structs[2]",
+        "structs[10]",
+        "structs[1]",
+        "idLists[5]",
+        "scoreMaps[7]",
+        "windows",
+        "windowLists[3]"}},
+      {"nested fields and missing keys",
+       {"scoreMaps[7]",
+        "info.nested.b",
+        "info.d",
+        "list",
+        "features[\"zz\"]",
+        "features[\"c\"]",
+        "features[\"0\"]",
+        "structs[10].v",
+        "structs[1].v",
+        "structs[2].v",
+        "idLists[6]",
+        "idLists[5]"}},
+      {"struct selected whole and inside",
+       {"info.nested.b", "info", "list", "structs[1]"}},
+      {"only missing keys",
+       {"features[\"x\"]",
+        "features[\"y\"]",
+        "structs[3]",
+        "idLists[1]",
+        "scoreMaps[1]",
+        "windowLists[4]"}},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    std::vector<Subfield> subfields;
+    subfields.reserve(testData.paths.size());
+    for (const auto& path : testData.paths) {
+      subfields.emplace_back(path);
+    }
+    const auto projection = buildProjectedNimbleType(source.get(), subfields);
+    const auto expected =
+        buildProjectedNimbleType(veloxSource->asRow(), subfields, encodings);
+    EXPECT_EQ(
+        describeSchemaNodes(*projection.nimbleType),
+        describeSchemaNodes(*expected));
+    EXPECT_EQ(
+        projection.streamOffsets.size(),
+        schemaNodes(*projection.nimbleType).size());
+    EXPECT_EQ(
+        projection.barrierStreams.size(), projection.streamOffsets.size());
+  }
+}
+
 TEST(SchemaUtilsTest, projectionEmptySubfieldsFails) {
   auto type = velox::ROW({{"a", velox::BIGINT()}, {"b", velox::VARCHAR()}});
   std::vector<Subfield> subfields;
