@@ -14,7 +14,7 @@
  * limitations under the License.
  */
 
-#include <fmt/ranges.h>
+#include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include "velox/exec/sort/PrefixSort.h"
@@ -336,7 +336,7 @@ TEST_F(PrefixSortTest, fewRows) {
   RowContainer rowContainer({BIGINT()}, {}, pool_.get());
   auto rows = storeRows(
       2, makeRowVector({makeFlatVector<int64_t>({2, 1})}), &rowContainer);
-  const auto layout = PrefixSortLayout::generate(
+  const auto layout = NormalizedKeyLayout::generate(
       {BIGINT()}, {false}, {kAsc}, 1'024, 12, {std::nullopt});
   PrefixSort prefixSort(&rowContainer, layout, pool_.get());
 
@@ -345,146 +345,6 @@ TEST_F(PrefixSortTest, fewRows) {
   prefixSort.sort(std::span<char*>(rows.data(), 0));
   prefixSort.sort(std::span<char*>(rows.data(), 1));
   ASSERT_EQ(std::vector<char*>(rows.begin(), rows.end()), expected);
-}
-
-TEST_F(PrefixSortTest, checkMaxNormalizedKeySizeForMultipleKeys) {
-  // Test the normalizedKeySize doesn't exceed the MaxNormalizedKeySize.
-  // The normalizedKeySize for BIGINT should be 8 + 1.
-  std::vector<TypePtr> keyTypes = {BIGINT(), BIGINT()};
-  std::vector<CompareFlags> compareFlags = {kAsc, kDesc};
-  std::vector<std::optional<uint32_t>> maxStringLengths = {
-      std::nullopt, std::nullopt};
-  std::vector<bool> columnHasNulls = {true, true};
-  auto sortLayout = PrefixSortLayout::generate(
-      keyTypes, columnHasNulls, compareFlags, 8, 9, maxStringLengths);
-  ASSERT_FALSE(sortLayout.hasNormalizedKeys);
-
-  auto sortLayoutOneKey = PrefixSortLayout::generate(
-      keyTypes, columnHasNulls, compareFlags, 9, 9, maxStringLengths);
-  ASSERT_TRUE(sortLayoutOneKey.hasNormalizedKeys);
-  ASSERT_TRUE(sortLayoutOneKey.hasNonNormalizedKey);
-  ASSERT_EQ(sortLayoutOneKey.prefixOffsets.size(), 1);
-  ASSERT_EQ(sortLayoutOneKey.prefixOffsets[0], 0);
-
-  auto sortLayoutOneKey1 = PrefixSortLayout::generate(
-      keyTypes, columnHasNulls, compareFlags, 17, 12, maxStringLengths);
-  ASSERT_TRUE(sortLayoutOneKey1.hasNormalizedKeys);
-  ASSERT_TRUE(sortLayoutOneKey1.hasNonNormalizedKey);
-  ASSERT_EQ(sortLayoutOneKey1.prefixOffsets.size(), 1);
-  ASSERT_EQ(sortLayoutOneKey1.prefixOffsets[0], 0);
-
-  auto sortLayoutTwoKeys = PrefixSortLayout::generate(
-      keyTypes, columnHasNulls, compareFlags, 18, 12, maxStringLengths);
-  ASSERT_TRUE(sortLayoutTwoKeys.hasNormalizedKeys);
-  ASSERT_FALSE(sortLayoutTwoKeys.hasNonNormalizedKey);
-  ASSERT_FALSE(
-      sortLayoutTwoKeys.nonPrefixSortStartIndex <
-      sortLayoutTwoKeys.numNormalizedKeys);
-  ASSERT_EQ(sortLayoutTwoKeys.prefixOffsets.size(), 2);
-  ASSERT_EQ(sortLayoutTwoKeys.prefixOffsets[0], 0);
-  ASSERT_EQ(sortLayoutTwoKeys.prefixOffsets[1], 9);
-  ASSERT_TRUE(sortLayoutTwoKeys.normalizedKeyHasNullByte[0]);
-  ASSERT_TRUE(sortLayoutTwoKeys.normalizedKeyHasNullByte[1]);
-
-  columnHasNulls = {false, false};
-  auto sortLayoutTwoKeysNoNulls = PrefixSortLayout::generate(
-      keyTypes, columnHasNulls, compareFlags, 18, 12, maxStringLengths);
-  ASSERT_TRUE(sortLayoutTwoKeysNoNulls.hasNormalizedKeys);
-  ASSERT_FALSE(sortLayoutTwoKeysNoNulls.hasNonNormalizedKey);
-  ASSERT_EQ(sortLayoutTwoKeysNoNulls.prefixOffsets.size(), 2);
-  ASSERT_EQ(sortLayoutTwoKeysNoNulls.prefixOffsets[0], 0);
-  ASSERT_EQ(sortLayoutTwoKeysNoNulls.prefixOffsets[1], 8);
-  ASSERT_FALSE(sortLayoutTwoKeysNoNulls.normalizedKeyHasNullByte[0]);
-  ASSERT_FALSE(sortLayoutTwoKeysNoNulls.normalizedKeyHasNullByte[1]);
-}
-
-TEST_F(PrefixSortTest, optimizeSortKeysOrder) {
-  struct {
-    RowTypePtr inputType;
-    std::vector<column_index_t> keyChannels;
-    std::vector<column_index_t> expectedSortedKeyChannels;
-
-    std::string debugString() const {
-      return fmt::format(
-          "inputType {}, keyChannels {}, expectedSortedKeyChannels {}",
-          inputType->toString(),
-          fmt::join(keyChannels, ":"),
-          fmt::join(expectedSortedKeyChannels, ":"));
-    }
-  } testSettings[] = {
-      {ROW({BIGINT(), BIGINT()}), {0, 1}, {0, 1}},
-      {ROW({BIGINT(), BIGINT()}), {1, 0}, {1, 0}},
-      {ROW({BIGINT(), BIGINT(), BIGINT()}), {1, 0}, {1, 0}},
-      {ROW({BIGINT(), BIGINT(), BIGINT()}), {1, 0}, {1, 0}},
-      {ROW({BIGINT(), SMALLINT(), BIGINT()}), {0, 1}, {1, 0}},
-      {ROW({BIGINT(), SMALLINT(), VARCHAR()}), {0, 1, 2}, {1, 0, 2}},
-      {ROW({TINYINT(), BIGINT(), VARCHAR(), TINYINT(), INTEGER(), VARCHAR()}),
-       {2, 1, 0, 4, 5, 3},
-       {4, 1, 2, 5, 0, 3}},
-      {ROW({INTEGER(), BIGINT(), VARCHAR(), TINYINT(), INTEGER(), VARCHAR()}),
-       {5, 4, 3, 2, 1, 0},
-       {4, 0, 1, 5, 2, 3}}};
-
-  for (const auto& testData : testSettings) {
-    SCOPED_TRACE(testData.debugString());
-
-    std::vector<IdentityProjection> projections;
-    for (auto i = 0; i < testData.keyChannels.size(); ++i) {
-      projections.emplace_back(testData.keyChannels[i], i);
-    }
-    PrefixSortLayout::optimizeSortKeysOrder(testData.inputType, projections);
-    std::unordered_set<column_index_t> outputChannelSet;
-    for (auto i = 0; i < projections.size(); ++i) {
-      ASSERT_EQ(
-          projections[i].inputChannel, testData.expectedSortedKeyChannels[i]);
-      ASSERT_EQ(
-          testData.keyChannels[projections[i].outputChannel],
-          projections[i].inputChannel);
-    }
-  }
-}
-
-TEST_F(PrefixSortTest, makeSortLayoutForString) {
-  std::vector<TypePtr> keyTypes = {VARCHAR(), BIGINT()};
-  std::vector<CompareFlags> compareFlags = {kAsc, kDesc};
-  std::vector<std::optional<uint32_t>> maxStringLengths = {9, std::nullopt};
-  std::vector<bool> columnHasNulls = {true, true};
-
-  auto sortLayoutOneKey = PrefixSortLayout::generate(
-      keyTypes, columnHasNulls, compareFlags, 24, 8, maxStringLengths);
-  ASSERT_TRUE(sortLayoutOneKey.hasNormalizedKeys);
-  ASSERT_TRUE(sortLayoutOneKey.hasNonNormalizedKey);
-  ASSERT_TRUE(
-      sortLayoutOneKey.nonPrefixSortStartIndex <
-      sortLayoutOneKey.numNormalizedKeys);
-  ASSERT_EQ(sortLayoutOneKey.encodeSizes.size(), 1);
-  ASSERT_EQ(sortLayoutOneKey.encodeSizes[0], 9);
-
-  auto sortLayoutTwoCompleteKeys = PrefixSortLayout::generate(
-      keyTypes, columnHasNulls, compareFlags, 26, 9, maxStringLengths);
-  ASSERT_TRUE(sortLayoutTwoCompleteKeys.hasNormalizedKeys);
-  ASSERT_FALSE(sortLayoutTwoCompleteKeys.hasNonNormalizedKey);
-  ASSERT_TRUE(
-      sortLayoutTwoCompleteKeys.nonPrefixSortStartIndex ==
-      sortLayoutTwoCompleteKeys.numNormalizedKeys);
-  ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes.size(), 2);
-  ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes[0], 10);
-  ASSERT_EQ(sortLayoutTwoCompleteKeys.encodeSizes[1], 9);
-
-  // The last key type is VARBINARY, indicating that only partial data is
-  // encoded in the prefix.
-  std::vector<TypePtr> keyTypes1 = {BIGINT(), VARBINARY()};
-  maxStringLengths = {std::nullopt, 9};
-  auto sortLayoutTwoKeys = PrefixSortLayout::generate(
-      keyTypes1, columnHasNulls, compareFlags, 26, 8, maxStringLengths);
-  ASSERT_TRUE(sortLayoutTwoKeys.hasNormalizedKeys);
-  ASSERT_FALSE(sortLayoutTwoKeys.hasNonNormalizedKey);
-  ASSERT_TRUE(
-      sortLayoutTwoKeys.nonPrefixSortStartIndex <
-      sortLayoutTwoKeys.numNormalizedKeys);
-  ASSERT_EQ(sortLayoutTwoKeys.encodeSizes.size(), 2);
-  ASSERT_EQ(sortLayoutTwoKeys.encodeSizes[0], 9);
-  ASSERT_EQ(sortLayoutTwoKeys.encodeSizes[1], 9);
 }
 
 } // namespace

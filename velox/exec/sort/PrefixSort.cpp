@@ -23,80 +23,67 @@ namespace facebook::velox::exec {
 
 namespace {
 
-// For alignment, 8 is faster than 4.
-// If the alignment is changed from 8 to 4, you need to change bitswap64
-// to bitswap32.
-static constexpr int32_t kAlignment = 8;
-
 template <typename T>
 FOLLY_ALWAYS_INLINE void encodeRowColumn(
-    const PrefixSortLayout& prefixSortLayout,
+    const NormalizedKeyLayout& layout,
     column_index_t index,
     const RowColumn& rowColumn,
     char* row,
     char* prefixBuffer) {
   std::optional<T> value;
-  if (!prefixSortLayout.normalizedKeyHasNullByte[index] ||
+  if (!layout.normalizedKeyHasNullByte[index] ||
       !RowContainer::isNullAt(row, rowColumn)) {
     value = *(reinterpret_cast<T*>(row + rowColumn.offset()));
   } else {
     value = std::nullopt;
   }
-  prefixSortLayout.encoders[index].encode(
+  layout.encoders[index].encode(
       value,
-      prefixBuffer + prefixSortLayout.prefixOffsets[index],
-      prefixSortLayout.encodeSizes[index],
-      prefixSortLayout.normalizedKeyHasNullByte[index]);
+      prefixBuffer + layout.keyOffsets[index],
+      layout.encodeSizes[index],
+      layout.normalizedKeyHasNullByte[index]);
 }
 
 FOLLY_ALWAYS_INLINE void extractRowColumnToPrefix(
     TypeKind typeKind,
-    const PrefixSortLayout& prefixSortLayout,
+    const NormalizedKeyLayout& layout,
     uint32_t index,
     const RowColumn& rowColumn,
     char* row,
     char* prefixBuffer) {
   switch (typeKind) {
     case TypeKind::SMALLINT: {
-      encodeRowColumn<int16_t>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      encodeRowColumn<int16_t>(layout, index, rowColumn, row, prefixBuffer);
       return;
     }
     case TypeKind::INTEGER: {
-      encodeRowColumn<int32_t>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      encodeRowColumn<int32_t>(layout, index, rowColumn, row, prefixBuffer);
       return;
     }
     case TypeKind::BIGINT: {
-      encodeRowColumn<int64_t>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      encodeRowColumn<int64_t>(layout, index, rowColumn, row, prefixBuffer);
       return;
     }
     case TypeKind::REAL: {
-      encodeRowColumn<float>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      encodeRowColumn<float>(layout, index, rowColumn, row, prefixBuffer);
       return;
     }
     case TypeKind::DOUBLE: {
-      encodeRowColumn<double>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      encodeRowColumn<double>(layout, index, rowColumn, row, prefixBuffer);
       return;
     }
     case TypeKind::TIMESTAMP: {
-      encodeRowColumn<Timestamp>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      encodeRowColumn<Timestamp>(layout, index, rowColumn, row, prefixBuffer);
       return;
     }
     case TypeKind::HUGEINT: {
-      encodeRowColumn<int128_t>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      encodeRowColumn<int128_t>(layout, index, rowColumn, row, prefixBuffer);
       return;
     }
     case TypeKind::VARCHAR:
       [[fallthrough]];
     case TypeKind::VARBINARY: {
-      encodeRowColumn<StringView>(
-          prefixSortLayout, index, rowColumn, row, prefixBuffer);
+      encodeRowColumn<StringView>(layout, index, rowColumn, row, prefixBuffer);
       return;
     }
     default:
@@ -106,16 +93,11 @@ FOLLY_ALWAYS_INLINE void extractRowColumnToPrefix(
   }
 }
 
-FOLLY_ALWAYS_INLINE int32_t alignmentPadding(int32_t size, int32_t alignment) {
-  const auto extra = size % alignment;
-  return extra == 0 ? 0 : alignment - extra;
-}
-
 FOLLY_ALWAYS_INLINE void bitsSwapByWord(uint64_t* address, int32_t bytes) {
   while (bytes != 0) {
     *address = __builtin_bswap64(*address);
     ++address;
-    bytes -= kAlignment;
+    bytes -= NormalizedKeyLayout::kAlignment;
   }
 }
 
@@ -125,7 +107,7 @@ compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
     if (*left == *right) {
       ++left;
       ++right;
-      bytes -= kAlignment;
+      bytes -= NormalizedKeyLayout::kAlignment;
       continue;
     }
     if (*left > *right) {
@@ -138,115 +120,6 @@ compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
 }
 
 } // namespace
-
-// static.
-PrefixSortLayout PrefixSortLayout::generate(
-    const std::vector<TypePtr>& types,
-    const std::vector<bool>& columnHasNulls,
-    const std::vector<CompareFlags>& compareFlags,
-    uint32_t maxNormalizedKeySize,
-    uint32_t maxStringPrefixLength,
-    const std::vector<std::optional<uint32_t>>& maxStringLengths) {
-  const uint32_t numKeys = types.size();
-  std::vector<bool> normalizedKeyHasNullByte;
-  normalizedKeyHasNullByte.reserve(numKeys);
-  std::vector<uint32_t> prefixOffsets;
-  prefixOffsets.reserve(numKeys);
-  std::vector<uint32_t> encodeSizes;
-  encodeSizes.reserve(numKeys);
-  std::vector<PrefixSortEncoder> encoders;
-  encoders.reserve(numKeys);
-
-  // Calculate encoders and prefix-offsets, and stop the loop if a key that
-  // cannot be normalized is encountered or only partial data of a key is
-  // normalized.
-  uint32_t normalizedKeySize{0};
-  uint32_t numNormalizedKeys{0};
-
-  bool lastPrefixKeyPartial{false};
-  for (auto i = 0; i < numKeys; ++i) {
-    const std::optional<uint32_t> encodedSize = PrefixSortEncoder::encodedSize(
-        types[i]->kind(),
-        maxStringLengths[i].has_value()
-            ? std::min(maxStringLengths[i].value(), maxStringPrefixLength)
-            : maxStringPrefixLength,
-        columnHasNulls[i]);
-    if (!encodedSize.has_value() ||
-        normalizedKeySize + encodedSize.value() > maxNormalizedKeySize) {
-      break;
-    }
-    prefixOffsets.push_back(normalizedKeySize);
-    encoders.push_back({compareFlags[i].ascending, compareFlags[i].nullsFirst});
-    encodeSizes.push_back(encodedSize.value());
-    normalizedKeyHasNullByte.push_back(columnHasNulls[i]);
-    normalizedKeySize += encodedSize.value();
-    ++numNormalizedKeys;
-    if ((types[i]->kind() == TypeKind::VARCHAR ||
-         types[i]->kind() == TypeKind::VARBINARY) &&
-        (!maxStringLengths[i].has_value() ||
-         maxStringPrefixLength < maxStringLengths[i].value())) {
-      lastPrefixKeyPartial = true;
-      break;
-    }
-  }
-
-  const auto numPaddingBytes = alignmentPadding(normalizedKeySize, kAlignment);
-  normalizedKeySize += numPaddingBytes;
-
-  return PrefixSortLayout{
-      normalizedKeySize + sizeof(char*),
-      normalizedKeySize,
-      numNormalizedKeys,
-      numKeys,
-      compareFlags,
-      numNormalizedKeys != 0,
-      numNormalizedKeys < numKeys,
-      /*nonPrefixSortStartIndex=*/
-      lastPrefixKeyPartial ? numNormalizedKeys - 1 : numNormalizedKeys,
-      std::move(normalizedKeyHasNullByte),
-      std::move(prefixOffsets),
-      std::move(encodeSizes),
-      std::move(encoders),
-      numPaddingBytes};
-}
-
-// static.
-void PrefixSortLayout::optimizeSortKeysOrder(
-    const RowTypePtr& rowType,
-    std::vector<IdentityProjection>& keyColumnProjections) {
-  std::vector<std::optional<uint32_t>> encodedKeySizes(
-      rowType->size(), std::nullopt);
-  for (const auto& projection : keyColumnProjections) {
-    // Set maxStringPrefixLength to UINT_MAX - 1 to ensure VARCHAR columns are
-    // placed after all other supported types and before un-supported types.
-    encodedKeySizes[projection.inputChannel] = PrefixSortEncoder::encodedSize(
-        rowType->childAt(projection.inputChannel)->kind(), UINT_MAX - 1, true);
-  }
-
-  std::sort(
-      keyColumnProjections.begin(),
-      keyColumnProjections.end(),
-      [&](const IdentityProjection& lhs, const IdentityProjection& rhs) {
-        const auto& lhsEncodedSize = encodedKeySizes[lhs.inputChannel];
-        const auto& rhsEncodedSize = encodedKeySizes[rhs.inputChannel];
-        if (lhsEncodedSize.has_value() && !rhsEncodedSize.has_value()) {
-          return true;
-        }
-        if (!lhsEncodedSize.has_value() && rhsEncodedSize.has_value()) {
-          return false;
-        }
-        if (lhsEncodedSize.has_value() && rhsEncodedSize.has_value()) {
-          if (lhsEncodedSize.value() < rhsEncodedSize.value()) {
-            return true;
-          }
-          if (lhsEncodedSize.value() > rhsEncodedSize.value()) {
-            return false;
-          }
-        }
-        // Tie breaks with the original key column order.
-        return lhs.outputChannel < rhs.outputChannel;
-      });
-}
 
 FOLLY_ALWAYS_INLINE int PrefixSort::compareAllNormalizedKeys(
     char* left,
@@ -266,8 +139,7 @@ FOLLY_ALWAYS_INLINE int PrefixSort::comparePartNormalizedKeys(
   // If prefixes are equal, compare the remaining sort keys with rowContainer.
   char* leftRow = getRowAddrFromPrefixBuffer(left);
   char* rightRow = getRowAddrFromPrefixBuffer(right);
-  for (auto i = sortLayout_.nonPrefixSortStartIndex; i < sortLayout_.numKeys;
-       ++i) {
+  for (auto i = sortLayout_.firstTieBreakKey; i < sortLayout_.numKeys; ++i) {
     result = rowContainer_->compare(
         leftRow, rightRow, i, sortLayout_.compareFlags[i]);
     if (result != 0) {
@@ -279,7 +151,7 @@ FOLLY_ALWAYS_INLINE int PrefixSort::comparePartNormalizedKeys(
 
 PrefixSort::PrefixSort(
     const RowContainer* rowContainer,
-    const PrefixSortLayout& sortLayout,
+    const NormalizedKeyLayout& sortLayout,
     memory::MemoryPool* pool)
     : rowContainer_(rowContainer), sortLayout_(sortLayout), pool_(pool) {
   VELOX_CHECK(
@@ -416,7 +288,7 @@ void PrefixSort::sort(
           });
     };
     if (sortLayout_.hasNonNormalizedKey ||
-        sortLayout_.nonPrefixSortStartIndex < sortLayout_.numNormalizedKeys) {
+        sortLayout_.firstTieBreakKey < sortLayout_.numNormalizedKeys) {
       quickSort([&](char* lhs, char* rhs) {
         return comparePartNormalizedKeys(lhs, rhs);
       });
