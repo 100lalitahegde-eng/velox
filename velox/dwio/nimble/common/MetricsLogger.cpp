@@ -46,6 +46,21 @@ folly::dynamic FileCloseMetrics::serialize() const {
   return obj;
 }
 
+// NOTE: this file intentionally contains no build/package attribution
+// logic. Reader identity (build time, package, revision) is inherently
+// platform-specific (ELF fb_build_info, fbpkg env) and lives in the
+// Meta-internal resolver next to the logger sinks; this OSS-mirrored file
+// only defines the metric payloads. Engines populate FileOpenMetrics via
+// that resolver before calling logFileOpen().
+folly::dynamic FileOpenMetrics::serialize() const {
+  folly::dynamic obj = folly::dynamic::object;
+  obj["reader_build_time"] = readerBuildTime;
+  obj["reader_package"] = readerPackage;
+  obj["reader_capabilities"] = readerCapabilities;
+  obj["reader_revision"] = readerRevision;
+  return obj;
+}
+
 LoggingScope::Context& LoggingScope::Context::get() {
   thread_local static Context ctx;
   return ctx;

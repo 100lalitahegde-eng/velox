@@ -73,12 +73,32 @@ struct FileCloseMetrics {
   folly::dynamic serialize() const;
 };
 
+// Reader build/capability telemetry emitted once per file OPEN.
+// Serialized into the run-stats JSON column (serialized_run_stats), so no
+// logger schema change is required. The telemetry backend parses:
+//   reader_build_time, reader_package, reader_capabilities.
+// Bump kCurrentCapabilities when a new wire format / encoding lands.
+struct FileOpenMetrics {
+  // Capability bits advertised by this reader build.
+  static constexpr uint64_t kBaseline = 1ULL << 0;
+  static constexpr uint64_t kCurrentCapabilities = kBaseline;
+
+  std::string readerBuildTime;
+  std::string readerPackage;
+  uint64_t readerCapabilities{kCurrentCapabilities};
+  // Source-control revision of the reader build, when known.
+  std::string readerRevision;
+
+  folly::dynamic serialize() const;
+};
+
 enum class LogOperation {
   Write,
   Flush,
   Close,
   StripeLoad,
   CompressionContext,
+  Open,
 };
 
 class MetricsLogger {
@@ -92,6 +112,7 @@ class MetricsLogger {
   virtual void logStripeLoad(const StripeLoadMetrics& /* metrics */) const {}
   virtual void logStripeFlush(const StripeFlushMetrics& /* metrics */) const {}
   virtual void logFileClose(const FileCloseMetrics& /* metrics */) const {}
+  virtual void logFileOpen(const FileOpenMetrics& /* metrics */) const {}
   virtual void logCompressionContext(const std::string&) const {}
 };
 

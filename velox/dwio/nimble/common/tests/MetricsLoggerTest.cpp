@@ -92,6 +92,36 @@ TEST(MetricsLoggerTest, fileCloseMetricsSerialize) {
   EXPECT_EQ(obj["encodingWallNs"].asInt(), 3000000);
 }
 
+// --- FileOpenMetrics::serialize ---
+
+TEST(MetricsLoggerTest, fileOpenMetricsSerialize) {
+  FileOpenMetrics metrics;
+  metrics.readerBuildTime = "2026-12-17T00:00:00Z";
+  metrics.readerPackage = "presto_cpp";
+  metrics.readerCapabilities = FileOpenMetrics::kCurrentCapabilities;
+  metrics.readerRevision = "abc123";
+
+  auto obj = metrics.serialize();
+  EXPECT_EQ(obj["reader_build_time"].asString(), "2026-12-17T00:00:00Z");
+  EXPECT_EQ(obj["reader_package"].asString(), "presto_cpp");
+  EXPECT_EQ(obj["reader_capabilities"].asInt(), 1);
+  EXPECT_EQ(obj["reader_revision"].asString(), "abc123");
+}
+
+TEST(MetricsLoggerTest, fileOpenMetricsDefaults) {
+  // The capability bitmask starts at baseline and the current version
+  // tracks it until a new wire format/encoding lands.
+  EXPECT_EQ(FileOpenMetrics::kBaseline, 1ULL << 0);
+  EXPECT_EQ(FileOpenMetrics::kCurrentCapabilities, FileOpenMetrics::kBaseline);
+
+  FileOpenMetrics metrics;
+  EXPECT_EQ(metrics.readerCapabilities, FileOpenMetrics::kBaseline);
+  auto obj = metrics.serialize();
+  EXPECT_TRUE(obj["reader_build_time"].asString().empty());
+  EXPECT_TRUE(obj["reader_package"].asString().empty());
+  EXPECT_TRUE(obj["reader_revision"].asString().empty());
+}
+
 // --- LoggingScope ---
 
 TEST(MetricsLoggerTest, loggingScopeNullInitially) {
@@ -133,6 +163,7 @@ TEST(MetricsLoggerTest, defaultMethodsAreNoOps) {
   logger.logStripeLoad(StripeLoadMetrics{});
   logger.logStripeFlush(StripeFlushMetrics{});
   logger.logFileClose(FileCloseMetrics{});
+  logger.logFileOpen(FileOpenMetrics{});
   logger.logCompressionContext("test context");
 }
 
