@@ -65,6 +65,16 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gmock
   )
 
+  add_executable(velox_paimon_binary_row_test PaimonBinaryRowTest.cpp PaimonBucketFunctionTest.cpp)
+  add_test(velox_paimon_binary_row_test velox_paimon_binary_row_test)
+  target_link_libraries(
+    velox_paimon_binary_row_test
+    velox_paimon_binary_row
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+  )
+
   add_executable(velox_paimon_merge_stream_test PaimonMergeStreamTest.cpp)
   add_test(velox_paimon_merge_stream_test velox_paimon_merge_stream_test)
   target_link_libraries(

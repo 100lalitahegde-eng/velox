@@ -16,6 +16,7 @@
 #include "velox/connectors/paimon/PaimonConnector.h"
 
 #include "velox/common/Casts.h"
+#include "velox/connectors/paimon/PaimonBucketFunction.h"
 #include "velox/connectors/paimon/PaimonColumnHandle.h"
 #include "velox/connectors/paimon/PaimonDataSource.h"
 #include "velox/connectors/paimon/PaimonTableHandle.h"
@@ -70,6 +71,7 @@ void PaimonConnector::registerSerDe() {
   PaimonColumnHandle::registerSerDe();
   PaimonConnectorSplit::registerSerDe();
   PaimonTableHandle::registerSerDe();
+  PaimonBucketPartitionFunctionSpec::registerSerDe();
 }
 
 } // namespace facebook::velox::connector::paimon
