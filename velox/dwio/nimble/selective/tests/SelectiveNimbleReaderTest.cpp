@@ -3343,6 +3343,86 @@ TEST_P(SelectiveNimbleReaderTest, schemaEvolutionAddNestedFieldInMiddle) {
       });
 }
 
+// In field-ID mode, the file columns bind to the table columns with their field
+// IDs, which the file has under the key iceberg.id. A struct field
+// that no file field has reads as null, including a dropped field's name added
+// back and a field added in the middle. The connector, not the reader, fills
+// in top-level columns that the file lacks.
+TEST_P(SelectiveNimbleReaderTest, schemaEvolutionByFieldId) {
+  constexpr vector_size_t kSize{10};
+  const auto a = makeFlatVector<int64_t>(kSize, [](auto row) { return row; });
+  const auto b =
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row * 10; });
+  const auto x =
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row * 100; });
+  const auto y =
+      makeFlatVector<int64_t>(kSize, [](auto row) { return row * 1'000; });
+  const auto nulls = makeNullConstant(TypeKind::BIGINT, kSize);
+  // Stamps field IDs 101 to 105 on a, b, s, x and y.
+  const auto file = test::createNimbleFile(
+      *rootPool(),
+      makeRowVector({"a", "b", "s"}, {a, b, makeRowVector({"x", "y"}, {x, y})}),
+      {.schemaAttributes = {
+           {1, {{"iceberg.id", "101"}}},
+           {2, {{"iceberg.id", "102"}}},
+           {3, {{"iceberg.id", "103"}}},
+           {4, {{"iceberg.id", "104"}}},
+           {5, {{"iceberg.id", "105"}}},
+       }});
+
+  struct TestParam {
+    std::string name;
+    RowTypePtr tableType;
+    std::vector<dwio::common::FieldId> fieldIds;
+    RowVectorPtr expected;
+
+    std::string debugString() const {
+      return name;
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {"rename and reorder",
+       ROW({"b2", "a2"}, BIGINT()),
+       {{102, {}}, {101, {}}},
+       makeRowVector({"b2", "a2"}, {b, a})},
+      {"drop and add back a nested name",
+       ROW("s", ROW({"x", "y"}, BIGINT())),
+       {{103, {{104, {}}, {200, {}}}}},
+       makeRowVector({"s"}, {makeRowVector({"x", "y"}, {x, nulls})})},
+      {"rename and reorder nested fields",
+       ROW("s2", ROW({"y2", "x2"}, BIGINT())),
+       {{103, {{105, {}}, {104, {}}}}},
+       makeRowVector({"s2"}, {makeRowVector({"y2", "x2"}, {y, x})})},
+      {"add a nested field in the middle",
+       ROW("s", ROW({"x", "w", "y"}, BIGINT())),
+       {{103, {{104, {}}, {200, {}}, {105, {}}}}},
+       makeRowVector({"s"}, {makeRowVector({"x", "w", "y"}, {x, nulls, y})})},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto scanSpec = std::make_shared<common::ScanSpec>("root");
+    scanSpec->addAllChildFields(*testData.tableType);
+    dwio::common::ReaderOptions options(pool(), scanSpec);
+    options.setColumnMappingMode(dwio::common::ColumnMappingMode::kFieldId);
+    options.setFileSchema(testData.tableType);
+    options.setFieldIds(testData.fieldIds);
+    options.setFieldIdAttributeKey("iceberg.id");
+    auto reader =
+        dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+            ->createReader(
+                std::make_unique<dwio::common::BufferedInput>(
+                    std::make_shared<InMemoryReadFile>(file),
+                    FileIoContext{.pool = pool()}),
+                options);
+    dwio::common::RowReaderOptions rowOptions;
+    rowOptions.setRequestedType(testData.tableType);
+    auto rowReader = reader->createRowReader(rowOptions);
+    VectorPtr result = BaseVector::create(testData.tableType, 0, pool());
+    ASSERT_EQ(rowReader->next(kSize, result), kSize);
+    velox::test::assertEqualVectors(testData.expected, result);
+  }
+}
+
 TEST_P(SelectiveNimbleReaderTest, schemaEvolutionFilterOnMissingSubfield) {
   // Toplevel missing fields are checked and the whole file is potentially
   // skipped in SplitReader::filterOnStats.  Maybe we should check subfields
