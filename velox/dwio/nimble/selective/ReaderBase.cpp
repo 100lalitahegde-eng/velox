@@ -288,7 +288,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
       nimbleSchema,
       std::move(fileSchema),
       options.nimbleLazyFileStats(),
-      pool));
+      pool,
+      options));
 }
 
 std::shared_ptr<ReaderBase> ReaderBase::create(
@@ -318,7 +319,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
       cachedTablet->nimbleSchema(),
       std::move(fileSchema),
       options.nimbleLazyFileStats(),
-      pool));
+      pool,
+      options));
 }
 
 ReaderBase::ReaderBase(
@@ -330,7 +332,8 @@ ReaderBase::ReaderBase(
     std::shared_ptr<const Type> nimbleSchema,
     velox::RowTypePtr fileSchema,
     bool lazyFileStats,
-    velox::memory::MemoryPool* pool)
+    velox::memory::MemoryPool* pool,
+    const velox::dwio::common::ReaderOptions& options)
     : input_{std::move(input)},
       tablet_{std::move(tablet)},
       pool_{pool},
@@ -368,7 +371,8 @@ ReaderBase::ReaderBase(
         const auto payload = section->content();
         return VectorizedFileStats::deserialize(
             payload, std::move(section), fileSchema_, *pool_);
-      }()} {}
+      }()},
+      options_{options} {}
 
 bool ReaderBase::hasFileColumnStatistics() const {
   return lazyStats_ != nullptr || !fileColumnStats_.empty();
