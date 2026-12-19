@@ -186,10 +186,9 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
       } else if (nimbleType->isHybridFlatMap()) {
         return createHybridFlatMapColumnReader(
             requestedType, fileType, params, scanSpec);
-      } else if (nimbleType->isSlidingWindowMap()) {
-        if (!params.streams().hasStream(nimbleType->asSlidingWindowMap()
-                                            .offsetsDescriptor()
-                                            .offset())) {
+      } else if (nimbleType->isMapWithOffsets()) {
+        if (!params.streams().hasStream(
+                nimbleType->asMapWithOffsets().offsetsDescriptor().offset())) {
           return std::make_unique<NullColumnReader>(
               requestedType, fileType, params, scanSpec);
         }

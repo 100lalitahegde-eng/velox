@@ -616,7 +616,7 @@ TEST_P(ReaderBaseTest, fieldIdColumnNames) {
   EXPECT_EQ(nimbleColumns.childAt(3)->kind(), Kind::ArrayWithOffsets);
   EXPECT_EQ(nimbleColumns.childAt(4)->kind(), Kind::SlidingWindowArray);
   EXPECT_EQ(nimbleColumns.childAt(6)->kind(), Kind::FlatMap);
-  EXPECT_EQ(nimbleColumns.childAt(7)->kind(), Kind::SlidingWindowMap);
+  EXPECT_EQ(nimbleColumns.childAt(7)->kind(), Kind::MapWithOffsets);
   EXPECT_EQ(reader->fileSchema()->toString(), expectedType->toString());
 
   // The file has no field IDs under iceberg.id.

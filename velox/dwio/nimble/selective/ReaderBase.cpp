@@ -159,8 +159,8 @@ void collectFieldIds(
       collectFieldIds(*map.values(), *veloxType.childAt(1), key, fieldIds);
       return;
     }
-    case Kind::SlidingWindowMap: {
-      const auto& map = nimbleType.asSlidingWindowMap();
+    case Kind::MapWithOffsets: {
+      const auto& map = nimbleType.asMapWithOffsets();
       collectFieldIds(*map.keys(), *veloxType.childAt(0), key, fieldIds);
       collectFieldIds(*map.values(), *veloxType.childAt(1), key, fieldIds);
       return;
