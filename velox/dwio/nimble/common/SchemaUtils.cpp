@@ -600,8 +600,53 @@ ScalarKind toScalarKind(velox::TypeKind kind) {
 // For MAP types, children are keyed by name (stored as strings in a separate
 // map) — since Map children don't have positional indices, we use a name-based
 // map and convert to FlatMap during nimble type construction.
+//
+// Collects the selected names of a node as the subfields resolve, and sorts
+// them and drops duplicates once all are added (finish()), instead of keeping a
+// sorted set: a projection can select thousands of keys of a FlatMap, and a set
+// allocates a node per key.
+class SelectedNames {
+ public:
+  void add(std::string name) {
+    names_.push_back(std::move(name));
+  }
+
+  // Sorts the names alphabetically and drops duplicates. Call once every name
+  // is added, before reading the names. Names that arrive sorted, such as the
+  // keys of a FlatMap that the writer stored in key order, skip the sort.
+  void finish() {
+    if (!std::is_sorted(names_.begin(), names_.end())) {
+      std::sort(names_.begin(), names_.end());
+    }
+    names_.erase(std::unique(names_.begin(), names_.end()), names_.end());
+  }
+
+  bool contains(std::string_view name) const {
+    return std::binary_search(names_.begin(), names_.end(), name);
+  }
+
+  bool empty() const {
+    return names_.empty();
+  }
+
+  size_t size() const {
+    return names_.size();
+  }
+
+  std::vector<std::string>::const_iterator begin() const {
+    return names_.begin();
+  }
+
+  std::vector<std::string>::const_iterator end() const {
+    return names_.end();
+  }
+
+ private:
+  std::vector<std::string> names_;
+};
+
 using VeloxSelectedChildrenMap =
-    folly::F14FastMap<const velox::Type*, std::set<std::string>>;
+    folly::F14FastMap<const velox::Type*, SelectedNames>;
 
 // Resolves a single subfield path against a velox type tree, populating
 // selectedChildren with which children to include at each Row/Map node.
@@ -639,12 +684,12 @@ void resolveVeloxSubfield(
           name,
           row.toString());
 
-      selectedChildren[current].insert(name);
+      selectedChildren[current].add(name);
       current = row.childAt(*childIdx).get();
     } else if (
         kind == SubfieldKind::kStringSubscript ||
         kind == SubfieldKind::kLongSubscript) {
-      const auto keyName = (kind == SubfieldKind::kStringSubscript)
+      auto keyName = (kind == SubfieldKind::kStringSubscript)
           ? element->asChecked<Subfield::StringSubscript>()->index()
           : std::to_string(
                 element->asChecked<Subfield::LongSubscript>()->index());
@@ -656,7 +701,7 @@ void resolveVeloxSubfield(
           keyName,
           subfield.toString());
 
-      selectedChildren[current].insert(keyName);
+      selectedChildren[current].add(std::move(keyName));
       // All map keys share the same value type, so descend into it.
       current = current->asMap().valueType().get();
       throughSubscript = true;
@@ -686,9 +731,9 @@ void selectWhole(
   }
 }
 
-// Resolves 'projectedSubfields' against 'type' into 'selectedChildren'. A
-// struct that some subfield selects whole keeps every field, whatever other
-// subfields select inside it.
+// Resolves 'projectedSubfields' against 'type' into 'selectedChildren', with
+// the names of each node sorted. A struct that some subfield selects whole
+// keeps every field, whatever other subfields select inside it.
 void resolveVeloxSubfields(
     const velox::RowType& type,
     const std::vector<velox::common::Subfield>& projectedSubfields,
@@ -699,6 +744,9 @@ void resolveVeloxSubfields(
   }
   for (const auto* wholeStruct : wholeStructs) {
     selectWhole(*wholeStruct, selectedChildren);
+  }
+  for (auto& [_, names] : selectedChildren) {
+    names.finish();
   }
 }
 
@@ -801,7 +849,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
             type.toString());
         auto keyScalarKind = toScalarKind(mapType.keyType()->kind());
         auto flatMap = builder.createFlatMapTypeBuilder(keyScalarKind);
-        // std::set is already sorted alphabetically.
+        // The names are sorted alphabetically.
         for (const auto& key : it->second) {
           flatMap->addChild(
               key,
@@ -1113,6 +1161,36 @@ using SelectedChildrenMap = folly::F14FastMap<const Type*, std::set<size_t>>;
 using MissingChildrenMap =
     folly::F14FastMap<const Type*, std::set<std::string>>;
 
+// Maps the name of each key of a FlatMap that a subfield subscripts to the
+// key's position, built on the first subscript of the FlatMap.
+// FlatMapType::findChild() scans the keys, and a projection can select
+// thousands of keys of a FlatMap of thousands, such as every key of a FlatMap
+// read as a map.
+using FlatMapKeyIndices = folly::
+    F14FastMap<const FlatMapType*, folly::F14FastMap<std::string_view, size_t>>;
+
+// Returns the position of the key 'name' of 'flatMap', or nullopt when the
+// FlatMap has no such key. Indexes the keys of 'flatMap' in 'keyIndices' on
+// the first call for it.
+std::optional<size_t> findFlatMapKey(
+    const FlatMapType& flatMap,
+    std::string_view name,
+    FlatMapKeyIndices& keyIndices) {
+  auto [it, inserted] = keyIndices.try_emplace(&flatMap);
+  auto& indices = it->second;
+  if (inserted) {
+    indices.reserve(flatMap.childrenCount());
+    for (size_t i = 0; i < flatMap.childrenCount(); ++i) {
+      indices.emplace(flatMap.nameAt(i), i);
+    }
+  }
+  const auto key = indices.find(name);
+  if (key == indices.end()) {
+    return std::nullopt;
+  }
+  return key->second;
+}
+
 inline void appendProjectedStream(
     std::vector<uint32_t>& projectedStreamOffsets,
     std::vector<bool>& barrierStreams,
@@ -1148,13 +1226,15 @@ void validateProjectedHybridFlatMapSchema(const Type& schema) {
 // (by name). A Hybrid FlatMap key selects the index of the group containing
 // it; a key in no group leaves the column's group set unchanged, possibly
 // empty. Appends to 'wholeStructs' the struct the path selects whole, under
-// the same rule as resolveVeloxSubfield().
+// the same rule as resolveVeloxSubfield(). Finds FlatMap keys through
+// 'flatMapKeyIndices'.
 void resolveSubfield(
     const Type* type,
     const velox::common::Subfield& subfield,
     SelectedChildrenMap& selectedChildren,
     MissingChildrenMap& missingChildren,
-    std::vector<const RowType*>& wholeStructs) {
+    std::vector<const RowType*>& wholeStructs,
+    FlatMapKeyIndices& flatMapKeyIndices) {
   const auto& path = subfield.path();
   NIMBLE_CHECK(!path.empty(), "Empty subfield path");
 
@@ -1219,7 +1299,7 @@ void resolveSubfield(
           keyName,
           subfield.toString());
       const auto& flatMap = current->asFlatMap();
-      const auto childIdx = flatMap.findChild(keyName);
+      const auto childIdx = findFlatMapKey(flatMap, keyName, flatMapKeyIndices);
       if (!childIdx.has_value()) {
         // Key not in source — recorded by name for placeholder emission. Any
         // remaining subfield path elements are discarded; the whole synthetic
@@ -1276,9 +1356,15 @@ void resolveSubfields(
     SelectedChildrenMap& selectedChildren,
     MissingChildrenMap& missingChildren) {
   std::vector<const RowType*> wholeStructs;
+  FlatMapKeyIndices flatMapKeyIndices;
   for (const auto& subfield : projectedSubfields) {
     resolveSubfield(
-        type, subfield, selectedChildren, missingChildren, wholeStructs);
+        type,
+        subfield,
+        selectedChildren,
+        missingChildren,
+        wholeStructs,
+        flatMapKeyIndices);
   }
   for (const auto* wholeStruct : wholeStructs) {
     selectWhole(*wholeStruct, selectedChildren);
@@ -1406,19 +1492,26 @@ void projectStreamOffsets(
     std::vector<uint32_t>& projectedStreamOffsets,
     std::vector<bool>& barrierStreams);
 
-// Emits the FlatMap branch of `projectStreamOffsets`. Merges present keys
+// A key that a projection selects in a FlatMap.
+struct ProjectedFlatMapKey {
+  // Views the name of the key in the source FlatMap or in the missing
+  // children, which outlive the key.
+  std::string_view name;
+
+  // Index of the key in the source FlatMap, or nullopt for a key that the
+  // source lacks, whose streams map to no source stream.
+  std::optional<size_t> index;
+};
+
+// Returns the keys of 'flatMap' that the projection selects: present keys
 // (from `selectedChildren[flatMap]`, by source index) and missing keys (from
-// `missingChildren[flatMap]`, by name) into a single alphabetically-sorted
-// list — matching the velox-source builder's iteration over its
-// `std::set<std::string>` of requested keys — and emits per-key stream
-// offsets: the source's value-subtree offsets + inMap offset for present
-// keys, or UINT32_MAX placeholders for missing keys.
-void projectFlatmapStreamOffsets(
+// `missingChildren[flatMap]`, by name), in one alphabetically sorted list —
+// the order of the velox-source builder, which iterates the requested keys
+// sorted.
+std::vector<ProjectedFlatMapKey> projectedFlatMapKeys(
     const FlatMapType& flatMap,
     const SelectedChildrenMap& selectedChildren,
-    const MissingChildrenMap& missingChildren,
-    std::vector<uint32_t>& projectedStreamOffsets,
-    std::vector<bool>& barrierStreams) {
+    const MissingChildrenMap& missingChildren) {
   const auto* flatMapPtr = static_cast<const Type*>(&flatMap);
   const auto selectedIt = selectedChildren.find(flatMapPtr);
   const auto missingIt = missingChildren.find(flatMapPtr);
@@ -1432,47 +1525,61 @@ void projectFlatmapStreamOffsets(
       "Cannot project entire FlatMap column without key subscripts. "
       "Use key-level projection (e.g., map[\"key\"]).");
 
-  struct Entry {
-    std::string keyName;
-    // Missing keys use nullopt and emit UINT32_MAX placeholders for
-    // the value subtree and inMap stream.
-    std::optional<size_t> valueIndex;
-  };
-  std::vector<Entry> entries;
+  std::vector<ProjectedFlatMapKey> keys;
   if (selectedIt != selectedChildren.end()) {
-    entries.reserve(selectedIt->second.size());
+    keys.reserve(selectedIt->second.size());
     for (size_t idx : selectedIt->second) {
-      entries.push_back({std::string(flatMap.nameAt(idx)), idx});
+      keys.push_back({flatMap.nameAt(idx), idx});
     }
   }
   if (missingIt != missingChildren.end()) {
-    entries.reserve(entries.size() + missingIt->second.size());
+    keys.reserve(keys.size() + missingIt->second.size());
     for (const auto& keyName : missingIt->second) {
-      entries.push_back({keyName, std::nullopt});
+      keys.push_back({keyName, std::nullopt});
     }
   }
-  std::sort(
-      entries.begin(), entries.end(), [](const Entry& lhs, const Entry& rhs) {
-        return lhs.keyName < rhs.keyName;
-      });
 
+  // The selected keys come in source order, which needs no sort when the
+  // writer stored the keys in name order.
+  const auto byName = [](const ProjectedFlatMapKey& lhs,
+                         const ProjectedFlatMapKey& rhs) {
+    return lhs.name < rhs.name;
+  };
+  if (!std::is_sorted(keys.begin(), keys.end(), byName)) {
+    std::sort(keys.begin(), keys.end(), byName);
+  }
+  return keys;
+}
+
+// Emits the FlatMap branch of `projectStreamOffsets`: the stream offsets of
+// each key that projectedFlatMapKeys() returns, the source's value-subtree
+// offsets + inMap offset for present keys, or UINT32_MAX placeholders for
+// missing keys.
+void projectFlatmapStreamOffsets(
+    const FlatMapType& flatMap,
+    const SelectedChildrenMap& selectedChildren,
+    const MissingChildrenMap& missingChildren,
+    std::vector<uint32_t>& projectedStreamOffsets,
+    std::vector<bool>& barrierStreams) {
+  const auto keys =
+      projectedFlatMapKeys(flatMap, selectedChildren, missingChildren);
   appendProjectedStream(
       projectedStreamOffsets,
       barrierStreams,
       flatMap.nullsDescriptor().offset(),
       /*isBarrierStream=*/true);
   const auto* valueType = flatMap.childAt(0).get();
-  for (const auto& entry : entries) {
-    if (entry.valueIndex.has_value()) {
+  for (const auto& key : keys) {
+    if (key.index.has_value()) {
       projectStreamOffsets(
-          flatMap.childAt(*entry.valueIndex).get(),
+          flatMap.childAt(*key.index).get(),
           selectedChildren,
           projectedStreamOffsets,
           barrierStreams);
       appendProjectedStream(
           projectedStreamOffsets,
           barrierStreams,
-          flatMap.inMapDescriptorAt(*entry.valueIndex).offset(),
+          flatMap.inMapDescriptorAt(*key.index).offset(),
           /*isBarrierStream=*/false);
     } else {
       emitPlaceholderStreamOffsets(
