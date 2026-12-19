@@ -1608,7 +1608,18 @@ of the file to load the footer and nearby metadata in a single IO operation.
 Set to 0 for adaptive mode. Configure as <code class="docutils literal notranslate"><span class="pre">nimble.footer-speculative-io-size</span></code>; do not prepend <code class="docutils literal notranslate"><span class="pre">hive.</span></code>.
 Session: <code class="docutils literal notranslate"><span class="pre">nimble_footer_speculative_io_size</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">lazy-column-io</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">index-lookup-encoding-view</span></code></p></td>
+<td><p>bool</p></td>
+<td><p>false</p></td>
+<td><p>Decode the rows of index lookups without filters through the Nimble index projector and its
+encoding views, straight into the output, instead of through column readers. Speeds up
+lookups of FlatMap columns, most of all those that read a FlatMap as a struct of many keys.
+The projector reads stripes from the file directly, not through the data cache. Lookups that
+read a type other than the file’s keep the column readers. A lookup fails on a stripe with an
+encoding that has no view. Configure as <code class="docutils literal notranslate"><span class="pre">nimble.index-lookup-encoding-view</span></code>; do not prepend
+<code class="docutils literal notranslate"><span class="pre">hive.</span></code>. Session: <code class="docutils literal notranslate"><span class="pre">nimble_index_lookup_encoding_view</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">lazy-column-io</span></code></p></td>
 <td><p>boolean</p></td>
 <td><p>false</p></td>
 <td><p>Lazy IO for Nimble projected columns without pushdown filters, remaining filters, or transforms.
@@ -1618,12 +1629,12 @@ not be triggered. NOTE: lazy IO applies the same restriction as lazy materializa
 allow lazy IO across stripes. Configure as <code class="docutils literal notranslate"><span class="pre">nimble.lazy-column-io</span></code>; do not prepend <code class="docutils literal notranslate"><span class="pre">hive.</span></code>.
 Session: <code class="docutils literal notranslate"><span class="pre">nimble_lazy_column_io</span></code>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">preserve-dictionary-encoding</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">preserve-dictionary-encoding</span></code></p></td>
 <td><p>bool</p></td>
 <td><p>false</p></td>
 <td><p>Preserve dictionary encoding for Nimble string column reads. Configure as <code class="docutils literal notranslate"><span class="pre">nimble.preserve-dictionary-encoding</span></code>; do not prepend <code class="docutils literal notranslate"><span class="pre">hive.</span></code>. Session: <code class="docutils literal notranslate"><span class="pre">nimble_preserve_dictionary_encoding</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">writer.max-target-file-size</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">writer.max-target-file-size</span></code></p></td>
 <td><p>capacity</p></td>
 <td><p>0B</p></td>
 <td><p>Maximum target file size for Nimble writers. When a file exceeds this size during writing, the writer
