@@ -317,6 +317,10 @@ class NimbleParams : public velox::dwio::common::FormatParams {
     inMapDecoder_ = decoder;
   }
 
+  ChunkedDecoder* inMapDecoder() const {
+    return inMapDecoder_;
+  }
+
   FlatMapKeyNodePool* flatMapKeyNodePool() const {
     return flatMapKeyNodePool_;
   }
