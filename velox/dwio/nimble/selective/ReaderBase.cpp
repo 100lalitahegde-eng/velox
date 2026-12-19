@@ -16,7 +16,12 @@
 
 #include "velox/dwio/nimble/selective/ReaderBase.h"
 
+#include <algorithm>
+#include <charconv>
 #include <cstring>
+#include <optional>
+#include <string_view>
+#include <vector>
 
 #include "velox/buffer/Buffer.h"
 #include "velox/common/file/File.h"
@@ -88,12 +93,134 @@ std::shared_ptr<const facebook::nimble::Type> loadSchema(
   return SchemaDeserializer::deserialize(section->content().data(), &pool);
 }
 
+// Returns the field ID in the attribute 'key' of 'type', or std::nullopt if
+// 'type' has no such attribute or its value is not an integer.
+std::optional<int32_t> getFieldId(const Type& type, std::string_view key) {
+  for (const auto& [attributeKey, value] : type.attributes()) {
+    if (attributeKey != key) {
+      continue;
+    }
+    int32_t fieldId{0};
+    const auto* end = value.data() + value.size();
+    const auto result = std::from_chars(value.data(), end, fieldId);
+    if (result.ec == std::errc{} && result.ptr == end) {
+      return fieldId;
+    }
+  }
+  return std::nullopt;
+}
+
+// Sets the field ID in the attribute 'key' of each node of 'nimbleType' into
+// 'fieldIds' at the ID of the matching node of 'veloxType', the type that
+// convertToVeloxType() returns for 'nimbleType'. The nodes match as in
+// convertToVeloxType(): the values of a flat map match the values of its first
+// key, and its keys match no node.
+void collectFieldIds(
+    const Type& nimbleType,
+    const dwio::common::TypeWithId& veloxType,
+    std::string_view key,
+    std::vector<std::optional<int32_t>>& fieldIds) {
+  fieldIds[veloxType.id()] = getFieldId(nimbleType, key);
+  switch (nimbleType.kind()) {
+    case Kind::Scalar:
+    case Kind::TimestampMicroNano:
+      return;
+    case Kind::Row: {
+      const auto& row = nimbleType.asRow();
+      for (uint32_t i = 0; i < row.childrenCount(); ++i) {
+        collectFieldIds(*row.childAt(i), *veloxType.childAt(i), key, fieldIds);
+      }
+      return;
+    }
+    case Kind::Array:
+      collectFieldIds(
+          *nimbleType.asArray().elements(),
+          *veloxType.childAt(0),
+          key,
+          fieldIds);
+      return;
+    case Kind::ArrayWithOffsets:
+      collectFieldIds(
+          *nimbleType.asArrayWithOffsets().elements(),
+          *veloxType.childAt(0),
+          key,
+          fieldIds);
+      return;
+    case Kind::SlidingWindowArray:
+      collectFieldIds(
+          *nimbleType.asSlidingWindowArray().elements(),
+          *veloxType.childAt(0),
+          key,
+          fieldIds);
+      return;
+    case Kind::Map: {
+      const auto& map = nimbleType.asMap();
+      collectFieldIds(*map.keys(), *veloxType.childAt(0), key, fieldIds);
+      collectFieldIds(*map.values(), *veloxType.childAt(1), key, fieldIds);
+      return;
+    }
+    case Kind::SlidingWindowMap: {
+      const auto& map = nimbleType.asSlidingWindowMap();
+      collectFieldIds(*map.keys(), *veloxType.childAt(0), key, fieldIds);
+      collectFieldIds(*map.values(), *veloxType.childAt(1), key, fieldIds);
+      return;
+    }
+    case Kind::FlatMap:
+      collectFieldIds(
+          *nimbleType.asFlatMap().childAt(0),
+          *veloxType.childAt(1),
+          key,
+          fieldIds);
+      return;
+    case Kind::HybridFlatMap:
+      collectFieldIds(
+          nimbleType.asHybridFlatMap().valueType(),
+          *veloxType.childAt(1),
+          key,
+          fieldIds);
+      return;
+  }
+  NIMBLE_UNREACHABLE("Unknown type kind {}.", nimbleType.kind());
+}
+
+// Renames the fields of 'fileSchema', the type that convertToVeloxType()
+// returns for 'nimbleSchema', to the names of the fields of
+// options.fileSchema() with their field IDs, which the file has in the
+// attribute options.fieldIdAttributeKey(). Renames them by position, as the
+// DWRF reader does, when no node of the file has a field ID.
+TypePtr renameColumnsByFieldId(
+    const Type& nimbleSchema,
+    const TypePtr& fileSchema,
+    const dwio::common::ReaderOptions& options) {
+  const auto fileSchemaWithId = dwio::common::TypeWithId::create(fileSchema);
+  std::vector<std::optional<int32_t>> fieldIds(fileSchemaWithId->maxId() + 1);
+  collectFieldIds(
+      nimbleSchema, *fileSchemaWithId, options.fieldIdAttributeKey(), fieldIds);
+  if (std::none_of(fieldIds.begin(), fieldIds.end(), [](const auto& fieldId) {
+        return fieldId.has_value();
+      })) {
+    return dwio::common::Reader::updateColumnNames(
+        fileSchema, options.fileSchema());
+  }
+  return dwio::common::Reader::renameColumnsByFieldId(
+      *fileSchemaWithId,
+      [&](uint32_t nodeId) { return fieldIds[nodeId]; },
+      options.fileSchema(),
+      options.fieldIds(),
+      "$nimble_unmatched_");
+}
+
 TypePtr getFileSchema(
-    const dwio::common::ReaderOptions& options,
-    const TypePtr& fileSchema) {
+    const Type& nimbleSchema,
+    const TypePtr& fileSchema,
+    const dwio::common::ReaderOptions& options) {
   if (options.columnMappingMode() == dwio::common::ColumnMappingMode::kName ||
       !options.fileSchema()) {
     return fileSchema;
+  }
+  if (options.columnMappingMode() ==
+      dwio::common::ColumnMappingMode::kFieldId) {
+    return renameColumnsByFieldId(nimbleSchema, fileSchema, options);
   }
   return dwio::common::Reader::updateColumnNames(
       fileSchema, options.fileSchema());
@@ -149,8 +276,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   const auto& randomSkip = options.randomSkip();
   const auto& scanSpec = options.scanSpec();
   const auto nimbleSchema = loadSchema(*tablet, *pool);
-  auto fileSchema =
-      asRowType(getFileSchema(options, convertToVeloxType(*nimbleSchema)));
+  auto fileSchema = asRowType(
+      getFileSchema(*nimbleSchema, convertToVeloxType(*nimbleSchema), options));
 
   return std::shared_ptr<ReaderBase>(new ReaderBase(
       std::move(input),
@@ -172,8 +299,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   auto* pool = &options.memoryPool();
   const auto& randomSkip = options.randomSkip();
   const auto& scanSpec = options.scanSpec();
-  auto fileSchema =
-      asRowType(getFileSchema(options, cachedTablet->veloxSchema()));
+  auto fileSchema = asRowType(getFileSchema(
+      *cachedTablet->nimbleSchema(), cachedTablet->veloxSchema(), options));
 
   // Aliased onto the entry so this ReaderBase owns it, not just the tablet.
   // The entry owns the IoStatistics the tablet writes its metadata and index
