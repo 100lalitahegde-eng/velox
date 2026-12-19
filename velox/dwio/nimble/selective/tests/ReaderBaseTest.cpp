@@ -25,6 +25,7 @@
 
 #include "folly/CancellationToken.h"
 #include "folly/executors/CPUThreadPoolExecutor.h"
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/file/File.h"
 #include "velox/common/file/tests/TestUtils.h"
 #include "velox/common/memory/Memory.h"
@@ -594,7 +595,7 @@ TEST_P(ReaderBaseTest, fieldIdColumnNames) {
       {120, {{121, {}}, {122, {{123, {}}}}}},
   };
   const auto expectedType = velox::ROW({
-      {"$nimble_unmatched_1", velox::BIGINT()},
+      {"$unmatched_1", velox::BIGINT()},
       {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
       {"l2", velox::ARRAY(tableElement)},
       {"dl2", velox::ARRAY(velox::BIGINT())},
@@ -627,6 +628,117 @@ TEST_P(ReaderBaseTest, fieldIdColumnNames) {
   EXPECT_EQ(
       createReaderBase(file, readerOpts)->fileSchema()->toString(),
       createReaderBase(file, positionOpts)->fileSchema()->toString());
+}
+
+// With required field IDs, every field of a ROW that the reader matches by
+// field ID must have one, and each table ROW must have a field ID per field.
+// Array elements and map keys and values need none, and neither do the fields
+// of a column that no table column matches.
+TEST_P(ReaderBaseTest, requireFieldIds) {
+  constexpr velox::vector_size_t kSize{2};
+  const auto fileType = velox::ROW({
+      {"a", velox::BIGINT()},
+      {"s", velox::ROW({"x", "y"}, velox::BIGINT())},
+      {"l", velox::ARRAY(velox::ROW("p", velox::BIGINT()))},
+      {"m", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+  });
+  velox::test::VectorMaker vectorMaker(pool_.get());
+  const auto bigints = [&]() {
+    return vectorMaker.flatVector<int64_t>(kSize, [](auto row) { return row; });
+  };
+  const auto data = vectorMaker.rowVector(
+      fileType->names(),
+      {bigints(),
+       vectorMaker.rowVector({"x", "y"}, {bigints(), bigints()}),
+       vectorMaker.arrayVector(
+           {0, 1}, vectorMaker.rowVector({"p"}, {bigints()})),
+       vectorMaker.mapVector({0, 1}, bigints(), bigints())});
+  WriterOptions writerOptions;
+  // Stamps field ID 100 + node ID on every node but s.y (node 4), the elements
+  // of l (node 6), and the keys and values of m (nodes 9 and 10).
+  for (const uint32_t nodeId : {1, 2, 3, 5, 7, 8}) {
+    writerOptions.schemaAttributes[nodeId] = {
+        {"paimon.id", std::to_string(100 + nodeId)}};
+  }
+  std::string file;
+  auto writer = std::make_unique<Writer>(
+      fileType,
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *pool_,
+      std::move(writerOptions));
+  writer->write(data);
+  writer->close();
+
+  const auto tableType = velox::ROW({
+      {"a2", velox::BIGINT()},
+      {"s2", velox::ROW({"x2", "y2"}, velox::BIGINT())},
+      {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+      {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+  });
+  const std::vector<velox::dwio::common::FieldId> fieldIds{
+      {101, {}},
+      {102, {{103, {}}, {104, {}}}},
+      {105, {{106, {{107, {}}}}}},
+      {108, {{109, {}}, {110, {}}}},
+  };
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setColumnMappingMode(
+      velox::dwio::common::ColumnMappingMode::kFieldId);
+  readerOpts.setFileSchema(tableType);
+  readerOpts.setFieldIds(fieldIds);
+  readerOpts.setFieldIdAttributeKey("paimon.id");
+  readerOpts.setRequireFieldIds(true);
+  VELOX_ASSERT_USER_THROW(
+      createReaderBase(file, readerOpts),
+      "File column must have a field ID in field-ID column mapping mode: "
+      "y in <InMemoryReadFile>");
+
+  {
+    // The table drops s.
+    auto options = readerOpts;
+    options.setFileSchema(
+        velox::ROW({
+            {"a2", velox::BIGINT()},
+            {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+            {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+        }));
+    options.setFieldIds({fieldIds[0], fieldIds[2], fieldIds[3]});
+    EXPECT_EQ(
+        createReaderBase(file, options)->fileSchema()->toString(),
+        velox::ROW(
+            {
+                {"a2", velox::BIGINT()},
+                {"$unmatched_2", velox::ROW({"x", "y"}, velox::BIGINT())},
+                {"l2", velox::ARRAY(velox::ROW("p2", velox::BIGINT()))},
+                {"m2", velox::MAP(velox::BIGINT(), velox::BIGINT())},
+            })
+            ->toString());
+  }
+  {
+    // The file has no field IDs under the default key, iceberg.id, so by
+    // default the reader renames its columns by position.
+    auto options = readerOpts;
+    options.setFieldIdAttributeKey("");
+    VELOX_ASSERT_USER_THROW(
+        createReaderBase(file, options),
+        "File column must have a field ID in field-ID column mapping mode: "
+        "a in <InMemoryReadFile>");
+    options.setRequireFieldIds(false);
+    EXPECT_EQ(
+        createReaderBase(file, options)->fileSchema()->toString(),
+        tableType->toString());
+  }
+  {
+    // s2 has no field ID for y2.
+    auto missingFieldIds = fieldIds;
+    missingFieldIds[1].children.pop_back();
+    auto options = readerOpts;
+    options.setFieldIds(missingFieldIds);
+    VELOX_ASSERT_USER_THROW(
+        createReaderBase(file, options),
+        "Field-ID column mapping must have a field ID per field of each table "
+        "ROW: <InMemoryReadFile>");
+  }
 }
 
 TEST_P(ReaderBaseTest, fileColumnStatistics) {

@@ -187,16 +187,19 @@ void collectFieldIds(
 // returns for 'nimbleSchema', to the names of the fields of
 // options.fileSchema() with their field IDs, which the file has in the
 // attribute options.fieldIdAttributeKey(). Renames them by position, as the
-// DWRF reader does, when no node of the file has a field ID.
+// DWRF reader does, when no node of the file has a field ID, unless
+// options.requireFieldIds(). 'fileName' names the file in the errors.
 TypePtr renameColumnsByFieldId(
     const Type& nimbleSchema,
     const TypePtr& fileSchema,
+    std::string_view fileName,
     const dwio::common::ReaderOptions& options) {
   const auto fileSchemaWithId = dwio::common::TypeWithId::create(fileSchema);
   std::vector<std::optional<int32_t>> fieldIds(fileSchemaWithId->maxId() + 1);
   collectFieldIds(
       nimbleSchema, *fileSchemaWithId, options.fieldIdAttributeKey(), fieldIds);
-  if (std::none_of(fieldIds.begin(), fieldIds.end(), [](const auto& fieldId) {
+  if (!options.requireFieldIds() &&
+      std::none_of(fieldIds.begin(), fieldIds.end(), [](const auto& fieldId) {
         return fieldId.has_value();
       })) {
     return dwio::common::Reader::updateColumnNames(
@@ -207,12 +210,14 @@ TypePtr renameColumnsByFieldId(
       [&](uint32_t nodeId) { return fieldIds[nodeId]; },
       options.fileSchema(),
       options.fieldIds(),
-      "$nimble_unmatched_");
+      options.requireFieldIds(),
+      fileName);
 }
 
 TypePtr getFileSchema(
     const Type& nimbleSchema,
     const TypePtr& fileSchema,
+    std::string_view fileName,
     const dwio::common::ReaderOptions& options) {
   if (options.columnMappingMode() == dwio::common::ColumnMappingMode::kName ||
       !options.fileSchema()) {
@@ -220,7 +225,7 @@ TypePtr getFileSchema(
   }
   if (options.columnMappingMode() ==
       dwio::common::ColumnMappingMode::kFieldId) {
-    return renameColumnsByFieldId(nimbleSchema, fileSchema, options);
+    return renameColumnsByFieldId(nimbleSchema, fileSchema, fileName, options);
   }
   return dwio::common::Reader::updateColumnNames(
       fileSchema, options.fileSchema());
@@ -264,6 +269,8 @@ std::unique_ptr<velox::dwio::common::BufferedInput> maybePreloadInput(
 std::shared_ptr<ReaderBase> ReaderBase::create(
     std::unique_ptr<velox::dwio::common::BufferedInput> input,
     const velox::dwio::common::ReaderOptions& options) {
+  // Preloading replaces the input with one in memory, which has another name.
+  const std::string fileName{input->getName()};
   input = maybePreloadInput(std::move(input), options);
 
   auto tabletOptions = TabletReader::configureOptions(options);
@@ -276,8 +283,8 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   const auto& randomSkip = options.randomSkip();
   const auto& scanSpec = options.scanSpec();
   const auto nimbleSchema = loadSchema(*tablet, *pool);
-  auto fileSchema = asRowType(
-      getFileSchema(*nimbleSchema, convertToVeloxType(*nimbleSchema), options));
+  auto fileSchema = asRowType(getFileSchema(
+      *nimbleSchema, convertToVeloxType(*nimbleSchema), fileName, options));
 
   return std::shared_ptr<ReaderBase>(new ReaderBase(
       std::move(input),
@@ -301,7 +308,10 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   const auto& randomSkip = options.randomSkip();
   const auto& scanSpec = options.scanSpec();
   auto fileSchema = asRowType(getFileSchema(
-      *cachedTablet->nimbleSchema(), cachedTablet->veloxSchema(), options));
+      *cachedTablet->nimbleSchema(),
+      cachedTablet->veloxSchema(),
+      input->getName(),
+      options));
 
   // Aliased onto the entry so this ReaderBase owns it, not just the tablet.
   // The entry owns the IoStatistics the tablet writes its metadata and index

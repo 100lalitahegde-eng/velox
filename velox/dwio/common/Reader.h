@@ -435,20 +435,24 @@ class Reader {
   /// Returns 'fileType' with the fields of each ROW renamed to the names of
   /// the fields of the ROW at the same place in 'tableType' that have their
   /// field IDs. Renames a field that matches no table field to
-  /// '<unmatchedPrefix><node ID>', a name no table column has, so that a
+  /// '$unmatched_<node ID>', a name no table column has, so that a
   /// column added under the name of a dropped column reads as missing rather
   /// than binding the dropped column. Walks the elements of arrays and the
   /// keys and values of maps by position and keeps the types of the file.
   /// 'getFileFieldId' returns the field ID of the node of 'fileType' with the
   /// given node ID, or std::nullopt if the node has none. 'tableFieldIds' are
-  /// the field IDs of the fields of 'tableType'.
+  /// the field IDs of the fields of 'tableType'. With 'requireFieldIds', fails
+  /// if a field of a ROW that the walk reaches has no field ID, or if a ROW of
+  /// 'tableType' that it reaches does not have a field ID per field.
+  /// 'fileName' names the file in the errors.
   static TypePtr renameColumnsByFieldId(
       const TypeWithId& fileType,
       const std::function<std::optional<int32_t>(uint32_t nodeId)>&
           getFileFieldId,
       const TypePtr& tableType,
       const std::vector<FieldId>& tableFieldIds,
-      std::string_view unmatchedPrefix);
+      bool requireFieldIds,
+      std::string_view fileName);
 };
 
 } // namespace facebook::velox::dwio::common
