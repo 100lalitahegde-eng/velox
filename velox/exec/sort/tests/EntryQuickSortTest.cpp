@@ -18,14 +18,14 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
-#include "velox/exec/sort/PrefixSortAlgorithm.h"
+#include "velox/exec/sort/EntryQuickSort.h"
 #include "velox/exec/sort/tests/utils/EncoderTestUtils.h"
 #include "velox/vector/tests/VectorTestUtils.h"
 
-namespace facebook::velox::exec::prefixsort::test {
+namespace facebook::velox::exec::test {
 
-class PrefixSortAlgorithmTest : public testing::Test,
-                                public velox::test::VectorTestBase {
+class EntryQuickSortTest : public testing::Test,
+                           public velox::test::VectorTestBase {
  public:
   void testQuickSort(size_t size) {
     // Data1 will be sorted by quickSort.
@@ -42,9 +42,9 @@ class PrefixSortAlgorithmTest : public testing::Test,
       char* end = start + sizeof(int64_t) * data1.size();
       uint32_t entrySize = sizeof(int64_t);
       auto swapBuffer = AlignedBuffer::allocate<char>(entrySize, pool());
-      PrefixSortRunner sortRunner(entrySize, swapBuffer->asMutable<char>());
+      EntryQuickSort quickSort(entrySize, swapBuffer->asMutable<char>());
       encodeInPlace(data1);
-      sortRunner.quickSort(
+      quickSort.quickSort(
           start, end, [&](char* a, char* b) { return memcmp(a, b, 8); });
     }
 
@@ -60,16 +60,16 @@ class PrefixSortAlgorithmTest : public testing::Test,
   }
 };
 
-TEST_F(PrefixSortAlgorithmTest, quickSort) {
-  testQuickSort(PrefixSortRunner::kSmallSort - 1);
-  testQuickSort(PrefixSortRunner::kSmallSort);
-  testQuickSort(PrefixSortRunner::kSmallSort + 1);
-  testQuickSort(PrefixSortRunner::kMediumSort);
+TEST_F(EntryQuickSortTest, quickSort) {
+  testQuickSort(EntryQuickSort::kSmallSort - 1);
+  testQuickSort(EntryQuickSort::kSmallSort);
+  testQuickSort(EntryQuickSort::kSmallSort + 1);
+  testQuickSort(EntryQuickSort::kMediumSort);
   // Any number bigger than kMediumSort is sufficient for testing.
-  testQuickSort(PrefixSortRunner::kMediumSort + 1000);
+  testQuickSort(EntryQuickSort::kMediumSort + 1000);
 }
 
-TEST_F(PrefixSortAlgorithmTest, testingMedian3) {
+TEST_F(EntryQuickSortTest, testingMedian3) {
   // Generate 3 elements randomly as input data.
   std::vector<int64_t> data1(3);
   std::generate(
@@ -81,7 +81,7 @@ TEST_F(PrefixSortAlgorithmTest, testingMedian3) {
   auto ptr1 = (char*)data1.data();
   auto ptr2 = ptr1 + entrySize;
   auto ptr3 = ptr2 + entrySize;
-  auto medianPtr = PrefixSortRunner::testingMedian3(
+  auto medianPtr = EntryQuickSort::testingMedian3(
       ptr1, ptr2, ptr3, entrySize, [&](char* a, char* b) {
         return memcmp(a, b, entrySize);
       });
@@ -93,4 +93,4 @@ TEST_F(PrefixSortAlgorithmTest, testingMedian3) {
   ASSERT_EQ(median, data2[1]);
 }
 
-} // namespace facebook::velox::exec::prefixsort::test
+} // namespace facebook::velox::exec::test

@@ -18,7 +18,7 @@
 
 #include "velox/exec/sort/KeyNormalizer.h"
 
-namespace facebook::velox::exec::prefixsort::test {
+namespace facebook::velox::exec::test {
 
 namespace {
 
@@ -47,4 +47,4 @@ void decodeInPlace(std::vector<int64_t>& data) {
   }
 }
 
-} // namespace facebook::velox::exec::prefixsort::test
+} // namespace facebook::velox::exec::test

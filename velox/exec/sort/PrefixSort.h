@@ -24,7 +24,6 @@
 #include "velox/exec/Operator.h"
 #include "velox/exec/RowContainer.h"
 #include "velox/exec/sort/NormalizedKeyLayout.h"
-#include "velox/exec/sort/PrefixSortAlgorithm.h"
 
 namespace facebook::velox::exec {
 
@@ -102,16 +101,9 @@ class PrefixSort {
   uint64_t maxRequiredBytes() const;
 
  private:
-  int compareAllNormalizedKeys(char* left, char* right);
-
-  int comparePartNormalizedKeys(char* left, char* right);
-
-  // Return the row address refenence in the prefix encoded buffer.
-  FOLLY_ALWAYS_INLINE char*& getRowAddrFromPrefixBuffer(
-      char* prefixBuffer) const {
-    return *reinterpret_cast<char**>(
-        prefixBuffer + sortLayout_.normalizedBufferSize);
-  }
+  // Compares the keys of two rows that the normalized keys do not decide,
+  // starting at 'firstTieBreakKey' of the layout.
+  int compareTieBreakKeys(const char* leftRow, const char* rightRow) const;
 
   const RowContainer* const rowContainer_;
   const NormalizedKeyLayout& sortLayout_;
