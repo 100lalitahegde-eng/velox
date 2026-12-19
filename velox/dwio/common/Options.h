@@ -833,6 +833,18 @@ class ReaderOptions : public io::ReaderOptions {
     return *this;
   }
 
+  /// Sets whether, in ColumnMappingMode::kFieldId and kParquetFieldId, every
+  /// file column that the reader matches by field ID must have one, and each
+  /// ROW of fileSchema() must have a field ID per field in fieldIds(). The
+  /// columns are the top-level columns and the fields of each ROW that the
+  /// reader matches, but not array elements or map keys and values. A reader
+  /// fails on a file that breaks this instead of matching its columns by
+  /// position or name. Off by default.
+  ReaderOptions& setRequireFieldIds(bool requireFieldIds) {
+    requireFieldIds_ = requireFieldIds;
+    return *this;
+  }
+
   ReaderOptions& setSessionTimezone(const tz::TimeZone* sessionTimezone) {
     sessionTimezone_ = sessionTimezone;
     return *this;
@@ -882,6 +894,12 @@ class ReaderOptions : public io::ReaderOptions {
   /// columnMappingMode() == kFieldId.
   const std::string& fieldIdAttributeKey() const {
     return fieldIdAttributeKey_;
+  }
+
+  /// Gets whether matching columns by field ID requires field IDs. See
+  /// setRequireFieldIds().
+  bool requireFieldIds() const {
+    return requireFieldIds_;
   }
 
   SerDeOptions& serDeOptions() {
@@ -1132,6 +1150,7 @@ class ReaderOptions : public io::ReaderOptions {
   RowTypePtr fileSchema_;
   std::vector<FieldId> fieldIds_;
   std::string fieldIdAttributeKey_;
+  bool requireFieldIds_{false};
   SerDeOptions serDeOptions_;
   std::unordered_map<std::string, std::string> properties_{};
   std::shared_ptr<FormatSpecificOptions> formatSpecificOptions_;
