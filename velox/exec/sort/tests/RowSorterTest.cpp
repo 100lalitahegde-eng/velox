@@ -478,6 +478,52 @@ TEST_F(RowSorterTest, timSortBelowMinNumRowsKeepsTiesInOrder) {
   }
 }
 
+TEST_F(RowSorterTest, makePlan) {
+  const auto bigintInput = makeRowVector({
+      makeFlatVector<int64_t>({3, 1, 2}),
+  });
+  const auto booleanInput = makeRowVector({
+      makeFlatVector<bool>({true, false, true}),
+  });
+
+  // Normalized keys when the config allows them and the key normalizes.
+  // Otherwise the algorithm that compares rows.
+  struct {
+    RowVectorPtr input;
+    std::optional<common::PrefixSortConfig> config;
+    RowCompareAlgorithm compareAlgorithm;
+    RowSortMethod expectedMethod;
+  } testSettings[] = {
+      {bigintInput,
+       alwaysNormalize_,
+       RowCompareAlgorithm::kTimSort,
+       RowSortMethod::kNormalizedKeysQuickSort},
+      {bigintInput,
+       common::PrefixSortConfig{128, 4, 16},
+       RowCompareAlgorithm::kStdSort,
+       RowSortMethod::kCompareRowsStdSort},
+      {booleanInput,
+       alwaysNormalize_,
+       RowCompareAlgorithm::kTimSort,
+       RowSortMethod::kCompareRowsTimSort},
+      {bigintInput,
+       std::nullopt,
+       RowCompareAlgorithm::kTimSort,
+       RowSortMethod::kCompareRowsTimSort},
+  };
+  for (const auto& testData : testSettings) {
+    store(testData.input, 1);
+    const auto plan =
+        makeSorter(testData.config, testData.compareAlgorithm, false)
+            .makePlan();
+
+    EXPECT_EQ(plan.method, testData.expectedMethod);
+    EXPECT_EQ(
+        plan.layout.has_value(),
+        testData.expectedMethod == RowSortMethod::kNormalizedKeysQuickSort);
+  }
+}
+
 TEST_F(RowSorterTest, maxRequiredBytes) {
   store(
       makeRowVector({

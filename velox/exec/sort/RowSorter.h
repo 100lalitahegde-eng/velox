@@ -24,16 +24,26 @@
 #include "velox/common/base/CompareFlags.h"
 #include "velox/common/base/PrefixSortConfig.h"
 #include "velox/exec/RowContainer.h"
+#include "velox/exec/sort/NormalizedKeyLayout.h"
 
 namespace facebook::velox::exec {
-
-struct NormalizedKeyLayout;
 
 /// How RowSorter sorts when it compares rows directly instead of normalizing
 /// their keys.
 enum class RowCompareAlgorithm {
   kStdSort,
   kTimSort,
+};
+
+/// The ways RowSorter sorts rows.
+enum class RowSortMethod {
+  /// Normalizes the keys into a buffer of entries and sorts the entries with
+  /// EntryQuickSort.
+  kNormalizedKeysQuickSort,
+  /// Compares rows key by key with std::sort.
+  kCompareRowsStdSort,
+  /// Compares rows key by key with timsort.
+  kCompareRowsTimSort,
 };
 
 /// Sorts pointers to rows of a RowContainer by the container's key columns.
@@ -60,6 +70,15 @@ class RowSorter {
     bool checkPresorted{false};
   };
 
+  /// How sort() sorts the rows of the container.
+  struct Plan {
+    RowSortMethod method{RowSortMethod::kCompareRowsStdSort};
+
+    /// The layout of the normalized keys. Set only for the methods that
+    /// normalize keys.
+    std::optional<NormalizedKeyLayout> layout{std::nullopt};
+  };
+
   /// Sorts rows of 'rowContainer'. Allocates sort buffers from 'pool'.
   RowSorter(
       const RowContainer* rowContainer,
@@ -73,8 +92,16 @@ class RowSorter {
   /// The runtime stat with the number of keys that sort() normalized.
   static constexpr std::string_view kNumPrefixSortKeys{"numPrefixSortKeys"};
 
-  /// Sorts 'rows', pointers to rows of the container. Checks
-  /// 'cancellationToken' periodically and throws if it observes cancellation.
+  /// Returns how sort() sorts the rows of the container, given the options and
+  /// what the container knows about its rows: their number, and for each key
+  /// whether it has nulls and its longest string. Does not look at the order
+  /// of the rows.
+  Plan makePlan() const;
+
+  /// Sorts 'rows', pointers to rows of the container. Skips sorting when
+  /// 'checkPresorted' is set and the rows are already in order. Otherwise
+  /// sorts as makePlan() says. Checks 'cancellationToken' periodically and
+  /// throws if it observes cancellation.
   void sort(
       std::span<char*> rows,
       const folly::CancellationToken& cancellationToken = {}) const;
@@ -84,10 +111,6 @@ class RowSorter {
   uint64_t maxRequiredBytes() const;
 
  private:
-  // Returns true if the config allows normalizing the keys of the container's
-  // rows.
-  bool mayNormalizeKeys() const;
-
   // Sorts 'rows' by their keys normalized with 'layout':
   // 1. Writes the normalized keys and the row pointer of each row into one
   //    entry of a buffer.
