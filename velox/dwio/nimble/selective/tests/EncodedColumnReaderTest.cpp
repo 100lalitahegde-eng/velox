@@ -16,6 +16,7 @@
 
 #include "velox/dwio/nimble/selective/EncodedColumnReader.h"
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -221,16 +222,20 @@ class EncodedColumnReaderTest : public ::testing::Test,
     dwio::common::RowReaderOptions rowOptions;
     rowOptions.setRequestedType(requestedType);
     rowOptions.setTrackRowSize(true);
+    rowOptions.setPreserveFlatMapsInMemory(preserveFlatMapsInMemory_);
     auto rowReader = reader->createRowReader(rowOptions);
 
     // Read batch by batch into one result.
     auto result = BaseVector::create<RowVector>(outputType, 0, pool());
     VectorPtr batch = BaseVector::create(outputType, 0, pool());
+    firstColumnEncodings_.clear();
     while (rowReader->next(batchSize, batch) > 0) {
       for (auto i = 0; i < outputType->size(); ++i) {
         auto& child = batch->asUnchecked<RowVector>()->childAt(i);
         child = BaseVector::loadedVectorShared(child);
       }
+      firstColumnEncodings_.push_back(
+          batch->asUnchecked<RowVector>()->childAt(0)->encoding());
       result->append(batch.get());
     }
     return result;
@@ -275,6 +280,63 @@ class EncodedColumnReaderTest : public ::testing::Test,
       rows.emplace_back(decoded.values.at(0));
     }
     return makeNullableFlatVector<int64_t>(rows);
+  }
+
+  // Converts the DecodedRow values of map 'vector' to ARRAY(BIGINT) values.
+  VectorPtr toArrayValues(const VectorPtr& vector) {
+    const auto map = vector->encoding() == VectorEncoding::Simple::FLAT_MAP
+        ? vector->asUnchecked<FlatMapVector>()->toMapVector()
+        : std::dynamic_pointer_cast<MapVector>(vector);
+    return std::make_shared<MapVector>(
+        pool(),
+        MAP(map->mapKeys()->type(), ARRAY(BIGINT())),
+        map->nulls(),
+        map->size(),
+        map->offsets(),
+        map->sizes(),
+        map->mapKeys(),
+        toArrays(map->mapValues()));
+  }
+
+  // Maps of rows {1: [1, 2, 3], 2: [4]}, {2: [5, 6]}, null, {1: [], 2: [7]},
+  // {1: [8, 9]}, repeated 'numRepeats' times.
+  VectorPtr makeMaps(int32_t numRepeats) {
+    std::vector<vector_size_t> offsets;
+    std::vector<vector_size_t> nulls;
+    std::vector<int32_t> keys;
+    std::vector<std::vector<int64_t>> values;
+    for (int32_t i = 0; i < numRepeats; ++i) {
+      // {1: [1, 2, 3], 2: [4]}
+      offsets.push_back(keys.size());
+      keys.insert(keys.end(), {1, 2});
+      values.push_back({1, 2, 3});
+      values.push_back({4});
+
+      // {2: [5, 6]}
+      offsets.push_back(keys.size());
+      keys.push_back(2);
+      values.push_back({5, 6});
+
+      // null
+      nulls.push_back(offsets.size());
+      offsets.push_back(keys.size());
+
+      // {1: [], 2: [7]}
+      offsets.push_back(keys.size());
+      keys.insert(keys.end(), {1, 2});
+      values.push_back({});
+      values.push_back({7});
+
+      // {1: [8, 9]}
+      offsets.push_back(keys.size());
+      keys.push_back(1);
+      values.push_back({8, 9});
+    }
+    return makeMapVector(
+        offsets,
+        makeFlatVector<int32_t>(keys),
+        makeArrayVector<int64_t>(values),
+        nulls);
   }
 
   // Returns column 'column' of every stripe, appended.
@@ -325,6 +387,12 @@ class EncodedColumnReaderTest : public ::testing::Test,
 
   const std::shared_ptr<io::IoStatistics> ioStats_{
       std::make_shared<io::IoStatistics>()};
+
+  // Whether flat maps are read as FlatMapVector rather than MapVector.
+  bool preserveFlatMapsInMemory_{false};
+
+  // Encoding of the first column in each batch of the last writeAndRead().
+  std::vector<VectorEncoding::Simple> firstColumnEncodings_;
 };
 
 TEST_F(EncodedColumnReaderTest, scalarColumn) {
@@ -671,6 +739,98 @@ TEST_F(EncodedColumnReaderTest, deduplicatedBatchesSkipped) {
       static_cast<vector_size_t>(kept.size()),
       stripes[0]->asUnchecked<RowVector>()->childAt(1));
   velox::test::assertEqualVectors(expected, toArrays(result->childAt(1)));
+}
+
+TEST_F(EncodedColumnReaderTest, flatMapValues) {
+  const std::vector<VectorPtr> stripes{makeRowVector({makeMaps(10)})};
+  const auto outputType = ROW("c0", MAP(INTEGER(), encodedType()));
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c0", {}}};
+
+  const auto result = writeAndRead(
+      stripes,
+      outputType,
+      makeScanSpec(outputType),
+      std::move(writerOptions),
+      /*batchSize=*/7);
+
+  velox::test::assertEqualVectors(
+      appendStripes(stripes, 0), toArrayValues(result->childAt(0)));
+}
+
+TEST_F(EncodedColumnReaderTest, flatMapValuesInMemory) {
+  const std::vector<VectorPtr> stripes{makeRowVector({makeMaps(10)})};
+  const auto outputType = ROW("c0", MAP(INTEGER(), encodedType()));
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c0", {}}};
+
+  preserveFlatMapsInMemory_ = true;
+  const auto result = writeAndRead(
+      stripes,
+      outputType,
+      makeScanSpec(outputType),
+      std::move(writerOptions),
+      /*batchSize=*/7);
+
+  EXPECT_THAT(
+      firstColumnEncodings_, testing::Each(VectorEncoding::Simple::FLAT_MAP));
+  velox::test::assertEqualVectors(
+      appendStripes(stripes, 0), toArrayValues(result->childAt(0)));
+}
+
+TEST_F(EncodedColumnReaderTest, mapValues) {
+  const std::vector<VectorPtr> stripes{makeRowVector({makeMaps(10)})};
+  const auto outputType = ROW("c0", MAP(INTEGER(), encodedType()));
+
+  const auto result = writeAndRead(
+      stripes,
+      outputType,
+      makeScanSpec(outputType),
+      WriterOptions{},
+      /*batchSize=*/7);
+
+  velox::test::assertEqualVectors(
+      appendStripes(stripes, 0), toArrayValues(result->childAt(0)));
+}
+
+TEST_F(EncodedColumnReaderTest, deduplicatedFlatMapValues) {
+  // Key 1 has runs of equal values, key 2 is absent from every 3rd row.
+  constexpr vector_size_t kNumRows = 100;
+  const auto runs = makeRunArrays(kNumRows, 0);
+  std::vector<vector_size_t> offsets;
+  std::vector<int32_t> keys;
+  std::vector<vector_size_t> valueRows;
+  for (vector_size_t row = 0; row < kNumRows; ++row) {
+    offsets.push_back(keys.size());
+    if (!runs->isNullAt(row)) {
+      keys.push_back(1);
+      valueRows.push_back(row);
+    }
+    if (row % 3 != 0) {
+      keys.push_back(2);
+      valueRows.push_back(row);
+    }
+  }
+  const auto values = BaseVector::wrapInDictionary(
+      nullptr, makeIndices(valueRows), valueRows.size(), runs);
+  const std::vector<VectorPtr> stripes{makeRowVector(
+      {makeMapVector(offsets, makeFlatVector<int32_t>(keys), values)})};
+  const auto outputType = ROW("c0", MAP(INTEGER(), encodedType()));
+  WriterOptions writerOptions;
+  writerOptions.flatMapColumns = {{"c0", {}}};
+  writerOptions.dictionaryArrayColumns = {"c0"};
+
+  numDeduplicatedBatches() = 0;
+  const auto result = writeAndRead(
+      stripes,
+      outputType,
+      makeScanSpec(outputType),
+      std::move(writerOptions),
+      /*batchSize=*/9);
+  EXPECT_GT(numDeduplicatedBatches(), 0);
+
+  velox::test::assertEqualVectors(
+      appendStripes(stripes, 0), toArrayValues(result->childAt(0)));
 }
 
 TEST_F(EncodedColumnReaderTest, unregisteredType) {

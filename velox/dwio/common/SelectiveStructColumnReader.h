@@ -568,7 +568,7 @@ void SelectiveFlatMapColumnReaderHelper<T, KeyNode, FormatData>::getValues(
   BaseVector::prepareForReuse(keys, numNestedRows);
   BaseVector::prepareForReuse(values, numNestedRows);
   auto* flatKeys = keys->template asFlatVector<T>();
-  VELOX_DYNAMIC_TYPE_DISPATCH(
+  VELOX_DYNAMIC_TYPE_DISPATCH_ALL(
       copyValues, values->typeKind(), rows, flatKeys, rawOffsets, *values);
   VELOX_CHECK_EQ(rawOffsets[rows.size() - 1], numNestedRows);
   std::copy_backward(
