@@ -1289,6 +1289,16 @@ Nimble Options (prefix ``hive.nimble.``)
        of the file to load the footer and nearby metadata in a single IO operation.
        Set to 0 for adaptive mode. Configure as ``nimble.footer-speculative-io-size``; do not prepend ``hive.``.
        Session: ``nimble_footer_speculative_io_size``.
+   * - ``index-lookup-encoding-view``
+     - bool
+     - false
+     - Decode the rows of index lookups without filters through the Nimble index projector and its
+       encoding views, straight into the output, instead of through column readers. Speeds up
+       lookups of FlatMap columns, most of all those that read a FlatMap as a struct of many keys.
+       The projector reads stripes from the file directly, not through the data cache. Lookups that
+       read a type other than the file's keep the column readers. A lookup fails on a stripe with an
+       encoding that has no view. Configure as ``nimble.index-lookup-encoding-view``; do not prepend
+       ``hive.``. Session: ``nimble_index_lookup_encoding_view``.
    * - ``lazy-column-io``
      - boolean
      - false
