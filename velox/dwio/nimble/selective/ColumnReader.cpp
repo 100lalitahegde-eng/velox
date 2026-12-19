@@ -150,10 +150,9 @@ std::unique_ptr<dwio::common::SelectiveColumnReader> buildColumnReader(
           requestedType, fileType, params, scanSpec, isRoot);
     case TypeKind::ARRAY: {
       if (nimbleType->isSlidingWindowArray()) {
-        if (!params.streams().hasStream(
-                static_cast<int>(nimbleType->asSlidingWindowArray()
-                                     .offsetsDescriptor()
-                                     .offset()))) {
+        if (!params.streams().hasStream(nimbleType->asSlidingWindowArray()
+                                            .offsetsDescriptor()
+                                            .offset())) {
           return std::make_unique<NullColumnReader>(
               requestedType, fileType, params, scanSpec);
         }

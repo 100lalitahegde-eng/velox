@@ -332,6 +332,40 @@ class E2EIndexTestBase : public ::testing::Test {
     writer.close();
   }
 
+  // Writes each of 'batches' as one stripe, clustered by column "key", with
+  // the columns in 'flatMapColumns' written as FlatMaps.
+  void writeOneStripePerBatch(
+      const std::vector<RowVectorPtr>& batches,
+      const std::vector<std::string>& flatMapColumns,
+      bool skipConstantFlatMapInMapStreams) {
+    sinkData_.clear();
+    WriterOptions options;
+    options.clusterIndexConfig =
+        ClusterIndexConfigBuilder{}
+            .withKeyColumns({"key"})
+            .withSortOrders({SortOrder{.ascending = true}})
+            .withEnforceKeyOrder(true)
+            .build();
+    for (const auto& column : flatMapColumns) {
+      options.flatMapColumns.emplace(column, std::set<std::string>{});
+    }
+    options.skipConstantFlatMapInMapStreams = skipConstantFlatMapInMapStreams;
+    options.flushPolicyFactory = []() {
+      return std::make_unique<LambdaFlushPolicy>(
+          [](const StripeProgress&) { return true; },
+          [](const StripeProgress&) { return true; });
+    };
+    Writer writer(
+        asRowType(batches[0]->type()),
+        std::make_unique<InMemoryWriteFile>(&sinkData_),
+        *rootPool_,
+        std::move(options));
+    for (const auto& batch : batches) {
+      writer.write(batch);
+    }
+    writer.close();
+  }
+
   // Creates a reader for the written data with optional random skip.
   virtual std::unique_ptr<Reader> createReader(
       dwio::common::ReaderOptions& readerOptions,
@@ -5551,36 +5585,6 @@ TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReaders) {
         vectorMaker_->rowVector(structType->names(), structs));
   }
 
-  // Writes each batch as one stripe.
-  const auto writeFile = [&](bool skipConstantInMapStreams) {
-    sinkData_.clear();
-    WriterOptions options;
-    options.clusterIndexConfig =
-        ClusterIndexConfigBuilder{}
-            .withKeyColumns({"key"})
-            .withSortOrders({SortOrder{.ascending = true}})
-            .withEnforceKeyOrder(true)
-            .build();
-    for (const auto* name : {"features", "scores", "labels"}) {
-      options.flatMapColumns.emplace(name, std::set<std::string>{});
-    }
-    options.skipConstantFlatMapInMapStreams = skipConstantInMapStreams;
-    options.flushPolicyFactory = []() {
-      return std::make_unique<LambdaFlushPolicy>(
-          [](const StripeProgress&) { return true; },
-          [](const StripeProgress&) { return true; });
-    };
-    Writer writer(
-        rowType,
-        std::make_unique<InMemoryWriteFile>(&sinkData_),
-        *rootPool_,
-        std::move(options));
-    for (const auto& batch : mapBatches) {
-      writer.write(batch);
-    }
-    writer.close();
-  };
-
   // Looks up rows 0 and 2 of every stripe in one batch, so one reader reads
   // all the stripes and leaves rows of each stripe unread when it moves on.
   const std::vector<int32_t> lookupRows{0, 2};
@@ -5625,7 +5629,10 @@ TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReaders) {
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
-    writeFile(testData.skipConstantInMapStreams);
+    writeOneStripePerBatch(
+        mapBatches,
+        {"features", "scores", "labels"},
+        testData.skipConstantInMapStreams);
     const auto& outputType = testData.flatMapAsStruct ? structType : rowType;
     const auto& expectedBatches =
         testData.flatMapAsStruct ? structBatches : mapBatches;
@@ -5797,30 +5804,10 @@ TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReadersByValueType) {
                offsets, vectorMaker_->flatVector<int32_t>(mapKeys), values)}));
     }
 
-    // Writes each batch as one stripe.
-    sinkData_.clear();
-    WriterOptions options;
-    options.clusterIndexConfig =
-        ClusterIndexConfigBuilder{}
-            .withKeyColumns({"key"})
-            .withSortOrders({SortOrder{.ascending = true}})
-            .withEnforceKeyOrder(true)
-            .build();
-    options.flatMapColumns.emplace("values", std::set<std::string>{});
-    options.flushPolicyFactory = []() {
-      return std::make_unique<LambdaFlushPolicy>(
-          [](const StripeProgress&) { return true; },
-          [](const StripeProgress&) { return true; });
-    };
-    Writer writer(
-        rowType,
-        std::make_unique<InMemoryWriteFile>(&sinkData_),
-        *rootPool_,
-        std::move(options));
-    for (const auto& batch : batches) {
-      writer.write(batch);
-    }
-    writer.close();
+    writeOneStripePerBatch(
+        batches,
+        {"values"},
+        /*skipConstantFlatMapInMapStreams=*/false);
 
     dwio::common::ReaderOptions readerOptions(
         leafPool_.get(), createScanSpec(rowType, {}));
@@ -5869,41 +5856,24 @@ TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReadersAfterNullMaps) {
 
   // Writes two stripes of 4 rows. Every map has key 1, and row 2 of stripe 0
   // has a null map.
-  sinkData_.clear();
-  WriterOptions options;
-  options.clusterIndexConfig =
-      ClusterIndexConfigBuilder{}
-          .withKeyColumns({"key"})
-          .withSortOrders({SortOrder{.ascending = true}})
-          .withEnforceKeyOrder(true)
-          .build();
-  options.flatMapColumns.emplace("scores", std::set<std::string>{});
-  options.flushPolicyFactory = []() {
-    return std::make_unique<LambdaFlushPolicy>(
-        [](const StripeProgress&) { return true; },
-        [](const StripeProgress&) { return true; });
-  };
-  Writer writer(
-      rowType,
-      std::make_unique<InMemoryWriteFile>(&sinkData_),
-      *rootPool_,
-      std::move(options));
-  writer.write(vectorMaker_->rowVector(
-      {"key", "scores"},
-      {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3}),
-       vectorMaker_->mapVector(
-           {0, 1, 2, 2},
-           vectorMaker_->flatVector<int32_t>({1, 1, 1}),
-           vectorMaker_->flatVector<float>({1.0f, 1.5f, 2.5f}),
-           /*nulls=*/{2})}));
-  writer.write(vectorMaker_->rowVector(
-      {"key", "scores"},
-      {vectorMaker_->flatVector<int64_t>({10, 11, 12, 13}),
-       vectorMaker_->mapVector(
-           {0, 1, 2, 3},
-           vectorMaker_->flatVector<int32_t>({1, 1, 1, 1}),
-           vectorMaker_->flatVector<float>({2.0f, 2.5f, 3.0f, 3.5f}))}));
-  writer.close();
+  writeOneStripePerBatch(
+      {vectorMaker_->rowVector(
+           rowType->names(),
+           {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3}),
+            vectorMaker_->mapVector(
+                {0, 1, 2, 2},
+                vectorMaker_->flatVector<int32_t>({1, 1, 1}),
+                vectorMaker_->flatVector<float>({1.0f, 1.5f, 2.5f}),
+                /*nulls=*/{2})}),
+       vectorMaker_->rowVector(
+           rowType->names(),
+           {vectorMaker_->flatVector<int64_t>({10, 11, 12, 13}),
+            vectorMaker_->mapVector(
+                {0, 1, 2, 3},
+                vectorMaker_->flatVector<int32_t>({1, 1, 1, 1}),
+                vectorMaker_->flatVector<float>({2.0f, 2.5f, 3.0f, 3.5f}))})},
+      {"scores"},
+      /*skipConstantFlatMapInMapStreams=*/false);
 
   // Looks up rows 0 and 2 of both stripes with an IS NOT NULL filter on the
   // map. The filter drops row 2 of stripe 0 before the reader of key 1 reads

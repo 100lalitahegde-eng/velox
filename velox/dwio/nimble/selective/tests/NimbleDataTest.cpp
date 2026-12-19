@@ -261,8 +261,7 @@ TEST_F(NimbleDataTest, rebindNullsDecoder) {
     const auto readerBase = makeReaderBase(file);
     ASSERT_EQ(readerBase->tablet().stripeCount(), stripeHasNulls.size());
     const auto& rowType = readerBase->nimbleSchema()->asRow().childAt(0);
-    const auto nullsStream =
-        static_cast<int>(rowType->asRow().nullsDescriptor().offset());
+    const auto nullsStream = rowType->asRow().nullsDescriptor().offset();
     const EncodingFactory encodingFactory;
     StripeStreams streams(readerBase);
     streams.setStripe(0);
@@ -373,7 +372,7 @@ TEST_F(NimbleDataTest, rebindScalarDecoder) {
   const auto& elementsType =
       readerBase->nimbleSchema()->asRow().childAt(0)->asArray().elements();
   const auto elementsStream =
-      static_cast<int>(elementsType->asScalar().scalarDescriptor().offset());
+      elementsType->asScalar().scalarDescriptor().offset();
   const EncodingFactory encodingFactory;
   StripeStreams streams(readerBase);
   streams.setStripe(0);

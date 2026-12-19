@@ -199,10 +199,10 @@ const uint64_t* NimbleData::readSkippedNulls(velox::vector_size_t numValues) {
 
 ChunkedDecoder NimbleData::makeScalarDecoder() {
   const auto streamId = nimbleType_->asScalar().scalarDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
@@ -250,7 +250,7 @@ std::unique_ptr<ChunkedDecoder> NimbleData::makeNullsDecoder() {
 }
 
 bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
 
   // The current stripe has no data in the stream, for example the elements
   // stream of an array column whose arrays in that stripe are all empty.
@@ -259,7 +259,7 @@ bool NimbleData::rebindDecoder(ChunkedDecoder& decoder, uint32_t streamId) {
   }
   decoder.rebindStream(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       streams_->dictionaryAlphabetLoader(streamId));
   return true;
 }
@@ -268,10 +268,10 @@ ChunkedDecoder NimbleData::makeMicrosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().microsDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,
@@ -285,10 +285,10 @@ ChunkedDecoder NimbleData::makeNanosDecoder() {
   VELOX_CHECK(nimbleType_->isTimestampMicroNano());
   const auto streamId =
       nimbleType_->asTimestampMicroNano().nanosDescriptor().offset();
-  auto input = streams_->enqueue(static_cast<int>(streamId), lazyColumnIo_);
+  auto input = streams_->enqueue(streamId, lazyColumnIo_);
   return ChunkedDecoder(
       std::move(input),
-      streams_->streamIndex(static_cast<int>(streamId)),
+      streams_->streamIndex(streamId),
       /*decodeValuesWithNulls=*/false,
       encodingFactory_,
       pool_,

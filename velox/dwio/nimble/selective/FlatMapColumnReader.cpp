@@ -93,8 +93,7 @@ bool rebindKeyNode(
   if (hasInMap) {
     node.inMap->rebindStream(
         params.streams().enqueue(
-            static_cast<int>(
-                flatMapType.inMapDescriptorAt(childIndex).offset()),
+            flatMapType.inMapDescriptorAt(childIndex).offset(),
             params.lazyColumnIo()),
         /*streamIndex=*/nullptr,
         /*dictionaryAlphabetLoader=*/nullptr);
@@ -108,14 +107,16 @@ std::vector<KeyNode<T>> makeKeyNodes(
     const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
     NimbleParams& params,
     common::ScanSpec& scanSpec,
-    dwio::common::flatmap::FlatMapOutput outputType,
-    velox::memory::MemoryPool& memoryPool) {
+    dwio::common::flatmap::FlatMapOutput outputType) {
   using namespace dwio::common::flatmap;
   std::vector<KeyNode<T>> keyNodes;
   auto& requestedValueType = requestedType->childAt(1);
   auto& fileValueType = fileType->childAt(1);
-  common::ScanSpec* keysSpec = nullptr;
   common::ScanSpec* valuesSpec = nullptr;
+
+  // The filter on the map keys of a kMap or kFlatMap output. Null if the reader
+  // reads every key.
+  const common::Filter* keysFilter = nullptr;
 
   folly::F14FastMap<KeyValue<T>, common::ScanSpec*, KeyValueHash<T>> childSpecs;
 
@@ -134,13 +135,14 @@ std::vector<KeyNode<T>> makeKeyNodes(
     // one for map values.
     case FlatMapOutput::kMap:
     case FlatMapOutput::kFlatMap: {
-      keysSpec = scanSpec.getOrCreateChild(
+      auto* keysSpec = scanSpec.getOrCreateChild(
           common::Subfield(common::ScanSpec::kMapKeysFieldName));
       valuesSpec = scanSpec.getOrCreateChild(
           common::Subfield(common::ScanSpec::kMapValuesFieldName));
       VELOX_CHECK(!valuesSpec->hasFilter());
       keysSpec->setProjectOut(true);
       valuesSpec->setProjectOut(true);
+      keysFilter = keysSpec->filter();
       break;
     }
     // For a kStruct output, the streams to be read are part of the scan spec
@@ -166,21 +168,20 @@ std::vector<KeyNode<T>> makeKeyNodes(
     KeyNode<T> node(
         parseKeyValue<T>(nimbleType.nameAt(i)),
         nimbleType.inMapDescriptorAt(i).offset());
-    common::ScanSpec* childSpec;
-    if (auto it = childSpecs.find(node.key);
-        it != childSpecs.end() && !it->second->isConstant()) {
-      childSpec = it->second;
-    } else if (outputType == FlatMapOutput::kStruct) {
-      // Column not selected in 'scanSpec', skipping it.
-      continue;
-    } else {
-      if (keysSpec && keysSpec->filter() &&
-          !common::applyFilter(*keysSpec->filter(), node.key.get())) {
-        continue; // Subfield pruning
+    common::ScanSpec* childSpec{valuesSpec};
+    if (outputType == FlatMapOutput::kStruct) {
+      // Skips the keys that 'scanSpec' does not select or reads as constants.
+      const auto it = childSpecs.find(node.key);
+      if (it == childSpecs.end() || it->second->isConstant()) {
+        continue;
       }
-      childSpecs[node.key] = childSpec = valuesSpec;
+      childSpec = it->second;
+    } else if (
+        keysFilter != nullptr &&
+        !common::applyFilter(*keysFilter, node.key.get())) {
+      continue; // Subfield pruning
     }
-    const auto inMapStream = static_cast<int>(node.inMapStream);
+    const auto inMapStream = node.inMapStream;
     const bool hasInMap = params.streams().hasStream(inMapStream);
 
     // Missing in-map stream: either the writer skipped it because all rows
@@ -190,11 +191,11 @@ std::vector<KeyNode<T>> makeKeyNodes(
         !visitValueStreamLeaves(
             *nimbleType.childAt(i),
             [&streams = params.streams()](offset_size offset) {
-              return streams.hasStream(static_cast<int>(offset));
+              return streams.hasStream(offset);
             })) {
       continue;
     }
-    if (keyNodePool != nullptr && keyNodePool->take(node.inMapStream, node)) {
+    if (keyNodePool != nullptr && keyNodePool->take(inMapStream, node)) {
       if (rebindKeyNode(node, i, hasInMap, params)) {
         node.pool = keyNodePool;
         keyNodePool->addReusedKeyNodes();
@@ -211,7 +212,7 @@ std::vector<KeyNode<T>> makeKeyNodes(
           /*streamIndex=*/nullptr,
           /*decodeValuesWithNulls=*/false,
           &params.encodingFactory(),
-          &memoryPool);
+          &params.pool());
     }
     auto childParams = params.makeChildParams(nimbleType.childAt(i));
     childParams.setInMapDecoder(node.inMap.get());
@@ -247,8 +248,7 @@ class FlatMapAsStructColumnReader : public StructColumnReaderBase {
                 fileType,
                 params,
                 scanSpec,
-                dwio::common::flatmap::FlatMapOutput::kStruct,
-                *pool_)) {
+                dwio::common::flatmap::FlatMapOutput::kStruct)) {
     children_.resize(keyNodes_.size());
     for (auto& childSpec : scanSpec.children()) {
       childSpec->setSubscript(kConstantChildSpecSubscript);
@@ -323,8 +323,7 @@ class FlatMapColumnReader
                 fileType,
                 params,
                 scanSpec,
-                dwio::common::flatmap::FlatMapOutput::kFlatMap,
-                *pool_)) {
+                dwio::common::flatmap::FlatMapOutput::kFlatMap)) {
     // Instantiate and populate distinct keys vector.
     keysVector_ = BaseVector::create(
         CppToType<T>::create(),
@@ -458,8 +457,7 @@ class FlatMapAsMapColumnReader : public StructColumnReaderBase {
                 fileType,
                 params,
                 scanSpec,
-                dwio::common::flatmap::FlatMapOutput::kMap,
-                *pool_)) {}
+                dwio::common::flatmap::FlatMapOutput::kMap)) {}
 
   void read(int64_t offset, const RowSet& rows, const uint64_t* incomingNulls)
       override {

@@ -700,8 +700,7 @@ TEST_P(ReaderBaseTest, stripeDictionaryAlphabetLoader) {
   const auto stripeDictionaryStreamId =
       reader->tablet().stripeDictionaryStreamId(sharedStreamId);
   ASSERT_TRUE(stripeDictionaryStreamId.has_value());
-  ASSERT_TRUE(streams.hasStream(
-      static_cast<int32_t>(stripeDictionaryStreamId.value())));
+  ASSERT_TRUE(streams.hasStream(stripeDictionaryStreamId.value()));
 
   auto valueInput = streams.enqueue(sharedStreamId);
   ASSERT_NE(valueInput, nullptr);

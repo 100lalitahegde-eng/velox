@@ -284,14 +284,18 @@ void SelectiveNimbleIndexReader::resolveRequestStripes() {
       continue;
     }
 
+    NIMBLE_CHECK_EQ(
+        locations.size(),
+        1,
+        "Cluster index returned multiple ranges for one request");
     numMatchedRows += locations[0].numRows();
     requestStates_[requestIdx].rowRange = locations[0];
 
     const auto startStripe =
         static_cast<int32_t>(tablet.rowToStripe(locations[0].startRow));
-    auto endStripe = std::min(
-        numStripes_,
-        static_cast<int32_t>(tablet.rowToStripe(locations[0].endRow - 1) + 1));
+    const auto endStripe =
+        static_cast<int32_t>(tablet.rowToStripe(locations[0].endRow - 1) + 1);
+    NIMBLE_CHECK_LE(endStripe, numStripes_);
     NIMBLE_CHECK_LT(startStripe, endStripe);
 
     // Add stripes to the mapping.
