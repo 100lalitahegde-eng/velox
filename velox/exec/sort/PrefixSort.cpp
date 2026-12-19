@@ -15,53 +15,17 @@
  */
 #include "velox/exec/sort/PrefixSort.h"
 
+#include "velox/exec/sort/EntryQuickSort.h"
 #include "velox/exec/sort/KeyNormalizer.h"
+#include "velox/exec/sort/NormalizedKeyBuffer.h"
 #include "velox/exec/sort/RowSorter.h"
-
-using namespace facebook::velox::exec::prefixsort;
 
 namespace facebook::velox::exec {
 
-namespace {
-
-FOLLY_ALWAYS_INLINE int
-compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
-  while (bytes != 0) {
-    if (*left == *right) {
-      ++left;
-      ++right;
-      bytes -= NormalizedKeyLayout::kAlignment;
-      continue;
-    }
-    if (*left > *right) {
-      return 1;
-    } else {
-      return -1;
-    }
-  }
-  return 0;
-}
-
-} // namespace
-
-FOLLY_ALWAYS_INLINE int PrefixSort::compareAllNormalizedKeys(
-    char* left,
-    char* right) {
-  return compareByWord(
-      (uint64_t*)left, (uint64_t*)right, sortLayout_.normalizedBufferSize);
-}
-
-FOLLY_ALWAYS_INLINE int PrefixSort::comparePartNormalizedKeys(
-    char* left,
-    char* right) {
-  int result = compareAllNormalizedKeys(left, right);
-  if (result != 0) {
-    return result;
-  }
-
-  // If prefixes are equal, compare the remaining sort keys with rowContainer.
-  char* leftRow = getRowAddrFromPrefixBuffer(left);
-  char* rightRow = getRowAddrFromPrefixBuffer(right);
+FOLLY_ALWAYS_INLINE int PrefixSort::compareTieBreakKeys(
+    const char* leftRow,
+    const char* rightRow) const {
+  int result = 0;
   for (auto i = sortLayout_.firstTieBreakKey; i < sortLayout_.numKeys; ++i) {
     result = rowContainer_->compare(
         leftRow, rightRow, i, sortLayout_.compareFlags[i]);
@@ -111,11 +75,9 @@ uint64_t PrefixSort::maxRequiredBytes(
 }
 
 uint64_t PrefixSort::maxRequiredBytes() const {
-  const auto numRows = rowContainer_->numRows();
-  const auto numPages =
-      memory::AllocationTraits::numPages(numRows * sortLayout_.entrySize);
-  // Prefix data size + swap buffer size.
-  return memory::AllocationTraits::pageBytes(numPages) +
+  // The entry buffer and the swap buffer of the quicksort.
+  return NormalizedKeyBuffer::requiredBytes(
+             sortLayout_, rowContainer_->numRows()) +
       pool_->preferredSize(
           checkedPlus<size_t>(
               sortLayout_.entrySize, AlignedBuffer::kPaddedSize)) +
@@ -133,14 +95,6 @@ void PrefixSort::sort(
 
   const auto numRows = rows.size();
   const auto entrySize = sortLayout_.entrySize;
-  memory::ContiguousAllocation prefixBufferAlloc;
-  // Allocates prefix sort buffer.
-  {
-    const auto numPages =
-        memory::AllocationTraits::numPages(numRows * entrySize);
-    pool_->allocateContiguous(numPages, prefixBufferAlloc);
-  }
-  char* prefixBuffer = prefixBufferAlloc.data<char>();
   const auto checkCancellation = [&](size_t row) {
     if (cancellationToken.canBeCancelled() &&
         row % detail::CancellationChecker::kCheckInterval == 0 &&
@@ -151,6 +105,7 @@ void PrefixSort::sort(
 
   // Write the normalized keys and the row pointer of each row into its entry,
   // checking for cancellation between chunks of rows.
+  NormalizedKeyBuffer buffer(sortLayout_, numRows, pool_);
   const KeyNormalizer normalizer(sortLayout_);
   for (size_t start = 0; start < numRows;
        start += detail::CancellationChecker::kCheckInterval) {
@@ -160,49 +115,52 @@ void PrefixSort::sort(
     normalizer.normalizeRows(
         *rowContainer_,
         rows.subspan(start, numChunkRows),
-        prefixBuffer + start * entrySize);
+        buffer.begin() + start * entrySize);
   }
 
-  // Sort rows with the normalized prefix keys.
+  // Sort the entries. Unless the normalized keys hold all keys in full, entries
+  // that tie on them compare the remaining keys in the container. A sort that
+  // can be cancelled checks the token as it compares.
   {
     const auto swapBuffer = AlignedBuffer::allocate<char>(entrySize, pool_);
-    PrefixSortRunner sortRunner(entrySize, swapBuffer->asMutable<char>());
-    auto* prefixBufferStart = prefixBuffer;
-    auto* prefixBufferEnd = prefixBuffer + numRows * entrySize;
+    EntryQuickSort quickSort(entrySize, swapBuffer->asMutable<char>());
     if (sortLayout_.numNormalizedKeys > 0) {
       addThreadLocalRuntimeStat(
           PrefixSort::kNumPrefixSortKeys,
           RuntimeCounter(
               sortLayout_.numNormalizedKeys, RuntimeCounter::Unit::kNone));
     }
-    const auto quickSort = [&](auto compare) {
+    const auto sortEntries = [&](const auto& compare) {
       if (!cancellationToken.canBeCancelled()) {
-        sortRunner.quickSort(prefixBufferStart, prefixBufferEnd, compare);
+        quickSort.quickSort(buffer.begin(), buffer.end(), compare);
         return;
       }
       detail::CancellationChecker cancellationChecker{cancellationToken};
-      sortRunner.quickSort(
-          prefixBufferStart, prefixBufferEnd, [&](char* lhs, char* rhs) {
+      quickSort.quickSort(
+          buffer.begin(), buffer.end(), [&](char* left, char* right) {
             cancellationChecker.tick();
-            return compare(lhs, rhs);
+            return compare(left, right);
           });
     };
     if (sortLayout_.hasNonNormalizedKey ||
         sortLayout_.firstTieBreakKey < sortLayout_.numNormalizedKeys) {
-      quickSort([&](char* lhs, char* rhs) {
-        return comparePartNormalizedKeys(lhs, rhs);
+      sortEntries([&](char* left, char* right) {
+        if (const auto result = buffer.compareKeys(left, right)) {
+          return result;
+        }
+        return compareTieBreakKeys(buffer.rowAt(left), buffer.rowAt(right));
       });
     } else {
-      quickSort([&](char* lhs, char* rhs) {
-        return compareAllNormalizedKeys(lhs, rhs);
+      sortEntries([&](char* left, char* right) {
+        return buffer.compareKeys(left, right);
       });
     }
   }
 
-  // Output sorted row addresses.
-  for (auto i = 0; i < rows.size(); ++i) {
+  // Write the row pointers back in entry order.
+  for (size_t i = 0; i < numRows; ++i) {
     checkCancellation(i);
-    rows[i] = getRowAddrFromPrefixBuffer(prefixBuffer + i * entrySize);
+    rows[i] = buffer.rowAt(buffer.entryAt(i));
   }
 }
 
