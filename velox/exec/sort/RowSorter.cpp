@@ -19,7 +19,10 @@
 #include <algorithm>
 
 #include "velox/common/base/RuntimeMetrics.h"
-#include "velox/exec/sort/PrefixSort.h"
+#include "velox/exec/sort/EntryQuickSort.h"
+#include "velox/exec/sort/KeyNormalizer.h"
+#include "velox/exec/sort/NormalizedKeyBuffer.h"
+#include "velox/exec/sort/NormalizedKeyLayout.h"
 #include "velox/external/timsort/TimSort.hpp"
 
 namespace facebook::velox::exec {
@@ -34,6 +37,28 @@ RowSorter::RowSorter(
 }
 
 namespace {
+// Throws once a sort is cancelled. A sort calls tick() on every comparison,
+// and tick() checks the token once every kCheckInterval calls.
+class CancellationChecker {
+ public:
+  static constexpr uint32_t kCheckInterval{1 << 16};
+
+  explicit CancellationChecker(const folly::CancellationToken& token)
+      : token_{token} {}
+
+  FOLLY_ALWAYS_INLINE void tick() {
+    if (FOLLY_UNLIKELY(--countdown_ == 0)) {
+      countdown_ = kCheckInterval;
+      if (FOLLY_UNLIKELY(token_.isCancellationRequested())) {
+        VELOX_USER_FAIL("Task cancelled");
+      }
+    }
+  }
+
+ private:
+  const folly::CancellationToken& token_;
+  uint32_t countdown_{kCheckInterval};
+};
 
 // Returns true if 'rows' are in the order of 'compareFlags'. Ties may be in any
 // order.
@@ -97,6 +122,23 @@ NormalizedKeyLayout makeLayout(
       maxStringLengths);
 }
 
+// Compares the keys of two rows that the normalized keys of 'layout' do not
+// decide, starting at its 'firstTieBreakKey'.
+FOLLY_ALWAYS_INLINE int compareTieBreakKeys(
+    const RowContainer& data,
+    const NormalizedKeyLayout& layout,
+    const char* leftRow,
+    const char* rightRow) {
+  int result = 0;
+  for (auto i = layout.firstTieBreakKey; i < layout.numKeys; ++i) {
+    result = data.compare(leftRow, rightRow, i, layout.compareFlags[i]);
+    if (result != 0) {
+      return result;
+    }
+  }
+  return result;
+}
+
 } // namespace
 
 bool RowSorter::mayNormalizeKeys() const {
@@ -117,8 +159,7 @@ void RowSorter::sort(
     return;
   }
 
-  // Fewer than two rows are in order, and prefix sort cannot allocate a buffer
-  // for no rows.
+  // Fewer than two rows are already in order.
   if (rows.size() < 2) {
     return;
   }
@@ -128,7 +169,7 @@ void RowSorter::sort(
     const auto layout = makeLayout(
         *rowContainer_, options_.compareFlags, *options_.prefixSortConfig);
     if (layout.hasNormalizedKeys) {
-      PrefixSort(rowContainer_, layout, pool_).sort(rows, cancellationToken);
+      sortNormalizedKeys(layout, rows, cancellationToken);
       return;
     }
   }
@@ -160,7 +201,7 @@ void RowSorter::sort(
   }
 
   // A sort that can be cancelled checks the token as it compares.
-  detail::CancellationChecker cancellationChecker{cancellationToken};
+  CancellationChecker cancellationChecker{cancellationToken};
   sortRows([&](const char* left, const char* right) {
     cancellationChecker.tick();
     return lessThan(left, right);
@@ -177,7 +218,88 @@ uint64_t RowSorter::maxRequiredBytes() const {
   if (!layout.hasNormalizedKeys) {
     return 0;
   }
-  return PrefixSort(rowContainer_, layout, pool_).maxRequiredBytes();
+  return maxNormalizedKeysBytes(layout);
+}
+
+void RowSorter::sortNormalizedKeys(
+    const NormalizedKeyLayout& layout,
+    std::span<char*> rows,
+    const folly::CancellationToken& cancellationToken) const {
+  const auto numRows = rows.size();
+  const auto entrySize = layout.entrySize;
+  const auto checkCancellation = [&](size_t row) {
+    if (cancellationToken.canBeCancelled() &&
+        row % CancellationChecker::kCheckInterval == 0 &&
+        FOLLY_UNLIKELY(cancellationToken.isCancellationRequested())) {
+      VELOX_USER_FAIL("Task cancelled");
+    }
+  };
+
+  // Write the normalized keys and the row pointer of each row into its entry,
+  // checking for cancellation between chunks of rows.
+  NormalizedKeyBuffer buffer(layout, numRows, pool_);
+  const KeyNormalizer normalizer(layout);
+  for (size_t start = 0; start < numRows;
+       start += CancellationChecker::kCheckInterval) {
+    checkCancellation(start);
+    const auto numChunkRows =
+        std::min<size_t>(CancellationChecker::kCheckInterval, numRows - start);
+    normalizer.normalizeRows(
+        *rowContainer_,
+        rows.subspan(start, numChunkRows),
+        buffer.entryAt(start));
+  }
+
+  // Sort the entries. Unless the normalized keys hold all keys in full, entries
+  // that tie on them compare the remaining keys in the container. A sort that
+  // can be cancelled checks the token as it compares.
+  {
+    const auto swapBuffer = AlignedBuffer::allocate<char>(entrySize, pool_);
+    EntryQuickSort quickSort(entrySize, swapBuffer->asMutable<char>());
+    addThreadLocalRuntimeStat(
+        kNumPrefixSortKeys,
+        RuntimeCounter(layout.numNormalizedKeys, RuntimeCounter::Unit::kNone));
+    const auto sortEntries = [&](const auto& compare) {
+      if (!cancellationToken.canBeCancelled()) {
+        quickSort.quickSort(buffer.begin(), buffer.end(), compare);
+        return;
+      }
+      CancellationChecker cancellationChecker{cancellationToken};
+      quickSort.quickSort(
+          buffer.begin(), buffer.end(), [&](char* left, char* right) {
+            cancellationChecker.tick();
+            return compare(left, right);
+          });
+    };
+    if (layout.hasNonNormalizedKey ||
+        layout.firstTieBreakKey < layout.numNormalizedKeys) {
+      sortEntries([&](char* left, char* right) {
+        if (const auto result = buffer.compareKeys(left, right)) {
+          return result;
+        }
+        return compareTieBreakKeys(
+            *rowContainer_, layout, buffer.rowAt(left), buffer.rowAt(right));
+      });
+    } else {
+      sortEntries([&](char* left, char* right) {
+        return buffer.compareKeys(left, right);
+      });
+    }
+  }
+
+  // Write the row pointers back in entry order.
+  for (size_t i = 0; i < numRows; ++i) {
+    checkCancellation(i);
+    rows[i] = buffer.rowAt(buffer.entryAt(i));
+  }
+}
+
+uint64_t RowSorter::maxNormalizedKeysBytes(
+    const NormalizedKeyLayout& layout) const {
+  return NormalizedKeyBuffer::requiredBytes(layout, rowContainer_->numRows()) +
+      pool_->preferredSize(
+          checkedPlus<size_t>(layout.entrySize, AlignedBuffer::kPaddedSize)) +
+      2 * pool_->alignment();
 }
 
 } // namespace facebook::velox::exec

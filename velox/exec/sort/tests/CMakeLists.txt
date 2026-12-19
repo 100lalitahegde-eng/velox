@@ -21,7 +21,6 @@ add_executable(
   KeyNormalizerTest.cpp
   NormalizedKeyBufferTest.cpp
   NormalizedKeyLayoutTest.cpp
-  PrefixSortTest.cpp
   RowSorterTest.cpp
   SorterTest.cpp
 )

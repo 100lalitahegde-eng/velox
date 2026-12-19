@@ -34,7 +34,7 @@
 #include "velox/exec/StreamingAggregation.h"
 #include "velox/exec/Values.h"
 #include "velox/exec/sort/KeyNormalizer.h"
-#include "velox/exec/sort/PrefixSort.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/BackpressureTestNode.h"
@@ -2761,18 +2761,17 @@ TEST_F(AggregationTest, spillPrefixSortOptimization) {
       checkSpillStats(stats, true);
       if (testData.expectedNumPrefixSortKeys > 0) {
         ASSERT_GE(
-            stats.customSum(PrefixSort::kNumPrefixSortKeys),
+            stats.customSum(RowSorter::kNumPrefixSortKeys),
             testData.expectedNumPrefixSortKeys);
         ASSERT_EQ(
-            stats.customStat(PrefixSort::kNumPrefixSortKeys).max,
+            stats.customStat(RowSorter::kNumPrefixSortKeys).max,
             testData.expectedNumPrefixSortKeys);
         ASSERT_EQ(
-            stats.customStat(PrefixSort::kNumPrefixSortKeys).min,
+            stats.customStat(RowSorter::kNumPrefixSortKeys).min,
             testData.expectedNumPrefixSortKeys);
       } else {
         ASSERT_EQ(
-            stats.customStats.count(
-                std::string(PrefixSort::kNumPrefixSortKeys)),
+            stats.customStats.count(std::string(RowSorter::kNumPrefixSortKeys)),
             0);
       }
       OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
