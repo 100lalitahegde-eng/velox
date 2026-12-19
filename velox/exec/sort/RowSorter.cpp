@@ -141,9 +141,29 @@ FOLLY_ALWAYS_INLINE int compareTieBreakKeys(
 
 } // namespace
 
-bool RowSorter::mayNormalizeKeys() const {
-  return options_.prefixSortConfig.has_value() &&
-      rowContainer_->numRows() >= options_.prefixSortConfig->minNumRows;
+RowSorter::Plan RowSorter::makePlan() const {
+  // Normalized keys, when the config allows them for the container and the
+  // first key normalizes.
+  if (options_.prefixSortConfig.has_value() &&
+      rowContainer_->numRows() >= options_.prefixSortConfig->minNumRows) {
+    auto layout = makeLayout(
+        *rowContainer_, options_.compareFlags, *options_.prefixSortConfig);
+    if (layout.hasNormalizedKeys) {
+      return {
+          .method = RowSortMethod::kNormalizedKeysQuickSort,
+          .layout = std::move(layout),
+      };
+    }
+  }
+
+  // Otherwise compare rows directly, key by key.
+  switch (options_.compareAlgorithm) {
+    case RowCompareAlgorithm::kStdSort:
+      return {.method = RowSortMethod::kCompareRowsStdSort};
+    case RowCompareAlgorithm::kTimSort:
+      return {.method = RowSortMethod::kCompareRowsTimSort};
+  }
+  VELOX_UNREACHABLE();
 }
 
 void RowSorter::sort(
@@ -164,17 +184,14 @@ void RowSorter::sort(
     return;
   }
 
-  // Normalized keys, when the config allows them and the first key normalizes.
-  if (mayNormalizeKeys()) {
-    const auto layout = makeLayout(
-        *rowContainer_, options_.compareFlags, *options_.prefixSortConfig);
-    if (layout.hasNormalizedKeys) {
-      sortNormalizedKeys(layout, rows, cancellationToken);
-      return;
-    }
+  // Normalized keys, when planned.
+  const auto plan = makePlan();
+  if (plan.method == RowSortMethod::kNormalizedKeysQuickSort) {
+    sortNormalizedKeys(*plan.layout, rows, cancellationToken);
+    return;
   }
 
-  // Otherwise compare rows directly, key by key.
+  // Otherwise compare rows directly, key by key, with the planned algorithm.
   const auto lessThan = [&](const char* left, const char* right) {
     for (auto i = 0; i < options_.compareFlags.size(); ++i) {
       if (const auto result = rowContainer_->compare(
@@ -185,13 +202,15 @@ void RowSorter::sort(
     return false;
   };
   const auto sortRows = [&](const auto& compare) {
-    switch (options_.compareAlgorithm) {
-      case RowCompareAlgorithm::kStdSort:
+    switch (plan.method) {
+      case RowSortMethod::kCompareRowsStdSort:
         std::sort(rows.begin(), rows.end(), compare);
         return;
-      case RowCompareAlgorithm::kTimSort:
+      case RowSortMethod::kCompareRowsTimSort:
         gfx::timsort(rows.begin(), rows.end(), compare);
         return;
+      case RowSortMethod::kNormalizedKeysQuickSort:
+        break;
     }
     VELOX_UNREACHABLE();
   };
@@ -210,15 +229,15 @@ void RowSorter::sort(
 
 uint64_t RowSorter::maxRequiredBytes() const {
   // Only normalized keys need a buffer.
-  if (!mayNormalizeKeys()) {
-    return 0;
+  const auto plan = makePlan();
+  switch (plan.method) {
+    case RowSortMethod::kNormalizedKeysQuickSort:
+      return maxNormalizedKeysBytes(*plan.layout);
+    case RowSortMethod::kCompareRowsStdSort:
+    case RowSortMethod::kCompareRowsTimSort:
+      return 0;
   }
-  const auto layout = makeLayout(
-      *rowContainer_, options_.compareFlags, *options_.prefixSortConfig);
-  if (!layout.hasNormalizedKeys) {
-    return 0;
-  }
-  return maxNormalizedKeysBytes(layout);
+  VELOX_UNREACHABLE();
 }
 
 void RowSorter::sortNormalizedKeys(
