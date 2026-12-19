@@ -259,13 +259,18 @@ example where INT64_MAX is used, -1000 milliseconds are produced by INT64_MAX * 
 
 <dl class="spark function">
 <dt class="sig sig-object spark" id="get_timestamp">
-<span class="sig-name descname"><span class="pre">get_timestamp</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">string</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dateFormat</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">timestamp</span></span></span><a class="headerlink" href="#get_timestamp" title="Link to this definition">¶</a></dt>
+<span class="sig-name descname"><span class="pre">get_timestamp</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">string</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dateFormat)</span> <span class="pre">-&gt;</span> <span class="pre">timestamp</span> <span class="pre">(ANSI</span> <span class="pre">compliant</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#get_timestamp" title="Link to this definition">¶</a></dt>
 <dd><p>Returns timestamp by parsing <code class="docutils literal notranslate"><span class="pre">string</span></code> according to the specified <code class="docutils literal notranslate"><span class="pre">dateFormat</span></code>.
 The format follows Spark’s
-<a class="reference external" href="https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html">Datetime patterns</a>.</p>
-<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">get_timestamp</span><span class="p">(</span><span class="s1">'1970-01-01'</span><span class="p">,</span> <span class="s1">'yyyy-MM-dd);  -- timestamp `1970-01-01`</span>
-<span class="n">SELECT</span> <span class="n">get_timestamp</span><span class="p">(</span><span class="s1">'1970-01-01'</span><span class="p">,</span> <span class="s1">'yyyy-MM'</span><span class="p">);</span>  <span class="o">--</span> <span class="n">NULL</span> <span class="p">(</span><span class="n">parsing</span> <span class="n">error</span><span class="p">)</span>
-<span class="n">SELECT</span> <span class="n">get_timestamp</span><span class="p">(</span><span class="s1">'1970-01-01'</span><span class="p">,</span> <span class="n">null</span><span class="p">);</span>  <span class="o">--</span> <span class="n">NULL</span>
+<a class="reference external" href="https://spark.apache.org/docs/latest/sql-ref-datetime-pattern.html">Datetime patterns</a>.
+An invalid <code class="docutils literal notranslate"><span class="pre">dateFormat</span></code> returns NULL with the legacy formatter and throws
+an error with the default formatter, regardless of ANSI mode.
+If <code class="docutils literal notranslate"><span class="pre">string</span></code> does not match a valid <code class="docutils literal notranslate"><span class="pre">dateFormat</span></code>, the function throws
+<code class="docutils literal notranslate"><span class="pre">SPARK:CANNOT_PARSE_TIMESTAMP</span></code> when <code class="docutils literal notranslate"><span class="pre">spark.ansi_enabled</span></code> is true and
+returns NULL otherwise.</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span>SELECT get_timestamp('1970-01-01', 'yyyy-MM-dd');  -- timestamp `1970-01-01`
+SELECT get_timestamp('1970-01-01', 'yyyy-MM');  -- NULL (ANSI OFF) / ERROR (ANSI ON)
+SELECT get_timestamp('1970-01-01', null);  -- NULL
 </pre></div>
 </div>
 </dd></dl>
