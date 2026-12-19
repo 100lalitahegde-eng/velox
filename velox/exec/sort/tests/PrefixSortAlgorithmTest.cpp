@@ -19,7 +19,6 @@
 #include <gtest/gtest.h>
 
 #include "velox/exec/sort/PrefixSortAlgorithm.h"
-#include "velox/exec/sort/PrefixSortEncoder.h"
 #include "velox/exec/sort/tests/utils/EncoderTestUtils.h"
 #include "velox/vector/tests/VectorTestUtils.h"
 

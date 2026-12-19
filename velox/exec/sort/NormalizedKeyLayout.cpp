@@ -18,7 +18,7 @@
 #include <algorithm>
 #include <climits>
 
-using namespace facebook::velox::exec::prefixsort;
+#include "velox/exec/sort/KeyNormalizer.h"
 
 namespace facebook::velox::exec {
 
@@ -46,10 +46,8 @@ NormalizedKeyLayout NormalizedKeyLayout::generate(
   keyOffsets.reserve(numKeys);
   std::vector<uint32_t> encodeSizes;
   encodeSizes.reserve(numKeys);
-  std::vector<PrefixSortEncoder> encoders;
-  encoders.reserve(numKeys);
 
-  // Calculate encoders and key offsets, and stop the loop if a key that
+  // Calculate key offsets and sizes, and stop the loop if a key that
   // cannot be normalized is encountered or only partial data of a key is
   // normalized.
   uint32_t normalizedKeySize{0};
@@ -57,7 +55,7 @@ NormalizedKeyLayout NormalizedKeyLayout::generate(
 
   bool lastPrefixKeyPartial{false};
   for (auto i = 0; i < numKeys; ++i) {
-    const std::optional<uint32_t> encodedSize = PrefixSortEncoder::encodedSize(
+    const std::optional<uint32_t> encodedSize = KeyNormalizer::encodedSize(
         types[i]->kind(),
         maxStringLengths[i].has_value()
             ? std::min(maxStringLengths[i].value(), maxStringPrefixLength)
@@ -68,7 +66,6 @@ NormalizedKeyLayout NormalizedKeyLayout::generate(
       break;
     }
     keyOffsets.push_back(normalizedKeySize);
-    encoders.push_back({compareFlags[i].ascending, compareFlags[i].nullsFirst});
     encodeSizes.push_back(encodedSize.value());
     normalizedKeyHasNullByte.push_back(columnHasNulls[i]);
     normalizedKeySize += encodedSize.value();
@@ -98,7 +95,6 @@ NormalizedKeyLayout NormalizedKeyLayout::generate(
       .normalizedKeyHasNullByte = std::move(normalizedKeyHasNullByte),
       .keyOffsets = std::move(keyOffsets),
       .encodeSizes = std::move(encodeSizes),
-      .encoders = std::move(encoders),
       .numPaddingBytes = numPaddingBytes,
   };
 }
@@ -112,7 +108,7 @@ void NormalizedKeyLayout::optimizeSortKeysOrder(
   for (const auto& projection : keyColumnProjections) {
     // Set maxStringPrefixLength to UINT_MAX - 1 to ensure VARCHAR columns are
     // placed after all other supported types and before un-supported types.
-    encodedKeySizes[projection.inputChannel] = PrefixSortEncoder::encodedSize(
+    encodedKeySizes[projection.inputChannel] = KeyNormalizer::encodedSize(
         rowType->childAt(projection.inputChannel)->kind(), UINT_MAX - 1, true);
   }
 

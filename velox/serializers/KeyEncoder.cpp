@@ -768,7 +768,7 @@ void encodeStringType(
 // Encodes Timestamp type column for all rows in columnar fashion.
 // When comparing Timestamp, first compare seconds and then compare nanos, so
 // when encoding, just encode seconds and nanos in sequence (similar to
-// PrefixSortEncoder).
+// KeyNormalizer).
 void encodeTimestamp(
     const DecodedVector& decodedVector,
     vector_size_t numRows,

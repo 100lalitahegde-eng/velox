@@ -20,7 +20,6 @@
 
 #include "velox/common/base/CompareFlags.h"
 #include "velox/common/base/IdentityProjection.h"
-#include "velox/exec/sort/PrefixSortEncoder.h"
 #include "velox/type/Type.h"
 
 namespace facebook::velox::exec {
@@ -72,9 +71,6 @@ struct NormalizedKeyLayout {
 
   /// Number of bytes of each normalized key.
   std::vector<uint32_t> encodeSizes;
-
-  /// The encoder of each normalized key.
-  std::vector<prefixsort::PrefixSortEncoder> encoders;
 
   /// Number of bytes that pad the normalized keys to a multiple of kAlignment.
   int32_t numPaddingBytes{0};

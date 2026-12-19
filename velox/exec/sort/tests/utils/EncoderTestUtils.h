@@ -15,7 +15,8 @@
  */
 #pragma once
 
-#include "velox/exec/sort/PrefixSortEncoder.h"
+#include <cstdint>
+#include <vector>
 
 namespace facebook::velox::exec::prefixsort::test {
 

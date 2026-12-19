@@ -15,6 +15,7 @@
  */
 #include "velox/exec/sort/PrefixSort.h"
 
+#include "velox/exec/sort/KeyNormalizer.h"
 #include "velox/exec/sort/RowSorter.h"
 
 using namespace facebook::velox::exec::prefixsort;
@@ -22,84 +23,6 @@ using namespace facebook::velox::exec::prefixsort;
 namespace facebook::velox::exec {
 
 namespace {
-
-template <typename T>
-FOLLY_ALWAYS_INLINE void encodeRowColumn(
-    const NormalizedKeyLayout& layout,
-    column_index_t index,
-    const RowColumn& rowColumn,
-    char* row,
-    char* prefixBuffer) {
-  std::optional<T> value;
-  if (!layout.normalizedKeyHasNullByte[index] ||
-      !RowContainer::isNullAt(row, rowColumn)) {
-    value = *(reinterpret_cast<T*>(row + rowColumn.offset()));
-  } else {
-    value = std::nullopt;
-  }
-  layout.encoders[index].encode(
-      value,
-      prefixBuffer + layout.keyOffsets[index],
-      layout.encodeSizes[index],
-      layout.normalizedKeyHasNullByte[index]);
-}
-
-FOLLY_ALWAYS_INLINE void extractRowColumnToPrefix(
-    TypeKind typeKind,
-    const NormalizedKeyLayout& layout,
-    uint32_t index,
-    const RowColumn& rowColumn,
-    char* row,
-    char* prefixBuffer) {
-  switch (typeKind) {
-    case TypeKind::SMALLINT: {
-      encodeRowColumn<int16_t>(layout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::INTEGER: {
-      encodeRowColumn<int32_t>(layout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::BIGINT: {
-      encodeRowColumn<int64_t>(layout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::REAL: {
-      encodeRowColumn<float>(layout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::DOUBLE: {
-      encodeRowColumn<double>(layout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::TIMESTAMP: {
-      encodeRowColumn<Timestamp>(layout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::HUGEINT: {
-      encodeRowColumn<int128_t>(layout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    case TypeKind::VARCHAR:
-      [[fallthrough]];
-    case TypeKind::VARBINARY: {
-      encodeRowColumn<StringView>(layout, index, rowColumn, row, prefixBuffer);
-      return;
-    }
-    default:
-      VELOX_UNSUPPORTED(
-          "prefix-sort does not support type kind: {}",
-          TypeKindName::toName(typeKind));
-  }
-}
-
-FOLLY_ALWAYS_INLINE void bitsSwapByWord(uint64_t* address, int32_t bytes) {
-  while (bytes != 0) {
-    *address = __builtin_bswap64(*address);
-    ++address;
-    bytes -= NormalizedKeyLayout::kAlignment;
-  }
-}
 
 FOLLY_ALWAYS_INLINE int
 compareByWord(uint64_t* left, uint64_t* right, int32_t bytes) {
@@ -157,35 +80,6 @@ PrefixSort::PrefixSort(
   VELOX_CHECK(
       sortLayout_.hasNormalizedKeys,
       "The prefix sort layout must normalize at least one key");
-}
-
-void PrefixSort::extractRowAndEncodePrefixKeys(char* row, char* prefixBuffer) {
-  for (auto i = 0; i < sortLayout_.numNormalizedKeys; ++i) {
-    extractRowColumnToPrefix(
-        rowContainer_->keyTypes()[i]->kind(),
-        sortLayout_,
-        i,
-        rowContainer_->columnAt(i),
-        row,
-        prefixBuffer);
-  }
-
-  simd::memset(
-      prefixBuffer + sortLayout_.normalizedBufferSize -
-          sortLayout_.numPaddingBytes,
-      0,
-      sortLayout_.numPaddingBytes);
-
-  // When comparing in std::memcmp, each byte is compared. If it is changed to
-  // compare every 8 bytes, the number of comparisons will be reduced and the
-  // performance will be improved.
-  // Use uint64_t compare to implement the above-mentioned comparison of every 8
-  // bytes, assuming the system is little-endian, need to reverse bytes for
-  // every 8 bytes.
-  bitsSwapByWord((uint64_t*)prefixBuffer, sortLayout_.normalizedBufferSize);
-
-  // Set row address.
-  getRowAddrFromPrefixBuffer(prefixBuffer) = row;
 }
 
 // static.
@@ -248,19 +142,25 @@ void PrefixSort::sort(
   }
   char* prefixBuffer = prefixBufferAlloc.data<char>();
   const auto checkCancellation = [&](size_t row) {
-    static constexpr size_t kCancellationCheckRowInterval{1 << 16};
     if (cancellationToken.canBeCancelled() &&
-        row % kCancellationCheckRowInterval == 0 &&
+        row % detail::CancellationChecker::kCheckInterval == 0 &&
         FOLLY_UNLIKELY(cancellationToken.isCancellationRequested())) {
       VELOX_USER_FAIL("Task cancelled");
     }
   };
 
-  // Extracts rows, and stores the serialized normalized keys plus the row
-  // address (in row container) to prefix sort buffer.
-  for (auto i = 0; i < rows.size(); ++i) {
-    checkCancellation(i);
-    extractRowAndEncodePrefixKeys(rows[i], prefixBuffer + entrySize * i);
+  // Write the normalized keys and the row pointer of each row into its entry,
+  // checking for cancellation between chunks of rows.
+  const KeyNormalizer normalizer(sortLayout_);
+  for (size_t start = 0; start < numRows;
+       start += detail::CancellationChecker::kCheckInterval) {
+    checkCancellation(start);
+    const auto numChunkRows = std::min<size_t>(
+        detail::CancellationChecker::kCheckInterval, numRows - start);
+    normalizer.normalizeRows(
+        *rowContainer_,
+        rows.subspan(start, numChunkRows),
+        prefixBuffer + start * entrySize);
   }
 
   // Sort rows with the normalized prefix keys.
