@@ -38,6 +38,12 @@ struct DecodedRow {
   std::vector<int64_t> values;
 };
 
+// Number of batches made from deduplicated arrays, which have offsets.
+int32_t& numDeduplicatedBatches() {
+  static int32_t count{0};
+  return count;
+}
+
 // Decodes the rows of 'stream'.
 template <typename T>
 std::vector<std::optional<T>> decodeStream(
@@ -88,7 +94,7 @@ VectorPtr decodeBatch(
     return result;
   }
 
-  // An array: the lengths have a row each.
+  // An array: the lengths, or offsets when deduplicated, have a row each.
   const auto rows = decode(0, uint32_t{});
   const auto numRows = static_cast<vector_size_t>(rows.size());
   auto result = BaseVector::create<FlatVector<std::shared_ptr<void>>>(
@@ -99,29 +105,59 @@ VectorPtr decodeBatch(
     result->set(row, decoded);
   };
 
-  // Its elements follow each other in row order.
-  const auto elements = decode(1, int64_t{});
-  size_t next{0};
+  // An array: its elements follow each other in row order.
+  if (schema.isArray()) {
+    const auto elements = decode(1, int64_t{});
+    size_t next{0};
+    for (vector_size_t row = 0; row < rows.size(); ++row) {
+      if (!rows[row].has_value()) {
+        result->setNull(row, true);
+        continue;
+      }
+      std::vector<int64_t> values;
+      values.reserve(*rows[row]);
+      for (uint32_t i = 0; i < *rows[row]; ++i) {
+        values.push_back(elements.at(next++).value());
+      }
+      setRow(row, std::move(values));
+    }
+    EXPECT_EQ(next, elements.size());
+    return result;
+  }
+
+  // A deduplicated array: each row's offset is the index of its run in the
+  // stripe. The batch's lengths start with the first row's run.
+  ++numDeduplicatedBatches();
+  const auto lengths = decode(1, uint32_t{});
+  const auto elements = decode(2, int64_t{});
+  std::vector<size_t> runStarts{0};
+  for (const auto& length : lengths) {
+    runStarts.push_back(runStarts.back() + length.value());
+  }
+  EXPECT_EQ(runStarts.back(), elements.size());
+  std::optional<uint32_t> firstOffset;
   for (vector_size_t row = 0; row < numRows; ++row) {
     if (!rows[row].has_value()) {
       result->setNull(row, true);
       continue;
     }
+    firstOffset = firstOffset.value_or(*rows[row]);
+    const auto run = *rows[row] - *firstOffset;
     std::vector<int64_t> values;
-    values.reserve(*rows[row]);
-    for (uint32_t i = 0; i < *rows[row]; ++i) {
-      values.push_back(elements.at(next++).value());
+    values.reserve(lengths.at(run).value());
+    for (auto i = runStarts.at(run); i < runStarts.at(run + 1); ++i) {
+      values.push_back(elements[i].value());
     }
     setRow(row, std::move(values));
   }
-  EXPECT_EQ(next, elements.size());
   return result;
 }
 
 // Accepts the columns the reader reads encoded.
 bool acceptsColumn(const CustomColumnDecoderFilterContext& context) {
   const auto& fileType = *context.fileType;
-  return fileType.isScalar() || fileType.isArray();
+  return fileType.isScalar() || fileType.isArray() ||
+      fileType.isArrayWithOffsets();
 }
 
 class EncodedColumnReaderTest : public ::testing::Test,
@@ -268,6 +304,23 @@ class EncodedColumnReaderTest : public ::testing::Test,
         [](auto row) { return row % 7; },
         [firstValue](auto index) { return firstValue + index * 3; },
         nullEvery(5));
+  }
+
+  // Arrays of 'numRows' rows in runs of 1 to 9 equal rows, every 7th row null.
+  // Run r has r % 5 elements, so some runs are empty.
+  VectorPtr makeRunArrays(vector_size_t numRows, int64_t firstValue) {
+    std::vector<int32_t> runs;
+    for (int32_t run = 0; runs.size() < numRows; ++run) {
+      runs.insert(runs.end(), 1 + run % 9, run);
+    }
+    runs.resize(numRows);
+    return makeArrayVector<int64_t>(
+        numRows,
+        [&](auto row) { return runs[row] % 5; },
+        [&](auto row, auto index) {
+          return firstValue + runs[row] * 10 + index;
+        },
+        nullEvery(7));
   }
 
   const std::shared_ptr<io::IoStatistics> ioStats_{
@@ -556,6 +609,68 @@ TEST_F(EncodedColumnReaderTest, arraysOfFlatMapAsStruct) {
         expected->asUnchecked<RowVector>()->childAt(key),
         toArrays(actual->asUnchecked<RowVector>()->childAt(key)));
   }
+}
+
+TEST_F(EncodedColumnReaderTest, deduplicatedArrayColumn) {
+  const std::vector<VectorPtr> stripes{
+      makeRowVector({makeRunArrays(300, 0)}),
+      makeRowVector({makeRunArrays(200, 10'000)}),
+  };
+  const auto outputType = ROW("c0", encodedType());
+
+  // Small chunks and batches make runs span both.
+  WriterOptions writerOptions;
+  writerOptions.dictionaryArrayColumns = {"c0"};
+  writerOptions.maxStreamChunkRawSize = 64;
+  writerOptions.minStreamChunkRawSize = 1;
+  numDeduplicatedBatches() = 0;
+  const auto result = writeAndRead(
+      stripes,
+      outputType,
+      makeScanSpec(outputType),
+      std::move(writerOptions),
+      /*batchSize=*/4);
+  EXPECT_GT(numDeduplicatedBatches(), 0);
+
+  velox::test::assertEqualVectors(
+      appendStripes(stripes, 0), toArrays(result->childAt(0)));
+}
+
+TEST_F(EncodedColumnReaderTest, deduplicatedBatchesSkipped) {
+  constexpr vector_size_t kNumRows = 400;
+  const std::vector<VectorPtr> stripes{makeRowVector({
+      makeFlatVector<int64_t>(kNumRows, [](auto row) { return row / 30 % 2; }),
+      makeRunArrays(kNumRows, 0),
+  })};
+  const auto outputType = ROW({{"c0", BIGINT()}, {"c1", encodedType()}});
+
+  // Batches of 10 rows the c0 filter drops entirely are skipped in c1.
+  auto scanSpec = makeScanSpec(outputType);
+  scanSpec->childByName("c0")->setFilter(
+      std::make_shared<common::BigintRange>(0, 0, false));
+  WriterOptions writerOptions;
+  writerOptions.dictionaryArrayColumns = {"c1"};
+  numDeduplicatedBatches() = 0;
+  const auto result = writeAndRead(
+      stripes,
+      outputType,
+      scanSpec,
+      std::move(writerOptions),
+      /*batchSize=*/10);
+  EXPECT_GT(numDeduplicatedBatches(), 0);
+
+  std::vector<vector_size_t> kept;
+  for (vector_size_t row = 0; row < kNumRows; ++row) {
+    if (row / 30 % 2 == 0) {
+      kept.push_back(row);
+    }
+  }
+  const auto expected = BaseVector::wrapInDictionary(
+      nullptr,
+      makeIndices(kept),
+      static_cast<vector_size_t>(kept.size()),
+      stripes[0]->asUnchecked<RowVector>()->childAt(1));
+  velox::test::assertEqualVectors(expected, toArrays(result->childAt(1)));
 }
 
 TEST_F(EncodedColumnReaderTest, unregisteredType) {
