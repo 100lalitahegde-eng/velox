@@ -63,6 +63,11 @@ void ChunkedDecoder::rebindStream(
 }
 
 void ChunkedDecoder::unbindStream() {
+  // FlatMapKeyNodePool::put() and then rebindStream() both unbind the in-map
+  // decoder of a kept key, so most calls find it already unbound.
+  if (input_ == nullptr) {
+    return;
+  }
   dropChunk();
   input_.reset();
   streamIndex_.reset();

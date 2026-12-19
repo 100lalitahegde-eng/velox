@@ -92,7 +92,8 @@ class ChunkedDecoder {
   /// Drops the stream this decoder reads and all its state, and keeps the
   /// buffers it allocated, so that a decoder kept for a later rebindStream()
   /// keeps none of the stream's data alive. The decoder cannot decode until
-  /// rebindStream() gives it another stream.
+  /// rebindStream() gives it another stream. Does nothing on a decoder that is
+  /// already unbound.
   void unbindStream();
 
   /// Skips non-null values. The optional onChunkBoundary callback is invoked
