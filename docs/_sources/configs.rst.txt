@@ -88,9 +88,10 @@ Generic Configuration
      - false
      - Selects whether to ignore a TIMESTAMP WITH TIME ZONE value's stored time zone label. If true, values render the
        UTC instant in the session time zone, so values that compare equal produce equal results. If false, each value
-       renders using its stored time zone label. Covers field extraction, formatting, date arithmetic, and ``CAST`` to
-       ``VARCHAR``, ``DATE``, ``TIME`` and ``TIMESTAMP``. Field extraction includes ``timezone_hour`` and
-       ``timezone_minute``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
+       renders using its stored time zone label. Covers field extraction (except ``timezone_hour`` and
+       ``timezone_minute``, which report
+       the offset stored in the value), formatting, date arithmetic, and ``CAST`` to ``VARCHAR``, ``DATE``, ``TIME``
+       and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
        SECOND`` operates on milliseconds and never consults a time zone. For ``CAST`` to ``TIMESTAMP``,
        ``adjust_timestamp_to_session_timezone=true`` returns the UTC instant. When that property is false, this
        property selects the session or stored time zone.
@@ -267,6 +268,10 @@ Generic Configuration
      - integer
      - 16
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
+   * - prefixsort_packed_prefix_enabled
+     - boolean
+     - false
+     - Enables variable-length KeyEncoder prefix packing instead of fixed-width string prefix slots in prefix-sort.
    * - shuffle_compression_codec
      - string
      - none
