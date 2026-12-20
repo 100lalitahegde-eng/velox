@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "velox/common/base/BitUtil.h"
+#include "velox/dwio/nimble/encodings/AlpParameterCache.h"
 #include "velox/dwio/nimble/encodings/selection/NestedAlpSizeEstimation.h"
 
 namespace facebook::nimble {
@@ -145,6 +146,35 @@ std::pair<uint8_t, uint8_t> ALPEncoding<T>::findBestExponentFactor(
         values[detail::NestedAlpSizeEstimation::sampledRowIndex(
             i, sampleSize, numValues)]);
   }
+
+  // An exception stores its raw value and its position. The size estimate
+  // prices the positions as FixedBitWidth over 'rowCount' rows: the bits of
+  // the last row, rounded up to a byte unless 'options' asks for exact bits.
+  int positionBits = velox::bits::bitsRequired(rowCount - 1);
+  if (!options.fixedBitWidthUseExactBits) {
+    positionBits = velox::bits::roundUp(positionBits, 8);
+  }
+  const uint64_t exceptionBits = sizeof(physicalType) * 8 + positionBits;
+
+  auto* cache = options.alpParameterCache;
+  if (cache == nullptr) {
+    return searchExponentFactor(samples, exceptionBits);
+  }
+  const auto sampleBytes = std::as_bytes(std::span<const cppDataType>{samples});
+  if (const auto remembered = cache->find(sampleBytes, exceptionBits)) {
+    return {remembered->exponent, remembered->factor};
+  }
+  const auto [exponent, factor] = searchExponentFactor(samples, exceptionBits);
+  cache->add(
+      sampleBytes, exceptionBits, {.exponent = exponent, .factor = factor});
+  return {exponent, factor};
+}
+
+template <typename T>
+std::pair<uint8_t, uint8_t> ALPEncoding<T>::searchExponentFactor(
+    std::span<const cppDataType> samples,
+    uint64_t exceptionBits) {
+  const auto sampleSize = static_cast<uint32_t>(samples.size());
   // Search every pair on a small subset of the sample, then pick among the
   // best few scales on the whole sample, as the ALP paper does. Searching the
   // whole sample costs about as much as encoding a stripe.
@@ -156,21 +186,12 @@ std::pair<uint8_t, uint8_t> ALPEncoding<T>::findBestExponentFactor(
   for (uint32_t i = 0; i < searchSize; ++i) {
     searchSamples.emplace_back(samples[uint64_t{i} * sampleSize / searchSize]);
   }
-  const auto physicalValues =
-      [](const std::vector<cppDataType>& logicalValues) {
-        return EncodingPhysicalType<cppDataType>::asEncodingPhysicalTypeSpan(
-                   std::span<const cppDataType>{logicalValues})
-            .data();
-      };
+  const auto physicalValues = [](std::span<const cppDataType> logicalValues) {
+    return EncodingPhysicalType<cppDataType>::asEncodingPhysicalTypeSpan(
+               logicalValues)
+        .data();
+  };
 
-  // An exception stores its raw value and its position. The size estimate
-  // prices the positions as FixedBitWidth over 'rowCount' rows: the bits of
-  // the last row, rounded up to a byte unless 'options' asks for exact bits.
-  int positionBits = velox::bits::bitsRequired(rowCount - 1);
-  if (!options.fixedBitWidthUseExactBits) {
-    positionBits = velox::bits::roundUp(positionBits, 8);
-  }
-  const uint64_t exceptionBits = sizeof(physicalType) * 8 + positionBits;
   struct Candidate {
     uint64_t numBits{std::numeric_limits<uint64_t>::max()};
     uint8_t exponent{0};
