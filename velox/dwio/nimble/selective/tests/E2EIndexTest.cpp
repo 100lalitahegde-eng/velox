@@ -6410,11 +6410,11 @@ TEST_F(E2EIndexTestBase, encodingViewLookupsOfOtherTypesUseColumnReaders) {
   }
 }
 
-// An index reader whose lookups read a column that holds a nested
-// ArrayWithOffsets fails to build when the options enable encoding views, since
-// the projector does not project one yet. The writer encodes every array of
-// scalars in a listed column, so the array in field "tags" of "session" is one.
-TEST_F(E2EIndexTestBase, encodingViewLookupsOfNestedEncodedTypesThrow) {
+// A lookup of a column that holds a nested ArrayWithOffsets reads it through
+// encoding views, with the rows that column readers return. The writer encodes
+// every array of scalars in a listed column, so the array in field "tags" of
+// "session" is one.
+TEST_F(E2EIndexTestBase, encodingViewLookupsOfNestedEncodedTypes) {
   auto fileType = ROW(
       {{"key", BIGINT()},
        {"session", ROW({{"id", BIGINT()}, {"tags", ARRAY(BIGINT())}})}});
@@ -6437,20 +6437,34 @@ TEST_F(E2EIndexTestBase, encodingViewLookupsOfNestedEncodedTypesThrow) {
     writer.close();
   }
 
-  dwio::common::ReaderOptions readerOptions(
-      leafPool_.get(), makeScanSpec(fileType));
-  auto reader = createReader(readerOptions);
-  RowReaderOptions rowReaderOpts;
-  rowReaderOpts.setRequestedType(fileType);
-  rowReaderOpts.setNimbleIndexLookupEncodingView(true);
-
-  // TODO: Expect the rows that column readers return once
-  // buildProjectedNimbleType() projects a nested ArrayWithOffsets,
-  // SlidingWindowArray or SlidingWindowMap.
-  NIMBLE_ASSERT_THROW(
-      reader->createIndexReader(rowReaderOpts),
-      "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
-      "SlidingWindowMap is not supported");
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({1, 3})});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+  const auto lookUp = [&](bool encodingView) {
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), makeScanSpec(fileType));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(fileType);
+    rowReaderOpts.setNimbleIndexLookupEncodingView(encodingView);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    NIMBLE_CHECK_NOT_NULL(indexReader);
+    return readLookup(bounds, {}, /*maxOutputRows=*/1'000, *indexReader);
+  };
+  const auto expected = lookUp(/*encodingView=*/false);
+  ASSERT_EQ(expected.requests.size(), 2);
+  const auto actual = lookUp(/*encodingView=*/true);
+  expectSameLookupRows(expected, actual);
+  EXPECT_EQ(
+      actual.statSum(
+          SelectiveNimbleIndexReader::kNumEncodingViewIneligibleReaders),
+      0);
+  EXPECT_EQ(
+      actual.statSum(SelectiveNimbleIndexReader::kNumEncodingViewStripes), 1);
 }
 
 // A lookup with a filter reads through column readers even when the options

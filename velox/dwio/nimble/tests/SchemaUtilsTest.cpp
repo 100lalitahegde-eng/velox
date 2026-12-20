@@ -472,15 +472,13 @@ TEST(SchemaUtilsTest, projectSlidingWindowArray) {
   }
 }
 
-TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
-  // The writer encodes every array or map of a listed column, but a projection
-  // encodes only the column itself or the values of a FlatMap column.
-  constexpr std::string_view kError{
-      "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
-      "MapWithOffsets is not supported"};
+TEST(SchemaUtilsTest, projectNestedEncodedTypes) {
+  // The writer encodes every array or map of a listed column. A projection
+  // keeps the kind of each, and marks its offsets and lengths streams as
+  // barrier streams.
   {
-    // An ArrayWithOffsets in a Row field fails the column, even when the
-    // projected subfield leaves it out.
+    // An ArrayWithOffsets in a Row field, which a projection of another field
+    // leaves out.
     SchemaBuilder schemaBuilder;
     NIMBLE_SCHEMA(
         schemaBuilder,
@@ -492,12 +490,42 @@ TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
              })},
         }));
     const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
-    NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
-        kError);
-    NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(source.get(), makeSubfields({"session.id"})),
-        kError);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceSession = sourceRow.childAt(0)->asRow();
+    const auto& sourceId = sourceSession.childAt(0)->asScalar();
+    const auto& sourceTags = sourceSession.childAt(1)->asArrayWithOffsets();
+    {
+      const auto projection =
+          buildProjectedNimbleType(source.get(), makeSubfields({"session"}));
+      const auto& session = projection.nimbleType->asRow().childAt(0)->asRow();
+      ASSERT_EQ(session.childrenCount(), 2);
+      EXPECT_EQ(session.childAt(1)->kind(), Kind::ArrayWithOffsets);
+      EXPECT_THAT(
+          projection.streamOffsets,
+          ElementsAre(
+              sourceRow.nullsDescriptor().offset(),
+              sourceSession.nullsDescriptor().offset(),
+              sourceId.scalarDescriptor().offset(),
+              sourceTags.offsetsDescriptor().offset(),
+              sourceTags.lengthsDescriptor().offset(),
+              sourceTags.elements()->asScalar().scalarDescriptor().offset()));
+      EXPECT_THAT(
+          projection.barrierStreams,
+          ElementsAre(true, true, false, true, true, false));
+    }
+    {
+      const auto projection =
+          buildProjectedNimbleType(source.get(), makeSubfields({"session.id"}));
+      const auto& session = projection.nimbleType->asRow().childAt(0)->asRow();
+      ASSERT_EQ(session.childrenCount(), 1);
+      EXPECT_EQ(session.nameAt(0), "id");
+      EXPECT_THAT(
+          projection.streamOffsets,
+          ElementsAre(
+              sourceRow.nullsDescriptor().offset(),
+              sourceSession.nullsDescriptor().offset(),
+              sourceId.scalarDescriptor().offset()));
+    }
   }
   {
     // A SlidingWindowArray in a Row field.
@@ -512,9 +540,23 @@ TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
              })},
         }));
     const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
-    NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
-        kError);
+    const auto projection =
+        buildProjectedNimbleType(source.get(), makeSubfields({"session"}));
+    const auto& session = projection.nimbleType->asRow().childAt(0)->asRow();
+    ASSERT_EQ(session.childrenCount(), 2);
+    EXPECT_EQ(session.childAt(1)->kind(), Kind::SlidingWindowArray);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceSession = sourceRow.childAt(0)->asRow();
+    const auto& sourceEvents = sourceSession.childAt(1)->asSlidingWindowArray();
+    EXPECT_THAT(
+        projection.streamOffsets,
+        ElementsAre(
+            sourceRow.nullsDescriptor().offset(),
+            sourceSession.nullsDescriptor().offset(),
+            sourceSession.childAt(0)->asScalar().scalarDescriptor().offset(),
+            sourceEvents.offsetsDescriptor().offset(),
+            sourceEvents.lengthsDescriptor().offset(),
+            sourceEvents.elements()->asScalar().scalarDescriptor().offset()));
   }
   {
     // A MapWithOffsets in a Row field.
@@ -530,13 +572,29 @@ TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
              })},
         }));
     const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
-    NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(source.get(), makeSubfields({"session"})),
-        kError);
+    const auto projection =
+        buildProjectedNimbleType(source.get(), makeSubfields({"session"}));
+    const auto& session = projection.nimbleType->asRow().childAt(0)->asRow();
+    ASSERT_EQ(session.childrenCount(), 2);
+    EXPECT_EQ(session.childAt(1)->kind(), Kind::MapWithOffsets);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceSession = sourceRow.childAt(0)->asRow();
+    const auto& sourceScores = sourceSession.childAt(1)->asMapWithOffsets();
+    EXPECT_THAT(
+        projection.streamOffsets,
+        ElementsAre(
+            sourceRow.nullsDescriptor().offset(),
+            sourceSession.nullsDescriptor().offset(),
+            sourceSession.childAt(0)->asScalar().scalarDescriptor().offset(),
+            sourceScores.offsetsDescriptor().offset(),
+            sourceScores.lengthsDescriptor().offset(),
+            sourceScores.keys()->asScalar().scalarDescriptor().offset(),
+            sourceScores.values()->asScalar().scalarDescriptor().offset()));
   }
   {
     // An ArrayWithOffsets in the Row values of a FlatMap, for a present key
-    // and for a missing key, which projects the value type of the first key.
+    // and for a missing key, which projects the value type of the first key
+    // with streams that map to no source stream.
     SchemaBuilder schemaBuilder;
     test::FlatMapChildAdder featuresAdder;
     NIMBLE_SCHEMA(
@@ -550,14 +608,53 @@ TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
         }));
     featuresAdder.addChild("a");
     const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
-    NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(
-            source.get(), makeSubfields({"features[\"a\"]"})),
-        kError);
-    NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(
-            source.get(), makeSubfields({"features[\"b\"]"})),
-        kError);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceFeatures = sourceRow.childAt(0)->asFlatMap();
+    const auto& sourceValue = sourceFeatures.childAt(0)->asRow();
+    const auto& sourceTags = sourceValue.childAt(0)->asArrayWithOffsets();
+    {
+      const auto projection = buildProjectedNimbleType(
+          source.get(), makeSubfields({"features[\"a\"]"}));
+      const auto& features =
+          projection.nimbleType->asRow().childAt(0)->asFlatMap();
+      ASSERT_EQ(features.childrenCount(), 1);
+      EXPECT_EQ(
+          features.childAt(0)->asRow().childAt(0)->kind(),
+          Kind::ArrayWithOffsets);
+      EXPECT_THAT(
+          projection.streamOffsets,
+          ElementsAre(
+              sourceRow.nullsDescriptor().offset(),
+              sourceFeatures.nullsDescriptor().offset(),
+              sourceValue.nullsDescriptor().offset(),
+              sourceTags.offsetsDescriptor().offset(),
+              sourceTags.lengthsDescriptor().offset(),
+              sourceTags.elements()->asScalar().scalarDescriptor().offset(),
+              sourceFeatures.inMapDescriptorAt(0).offset()));
+    }
+    {
+      const auto projection = buildProjectedNimbleType(
+          source.get(), makeSubfields({"features[\"b\"]"}));
+      const auto& features =
+          projection.nimbleType->asRow().childAt(0)->asFlatMap();
+      ASSERT_EQ(features.childrenCount(), 1);
+      EXPECT_EQ(features.nameAt(0), "b");
+      EXPECT_EQ(
+          features.childAt(0)->asRow().childAt(0)->kind(),
+          Kind::ArrayWithOffsets);
+      EXPECT_THAT(
+          projection.streamOffsets,
+          ElementsAre(
+              sourceRow.nullsDescriptor().offset(),
+              sourceFeatures.nullsDescriptor().offset(),
+              // Missing key b: Row nulls, offsets, lengths, elements, and
+              // in-map.
+              UINT32_MAX,
+              UINT32_MAX,
+              UINT32_MAX,
+              UINT32_MAX,
+              UINT32_MAX));
+    }
   }
   {
     // An ArrayWithOffsets in the values of a MapWithOffsets column.
@@ -570,10 +667,77 @@ TEST(SchemaUtilsTest, projectNestedEncodedTypeFails) {
                  NIMBLE_STRING(), NIMBLE_OFFSETARRAY(NIMBLE_BIGINT()))},
         }));
     const auto source = SchemaReader::getSchema(schemaBuilder.schemaNodes());
-    NIMBLE_ASSERT_THROW(
-        buildProjectedNimbleType(source.get(), makeSubfields({"scores"})),
-        kError);
+    const auto projection =
+        buildProjectedNimbleType(source.get(), makeSubfields({"scores"}));
+    const auto& scores =
+        projection.nimbleType->asRow().childAt(0)->asMapWithOffsets();
+    EXPECT_EQ(scores.values()->kind(), Kind::ArrayWithOffsets);
+    const auto& sourceRow = source->asRow();
+    const auto& sourceScores = sourceRow.childAt(0)->asMapWithOffsets();
+    const auto& sourceValues = sourceScores.values()->asArrayWithOffsets();
+    EXPECT_THAT(
+        projection.streamOffsets,
+        ElementsAre(
+            sourceRow.nullsDescriptor().offset(),
+            sourceScores.offsetsDescriptor().offset(),
+            sourceScores.lengthsDescriptor().offset(),
+            sourceScores.keys()->asScalar().scalarDescriptor().offset(),
+            sourceValues.offsetsDescriptor().offset(),
+            sourceValues.lengthsDescriptor().offset(),
+            sourceValues.elements()->asScalar().scalarDescriptor().offset()));
+    EXPECT_THAT(
+        projection.barrierStreams,
+        ElementsAre(true, true, true, false, true, true, false));
   }
+}
+
+TEST(SchemaUtilsTest, projectNestedEncodedTypeBesideHybridFlatMap) {
+  // A column beside a Hybrid FlatMap keeps the kinds of its nested arrays and
+  // maps too, such as an ArrayWithOffsets in a Row field.
+  const std::vector<std::string> groupKeys{"1"};
+  const std::vector<std::string> noGroupKeys;
+  SchemaBuilder builder{&schemaPool()};
+  auto root = builder.createRowTypeBuilder(2);
+  auto hybridMap = builder.createHybridFlatMapTypeBuilder(
+      ScalarKind::Int64, HybridFlatMap::KeyPresenceMode::kBitmap);
+  hybridMap->addGroup(0, groupKeys, makeAllKindValueType(builder));
+  hybridMap->addGroup(
+      HybridFlatMap::kDefaultGroupId,
+      noGroupKeys,
+      makeAllKindValueType(builder));
+  root->addChild("features", hybridMap);
+  auto session = builder.createRowTypeBuilder(1);
+  auto tags = builder.createArrayWithOffsetsTypeBuilder();
+  tags->setChildren(builder.createScalarTypeBuilder(ScalarKind::Int64));
+  session->addChild("tags", tags);
+  root->addChild("session", session);
+  const auto source =
+      SchemaReader::getSchema(builder.schemaNodes(), &schemaPool());
+  const auto projection = buildProjectedNimbleType(
+      source.get(), makeSubfields({"features[1]", "session"}), &schemaPool());
+  const auto& projectedSession =
+      projection.nimbleType->asRow().childAt(1)->asRow();
+  EXPECT_EQ(projectedSession.childAt(0)->kind(), Kind::ArrayWithOffsets);
+
+  // The session streams come last, after those of the Hybrid FlatMap.
+  const auto& sourceSession = source->asRow().childAt(1)->asRow();
+  const auto& sourceTags = sourceSession.childAt(0)->asArrayWithOffsets();
+  constexpr size_t kNumSessionStreams{4};
+  ASSERT_GE(projection.streamOffsets.size(), kNumSessionStreams);
+  EXPECT_THAT(
+      std::vector<uint32_t>(
+          projection.streamOffsets.end() - kNumSessionStreams,
+          projection.streamOffsets.end()),
+      ElementsAre(
+          sourceSession.nullsDescriptor().offset(),
+          sourceTags.offsetsDescriptor().offset(),
+          sourceTags.lengthsDescriptor().offset(),
+          sourceTags.elements()->asScalar().scalarDescriptor().offset()));
+  EXPECT_THAT(
+      std::vector<bool>(
+          projection.barrierStreams.end() - kNumSessionStreams,
+          projection.barrierStreams.end()),
+      ElementsAre(true, true, true, false));
 }
 
 TEST(SchemaUtilsTest, projectColumnBesideSlidingWindowArray) {
@@ -2648,11 +2812,8 @@ TEST(SchemaUtilsTest, hybridFlatMapConvertsToVeloxMap) {
 }
 
 TEST(SchemaUtilsTest, projectionEncodingHintsMapWithOffsets) {
-  // Exercise `deriveColumnEncodings` + `emitOffsets` MapWithOffsets branch
-  // at the buildProjectedNimbleType(const Type*) level. No Projector test
-  // serializes a
-  // MapWithOffsets top-level column, so this is the only test that locks
-  // the encoding-hint-driven schema shape + per-descriptor offset order.
+  // Check that the source schema preserves the top-level MapWithOffsets and
+  // that its offset and length streams precede the key and value streams.
   //
   // Source schema (offsets assigned by SchemaBuilder in construction order):
   //   id BIGINT = 0
@@ -2676,9 +2837,6 @@ TEST(SchemaUtilsTest, projectionEncodingHintsMapWithOffsets) {
 
   auto projection = buildProjectedNimbleType(sourceNimbleType.get(), subfields);
 
-  // Verify the MapWithOffsets encoding is preserved (this is the path
-  // through getColumnEncodings → deduplicatedMapColumns → velox-source
-  // builder's MapWithOffsets branch).
   ASSERT_EQ(projection.nimbleType->kind(), Kind::Row);
   const auto& root = projection.nimbleType->asRow();
   ASSERT_EQ(root.childrenCount(), 2);

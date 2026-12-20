@@ -150,6 +150,10 @@ struct NimbleTypeProjection {
 /// source stream, so non-null rows decode as empty maps and null rows stay
 /// null. Hybrid FlatMap nodes read their groups with `pool`, which they
 /// require.
+///
+/// Each projected node keeps the kind of its source node, so every
+/// ArrayWithOffsets, SlidingWindowArray and MapWithOffsets of a projected
+/// column stays one, at any depth.
 NimbleTypeProjection buildProjectedNimbleType(
     const Type* type,
     const std::vector<velox::common::Subfield>& projectedSubfields,
