@@ -18,17 +18,14 @@
 #include <folly/String.h>
 #include <folly/container/F14Set.h>
 #include <algorithm>
-#include <array>
-#include <cstring>
 #include <iterator>
 #include <optional>
 #include <string_view>
 
-#include "velox/common/base/BitUtil.h"
+#include "velox/connectors/paimon/PaimonBinaryRow.h"
 #include "velox/connectors/paimon/PaimonHashMap.h"
 #include "velox/connectors/paimon/aggregate/AggregatorErrors.h"
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
-#include "velox/type/DecimalUtil.h"
 #include "velox/vector/ComplexVector.h"
 #include "velox/vector/FlatVector.h"
 
@@ -245,90 +242,48 @@ class BinaryRowKeys final : public PaimonHashMap::Keys {
 std::string writeBinaryRow(
     const std::vector<TypePtr>& types,
     const std::vector<ValueRef>& fields) {
-  const auto numFields = fields.size();
-  const auto nullBitsSize = (numFields + 63 + 8) / 64 * 8;
-  std::string bytes(nullBitsSize + 8 * numFields, '\0');
-  const auto slot = [&](size_t field) { return nullBitsSize + 8 * field; };
-  const auto putLong = [&](size_t offset, uint64_t value) {
-    std::memcpy(bytes.data() + offset, &value, sizeof(value));
-  };
-  // Appends 'data' in 'size' zeroed bytes, and puts its offset and length in
-  // the slot of 'field'.
-  const auto appendVariable = [&](size_t field,
-                                  std::string_view data,
-                                  size_t size) {
-    const auto offset = bytes.size();
-    bytes.resize(offset + size, '\0');
-    std::copy(
-        data.begin(),
-        data.end(),
-        bytes.begin() + static_cast<std::ptrdiff_t>(offset));
-    putLong(slot(field), (static_cast<uint64_t>(offset) << 32) | data.size());
-  };
-  for (size_t i = 0; i < numFields; ++i) {
+  PaimonBinaryRowBuilder builder(fields.size());
+  for (size_t i = 0; i < fields.size(); ++i) {
     const auto& type = *types[i];
     const auto& field = fields[i];
     if (field.isNull()) {
-      const auto bit = i + 8;
-      bytes[bit / 8] = static_cast<char>(bytes[bit / 8] | (1 << (bit % 8)));
-      if (type.isLongDecimal()) {
-        // Java writes a null wide decimal with its 16 bytes.
-        appendVariable(i, {}, 16);
-      }
+      builder.setNull(i, type.isLongDecimal());
       continue;
     }
     if (type.isShortDecimal()) {
-      putLong(slot(i), valueAt<int64_t>(field));
+      builder.setShortDecimal(i, valueAt<int64_t>(field));
       continue;
     }
     if (type.isLongDecimal()) {
-      // The bytes of BigInteger.toByteArray of the unscaled value.
-      std::array<char, sizeof(int128_t)> unscaled{};
-      const auto size =
-          DecimalUtil::toByteArray(valueAt<int128_t>(field), unscaled.data());
-      appendVariable(i, std::string_view(unscaled.data(), size), 16);
+      builder.setLongDecimal(i, valueAt<int128_t>(field));
       continue;
     }
     switch (type.kind()) {
       case TypeKind::BOOLEAN:
-        bytes[slot(i)] = valueAt<bool>(field) ? 1 : 0;
+        builder.setBoolean(i, valueAt<bool>(field));
         break;
       case TypeKind::TINYINT:
-        bytes[slot(i)] = static_cast<char>(valueAt<int8_t>(field));
+        builder.setByte(i, valueAt<int8_t>(field));
         break;
-      case TypeKind::SMALLINT: {
-        const auto value = valueAt<int16_t>(field);
-        std::memcpy(bytes.data() + slot(i), &value, sizeof(value));
+      case TypeKind::SMALLINT:
+        builder.setShort(i, valueAt<int16_t>(field));
         break;
-      }
-      case TypeKind::INTEGER: {
-        const auto value = valueAt<int32_t>(field);
-        std::memcpy(bytes.data() + slot(i), &value, sizeof(value));
+      case TypeKind::INTEGER:
+        builder.setInt(i, valueAt<int32_t>(field));
         break;
-      }
       case TypeKind::BIGINT:
-        putLong(slot(i), valueAt<int64_t>(field));
+        builder.setLong(i, valueAt<int64_t>(field));
         break;
-      case TypeKind::REAL: {
-        const auto value = valueAt<float>(field);
-        std::memcpy(bytes.data() + slot(i), &value, sizeof(value));
+      case TypeKind::REAL:
+        builder.setFloat(i, valueAt<float>(field));
         break;
-      }
-      case TypeKind::DOUBLE: {
-        const auto value = valueAt<double>(field);
-        std::memcpy(bytes.data() + slot(i), &value, sizeof(value));
+      case TypeKind::DOUBLE:
+        builder.setDouble(i, valueAt<double>(field));
         break;
-      }
       case TypeKind::VARCHAR:
       case TypeKind::VARBINARY: {
         const auto value = valueAt<StringView>(field);
-        if (value.size() <= 7) {
-          // The bytes, then the length with the top bit set in the last byte.
-          std::memcpy(bytes.data() + slot(i), value.data(), value.size());
-          bytes[slot(i) + 7] = static_cast<char>(0x80 | value.size());
-        } else {
-          appendVariable(i, value, bits::roundUp(value.size(), 8));
-        }
+        builder.setBytes(i, std::string_view(value.data(), value.size()));
         break;
       }
       case TypeKind::TIMESTAMP:
@@ -348,7 +303,7 @@ std::string writeBinaryRow(
         VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type.kind()));
     }
   }
-  return bytes;
+  return std::move(builder).finish();
 }
 
 // Java HashMaps from the nested keys of rows, which Paimon Java's nested
