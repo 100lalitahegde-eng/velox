@@ -173,9 +173,18 @@ Generic Configuration
    * - max_page_partitioning_buffer_size
      - integer
      - 32MB
-     - The maximum size in bytes for the task's buffered output when output is partitioned using hash of partitioning keys. See PartitionedOutputNode::Kind::kPartitioned.
-       The producer Drivers are blocked when the buffered size exceeds this.
-       The Drivers are resumed when the buffered size goes below OutputBufferManager::kContinuePct (90)% of this.
+     - Each PartitionedOutput driver divides this byte budget by the number of
+       destinations to choose a page size. The target is at most 1 MiB and at
+       least 60 KiB by default. Actual page sizes vary to stagger flushes,
+       and a single row can exceed the target. The separate ``max_output_buffer_size``
+       limits the task's queue of completed pages.
+   * - partitioned_output_small_pages
+     - bool
+     - false
+     - Lower the minimum page target from 60 KiB to 16 KiB. This can reduce
+       memory held in partially filled pages when a shuffle has many destinations,
+       at the cost of sending more pages. With the default 32 MiB budget, this
+       setting affects shuffles with 547 or more destinations.
    * - partitioned_output_eager_flush
      - bool
      - false

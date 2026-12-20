@@ -121,6 +121,36 @@ received.
     :width: 400
     :align: center
 
+Starting producers for fixed-point inputs
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A fixed-point loop initializes its states one at a time. If two initial plans
+read separate exchanges, the second producer can fill its output queue while
+the first plan runs. To start each producer only when its input is needed,
+set ``FixedPointOptions::prepareInitialSource``. The default is an empty
+callback and leaves producer scheduling to the application.
+
+The outermost loop calls the callback with a source's plan node ID just
+before routing its splits. A source can be a scan or an exchange, including
+one inside a nested initial plan. The nested loop does not call the callback
+again. Sources in the same plan have no guaranteed order. The callback runs
+on the orchestration executor in parallel mode and on the caller's thread in
+serial mode. Schedule the work without blocking. An exception fails the loop.
+
+A remote reader may reach a producer before it starts. With the in-memory
+transport, use a ``DefaultOutputBufferManager`` scoped to the query attempt:
+
+* Call ``deferTask`` before advertising the producer to readers. You can defer
+  partitioned output or broadcast output with a final reader count specified
+  by ``transportOptions``. Arbitrary output cannot be deferred.
+* If ``getData`` misses, call ``waitForDeferredTask``. A true notification
+  means retry the read; a false notification means the producer was aborted.
+  The call itself returns false for an unknown task. An early ``deleteResults``
+  takes effect when the producer registers.
+* Call ``removeTask`` for a reserved producer that will never start. The
+  manager remembers the abort for late readers until the ID is reused or
+  the manager is destroyed.
+
 Join Bridges and Barriers
 -------------------------
 

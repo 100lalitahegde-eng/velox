@@ -137,6 +137,34 @@ arrived yet. The Future completes when a split or no-more-splits message is
 received.</p>
 <a class="reference internal image-reference" href="../_images/task-splits.png"><img alt="../_images/task-splits.png" class="align-center" src="../_images/task-splits.png" style="width: 400px;" />
 </a>
+<section id="starting-producers-for-fixed-point-inputs">
+<h3>Starting producers for fixed-point inputs<a class="headerlink" href="#starting-producers-for-fixed-point-inputs" title="Link to this heading">¶</a></h3>
+<p>A fixed-point loop initializes its states one at a time. If two initial plans
+read separate exchanges, the second producer can fill its output queue while
+the first plan runs. To start each producer only when its input is needed,
+set <code class="docutils literal notranslate"><span class="pre">FixedPointOptions::prepareInitialSource</span></code>. The default is an empty
+callback and leaves producer scheduling to the application.</p>
+<p>The outermost loop calls the callback with a source’s plan node ID just
+before routing its splits. A source can be a scan or an exchange, including
+one inside a nested initial plan. The nested loop does not call the callback
+again. Sources in the same plan have no guaranteed order. The callback runs
+on the orchestration executor in parallel mode and on the caller’s thread in
+serial mode. Schedule the work without blocking. An exception fails the loop.</p>
+<p>A remote reader may reach a producer before it starts. With the in-memory
+transport, use a <code class="docutils literal notranslate"><span class="pre">DefaultOutputBufferManager</span></code> scoped to the query attempt:</p>
+<ul class="simple">
+<li><p>Call <code class="docutils literal notranslate"><span class="pre">deferTask</span></code> before advertising the producer to readers. You can defer
+partitioned output or broadcast output with a final reader count specified
+by <code class="docutils literal notranslate"><span class="pre">transportOptions</span></code>. Arbitrary output cannot be deferred.</p></li>
+<li><p>If <code class="docutils literal notranslate"><span class="pre">getData</span></code> misses, call <code class="docutils literal notranslate"><span class="pre">waitForDeferredTask</span></code>. A true notification
+means retry the read; a false notification means the producer was aborted.
+The call itself returns false for an unknown task. An early <code class="docutils literal notranslate"><span class="pre">deleteResults</span></code>
+takes effect when the producer registers.</p></li>
+<li><p>Call <code class="docutils literal notranslate"><span class="pre">removeTask</span></code> for a reserved producer that will never start. The
+manager remembers the abort for late readers until the ID is reused or
+the manager is destroyed.</p></li>
+</ul>
+</section>
 </section>
 <section id="join-bridges-and-barriers">
 <h2>Join Bridges and Barriers<a class="headerlink" href="#join-bridges-and-barriers" title="Link to this heading">¶</a></h2>
@@ -276,7 +304,10 @@ operators.</p>
     <ul>
 <li><a class="reference internal" href="#">What’s in the Task?</a><ul>
 <li><a class="reference internal" href="#pipelines-and-drivers">Pipelines and Drivers</a></li>
-<li><a class="reference internal" href="#splits">Splits</a></li>
+<li><a class="reference internal" href="#splits">Splits</a><ul>
+<li><a class="reference internal" href="#starting-producers-for-fixed-point-inputs">Starting producers for fixed-point inputs</a></li>
+</ul>
+</li>
 <li><a class="reference internal" href="#join-bridges-and-barriers">Join Bridges and Barriers</a></li>
 <li><a class="reference internal" href="#exchange-clients">Exchange Clients</a></li>
 <li><a class="reference internal" href="#local-exchange-queues">Local Exchange Queues</a></li>
