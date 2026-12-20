@@ -28,6 +28,7 @@
 #include <limits>
 #include <mutex>
 
+#include "velox/common/base/BitUtil.h"
 #include "velox/core/PlanFragment.h"
 #include "velox/core/QueryCtx.h"
 #include "velox/exec/Driver.h"
@@ -61,20 +62,57 @@ RowVectorPtr copyRowVector(
   return target;
 }
 
-// Adds a leaf named 'name' to the pool of 'task', for memory that drivers of
-// the loop's sub-tasks allocate.  When the task's pool has a reclaimer, so does
-// the leaf: one that suspends the allocating driver while it waits for memory
-// arbitration, as Task does for its exchange client pools.  A reclaim of the
-// query waits for the drivers of each task it reclaims to pause, which a driver
-// that is not suspended never does.
+// Adds a leaf named 'name' to 'parent', a pool of the loop's task, for memory
+// that drivers of the loop's sub-tasks allocate.  When 'parent' has a
+// reclaimer, so does the leaf: one that suspends the allocating driver while it
+// waits for memory arbitration, as Task does for its exchange client pools.  A
+// reclaim of the query waits for the drivers of each task it reclaims to pause,
+// which a driver that is not suspended never does.
+//
+// With 'avoidSizeClassRounding', the leaf rounds the size of each allocation
+// up to a word instead of to one of the pool's size classes.  The loop keeps
+// the batches it captures in the state's pools, unchanged, until the iteration
+// or the loop ends, so rounding a buffer up to a size class would hold the
+// difference all that time.  The word keeps a buffer's capacity aligned for
+// the guard that debug builds write after it.
 std::shared_ptr<memory::MemoryPool> addSubTaskLeafPool(
-    exec::Task& task,
-    const std::string& name) {
-  auto* pool = task.pool();
-  return pool->addLeafChild(
+    memory::MemoryPool& parent,
+    const std::string& name,
+    bool avoidSizeClassRounding) {
+  auto leaf = parent.addLeafChild(
       name,
       /*threadSafe=*/true,
+      parent.reclaimer() != nullptr ? exec::MemoryReclaimer::create()
+                                    : nullptr);
+  if (avoidSizeClassRounding) {
+    leaf->setPreferredSize(
+        [](size_t size) { return bits::roundUp(size, sizeof(uint64_t)); });
+  }
+  return leaf;
+}
+
+// Creates the pools of the loop's state under the pool of 'task' (see
+// PersistentState::Pools): one leaf shared by all entries or, to write back
+// without a second copy, a leaf for initial values and two for written ones.
+std::shared_ptr<PersistentState> makeState(
+    exec::Task& task,
+    bool writeBackWithoutCopy) {
+  auto* pool = task.pool();
+  if (!writeBackWithoutCopy) {
+    return std::make_shared<PersistentState>(addSubTaskLeafPool(
+        *pool, "fixedpoint.state", /*avoidSizeClassRounding=*/false));
+  }
+  auto state = pool->addAggregateChild(
+      "fixedpoint.state",
       pool->reclaimer() != nullptr ? exec::MemoryReclaimer::create() : nullptr);
+  auto addLeaf = [&](const std::string& name) {
+    return addSubTaskLeafPool(*state, name, /*avoidSizeClassRounding=*/true);
+  };
+  return std::make_shared<PersistentState>(PersistentState::Pools{
+      .state = state,
+      .initial = addLeaf("fixedpoint.state.initial"),
+      .written = {addLeaf("fixedpoint.state.0"), addLeaf("fixedpoint.state.1")},
+  });
 }
 
 uint64_t countRows(const std::vector<RowVectorPtr>& batches) {
@@ -570,8 +608,7 @@ folly::coro::Task<void> FixedPointLoop::initialize() {
   // worker 0, and every worker receives its verdict.  Any other criterion runs
   // on every worker and must read the same value on each: state the body's
   // shuffle keeps identical, e.g. replicated.
-  state_ = std::make_shared<PersistentState>(
-      addSubTaskLeafPool(*owner_, "fixedpoint.state"));
+  state_ = makeState(*owner_, options_.writeBackWithoutCopy);
   // Each sub-task receives the state and its pool when it is created -- no
   // global or QueryCtx registry.
 
@@ -621,7 +658,7 @@ folly::coro::Task<void> FixedPointLoop::initializeState() {
       auto batches = co_await drainPlan(
           vector->initialPlan(),
           /*iteration=*/0,
-          state_->pool().get(),
+          state_->initialPool(),
           maxDrivers_);
       state_->setVector(vector->name(), batches);
       continue;
@@ -722,7 +759,7 @@ folly::coro::Task<void> FixedPointLoop::buildHashTable(
       numDrivers,
       [&]() -> exec::Consumer {
         auto part = createHashTable(
-            declaration, queryCtx.queryConfig(), state_->pool().get());
+            declaration, queryCtx.queryConfig(), state_->initialPool());
         auto* rawPart = part.get();
         {
           std::lock_guard<std::mutex> l(partsMutex);
@@ -1201,10 +1238,20 @@ folly::coro::Task<void> FixedPointLoop::runIteration(int32_t iteration) {
   phase_ = Phase::kIterating;
   // The last plan produces this iteration's rows; the framework writes them
   // back into the output state entry, appending or replacing per its
-  // declaration.  A scratch pool holds the captured rows until writeVector
-  // deep-copies them into the stable state pool.
-  auto scratchPool =
-      addSubTaskLeafPool(*owner_, fmt::format("fixedpoint.body.{}", iteration));
+  // declaration.  To write back without a second copy, the rows are captured
+  // in the pool the entry keeps its next value in, so writing them back
+  // neither copies them again nor reserves memory.  Otherwise a scratch pool
+  // holds them until writeVector deep-copies them into the state's pool.
+  std::shared_ptr<memory::MemoryPool> scratchPool;
+  if (!options_.writeBackWithoutCopy) {
+    scratchPool = addSubTaskLeafPool(
+        *owner_->pool(),
+        fmt::format("fixedpoint.body.{}", iteration),
+        /*avoidSizeClassRounding=*/false);
+  }
+  auto* capturePool = scratchPool != nullptr
+      ? scratchPool.get()
+      : state_->writePool(node_->outputStateEntry());
 
   // Every sub-task inherits this task's execution mode (the constructor already
   // rejected a serial fixed point with a shuffling body).  Parallel runs the
@@ -1215,13 +1262,13 @@ folly::coro::Task<void> FixedPointLoop::runIteration(int32_t iteration) {
     output = co_await runParallelStages(
         node_->body(),
         iteration,
-        scratchPool.get(),
+        capturePool,
         /*producesVerdict=*/false);
   } else {
     output = co_await drainPlan(
         node_->body().root().plan,
         iteration,
-        scratchPool.get(),
+        capturePool,
         /*maxDrivers=*/1);
   }
   // An empty delta is the terminal state of a semi-naive recursion, and it is
@@ -1286,7 +1333,9 @@ folly::coro::Task<bool> FixedPointLoop::converged() {
   }
 
   auto convergencePool = addSubTaskLeafPool(
-      *owner_, fmt::format("fixedpoint.convergence.{}", iterations_.load()));
+      *owner_->pool(),
+      fmt::format("fixedpoint.convergence.{}", iterations_.load()),
+      /*avoidSizeClassRounding=*/false);
 
   // The stages run over the state the iteration just committed, joined by
   // shuffle exactly as the body's are -- which is what lets a criterion reduce

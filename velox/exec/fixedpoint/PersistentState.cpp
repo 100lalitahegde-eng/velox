@@ -15,9 +15,60 @@
  */
 #include "velox/exec/fixedpoint/PersistentState.h"
 
+#include <array>
+
 #include "velox/exec/Task.h"
 
 namespace facebook::velox::exec {
+
+PersistentState::PersistentState(std::shared_ptr<memory::MemoryPool> pool)
+    : PersistentState(
+          Pools{
+              .state = pool,
+              .initial = pool,
+              .written = {pool, pool},
+          }) {}
+
+PersistentState::PersistentState(Pools pools)
+    : pools_{std::make_shared<const Pools>(std::move(pools))},
+      pool_{pools_, pools_->state.get()} {
+  const auto* state = pools_->state.get();
+  VELOX_CHECK_NOT_NULL(state);
+  const std::array<const memory::MemoryPool*, 3> allocationPools{
+      pools_->initial.get(),
+      pools_->written[0].get(),
+      pools_->written[1].get(),
+  };
+  for (const auto* pool : allocationPools) {
+    VELOX_CHECK_NOT_NULL(pool);
+    VELOX_CHECK(
+        pool->isLeaf(),
+        "A state's allocation pool must be a leaf pool: {}",
+        pool->name());
+    if (state->isLeaf()) {
+      VELOX_CHECK(
+          pool == state,
+          "A state whose pool is a leaf must keep every entry in it: {}",
+          pool->name());
+    } else {
+      VELOX_CHECK(
+          pool->parent() == state,
+          "A state's allocation pool must be a child of its aggregate pool: {}",
+          pool->name());
+    }
+  }
+  if (!state->isLeaf()) {
+    const auto& written = pools_->written;
+    VELOX_CHECK(
+        pools_->initial != written[0],
+        "A state's initial pool must differ from its written pools");
+    VELOX_CHECK(
+        pools_->initial != written[1],
+        "A state's initial pool must differ from its written pools");
+    VELOX_CHECK(
+        written[0] != written[1], "A state's written pools must differ");
+  }
+}
 
 // static
 std::shared_ptr<PersistentState> PersistentState::ofSubTask(const Task& task) {
@@ -89,10 +140,29 @@ RowTypePtr PersistentState::vectorSchema(std::string_view name) const {
   });
 }
 
+memory::MemoryPool* PersistentState::nextPool(const VectorEntry& entry) const {
+  if (entry.append) {
+    return pools_->initial.get();
+  }
+  return entry.pool == pools_->written[0].get() ? pools_->written[1].get()
+                                                : pools_->written[0].get();
+}
+
+memory::MemoryPool* PersistentState::writePool(std::string_view name) const {
+  return vectors_.withRLock([&](const auto& map) {
+    const auto it = map.find(name);
+    VELOX_CHECK(
+        it != map.end(),
+        "The fixed point declares no vector state entry: {}",
+        name);
+    return nextPool(it->second);
+  });
+}
+
 void PersistentState::setVector(
     std::string_view name,
     const std::vector<RowVectorPtr>& batches) {
-  auto copies = copyBatches(batches, pool_.get());
+  auto copies = copyBatches(batches, pools_->initial.get());
   vectors_.withWLock([&](auto& map) {
     auto& entry = map[std::string{name}];
     // Seed the frontier too, so an append entry's first in-loop read returns
@@ -101,17 +171,22 @@ void PersistentState::setVector(
       entry.frontier = copies;
     }
     entry.batches = std::move(copies);
+    entry.pool = pools_->initial.get();
   });
 }
 
 void PersistentState::writeVector(
     std::string_view name,
     const std::vector<RowVectorPtr>& batches) {
-  auto copies = copyBatches(batches, pool_.get());
+  // Only the loop writes, so the entry's pool does not change before the
+  // write below.
+  auto* pool = writePool(name);
+  auto copies = copyBatches(batches, pool);
   vectors_.withWLock([&](auto& map) {
     auto& entry = map[std::string{name}];
     if (!entry.append) {
       entry.batches = std::move(copies);
+      entry.pool = pool;
       return;
     }
     // The new rows become the frontier (the delta the next in-loop read

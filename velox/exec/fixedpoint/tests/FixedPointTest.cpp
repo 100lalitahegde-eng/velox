@@ -297,8 +297,15 @@ class MaterializedExchanges {
   folly::Synchronized<folly::F14FastMap<std::string, Owned>> exchanges_;
 };
 
+// How a test runs its fixed points: every test runs with each combination.
+struct FixedPointTestParam {
+  Shuffle shuffle;
+  // FixedPointOptions::writeBackWithoutCopy.
+  bool writeBackWithoutCopy;
+};
+
 class FixedPointTest : public exec::test::HiveConnectorTestBase,
-                       public testing::WithParamInterface<Shuffle> {
+                       public testing::WithParamInterface<FixedPointTestParam> {
  protected:
   void SetUp() override {
     HiveConnectorTestBase::SetUp();
@@ -340,11 +347,11 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
   }
 
   bool isStreamingShuffle() const {
-    return GetParam() == Shuffle::kStreaming;
+    return GetParam().shuffle == Shuffle::kStreaming;
   }
 
   bool isMaterializedShuffle() const {
-    return GetParam() == Shuffle::kMaterialized;
+    return GetParam().shuffle == Shuffle::kMaterialized;
   }
 
   // Returns the output transport options of a task that runs 'plan': an
@@ -430,6 +437,7 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
       const LocalFixedPoint::LoopWorkers& loopWorkers,
       std::function<std::string(int32_t worker)> workerTaskId) {
     auto options = LocalFixedPoint::options(loopWorkers, workerTaskId);
+    options.writeBackWithoutCopy = GetParam().writeBackWithoutCopy;
     if (isStreamingShuffle()) {
       return options;
     }
@@ -1367,9 +1375,25 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
 INSTANTIATE_TEST_SUITE_P(
     FixedPointTest,
     FixedPointTest,
-    testing::Values(Shuffle::kStreaming, Shuffle::kMaterialized),
-    [](const testing::TestParamInfo<Shuffle>& info) {
-      return info.param == Shuffle::kStreaming ? "streaming" : "materialized";
+    testing::Values(
+        FixedPointTestParam{
+            Shuffle::kStreaming,
+            /*writeBackWithoutCopy=*/false},
+        FixedPointTestParam{
+            Shuffle::kMaterialized,
+            /*writeBackWithoutCopy=*/false},
+        FixedPointTestParam{
+            Shuffle::kStreaming,
+            /*writeBackWithoutCopy=*/true},
+        FixedPointTestParam{
+            Shuffle::kMaterialized,
+            /*writeBackWithoutCopy=*/true}),
+    [](const testing::TestParamInfo<FixedPointTestParam>& info) {
+      return fmt::format(
+          "{}{}",
+          info.param.shuffle == Shuffle::kStreaming ? "streaming"
+                                                    : "materialized",
+          info.param.writeBackWithoutCopy ? "_writeBackWithoutCopy" : "");
     });
 
 // Transitive reachability over an acyclic graph, modeled as a recursive CTE:
@@ -5390,11 +5414,12 @@ DEBUG_ONLY_TEST_P(FixedPointTest, stateOutlivesSubTask) {
 }
 
 // Drivers of the sub-tasks allocate from pools of the loop's task: the state's
-// pool and each step's scratch pool.  Under a query pool with a reclaimer, a
-// driver that waits for memory arbitration on one of them is suspended, so a
-// reclaim of the query, which waits for the drivers of each task to pause, does
-// not wait for it.  Each sub-task's StateSource enters arbitration on every
-// pool of the loop's task that exists while it reads.
+// pools, each convergence step's pool and, unless the loop writes back without
+// a second copy, each step's scratch pool.  Under a query pool with a
+// reclaimer, a driver that waits for memory arbitration on one of them is
+// suspended, so a reclaim of the query, which waits for the drivers of each
+// task to pause, does not wait for it.  Each sub-task's StateSource enters
+// arbitration on every pool of the loop's task that exists while it reads.
 DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
   auto queryCtx =
       core::QueryCtx::Builder()
@@ -5404,9 +5429,18 @@ DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
                   "", memory::kMaxMemory, exec::MemoryReclaimer::create()))
           .build();
 
-  // The pools entered, by name without the step: "fixedpoint.body.0" is
-  // "fixedpoint.body".
+  // The pools entered, a step's pool by name without its step:
+  // "fixedpoint.body.0" is "fixedpoint.body".
   folly::Synchronized<std::set<std::string>> loopPools;
+  auto withoutStep = [](const std::string& name) {
+    for (const std::string_view stepPrefix :
+         {"fixedpoint.body.", "fixedpoint.convergence."}) {
+      if (name.starts_with(stepPrefix)) {
+        return std::string{stepPrefix.substr(0, stepPrefix.size() - 1)};
+      }
+    }
+    return name;
+  };
   SCOPED_TESTVALUE_SET(
       "facebook::velox::exec::Driver::runInternal::getOutput",
       std::function<void(Operator*)>([&](Operator* op) {
@@ -5419,15 +5453,23 @@ DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
         const auto& driverState =
             driverThreadContext()->driverCtx()->driver->state();
         constexpr std::string_view kPrefix{"fixedpoint."};
+        // Enters arbitration on 'pool', then on each pool under it.
+        std::function<bool(memory::MemoryPool*)> enter =
+            [&](memory::MemoryPool* pool) {
+              const auto& name = pool->name();
+              {
+                memory::MemoryPoolArbitrationSection arbitration(pool);
+                EXPECT_TRUE(driverState.suspended()) << name;
+              }
+              loopPools.wlock()->insert(withoutStep(name));
+              pool->visitChildren(enter);
+              return true;
+            };
         task->queryCtx()->pool()->visitChildren(
             [&](memory::MemoryPool* taskPool) {
               taskPool->visitChildren([&](memory::MemoryPool* pool) {
-                const auto& name = pool->name();
-                if (name.starts_with(kPrefix)) {
-                  memory::MemoryPoolArbitrationSection arbitration(pool);
-                  EXPECT_TRUE(driverState.suspended()) << name;
-                  loopPools.wlock()->insert(
-                      name.substr(0, name.find('.', kPrefix.size())));
+                if (pool->name().starts_with(kPrefix)) {
+                  enter(pool);
                 }
                 return true;
               });
@@ -5439,10 +5481,549 @@ DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
       .queryCtx(queryCtx)
       .fixedPointOptions(&localOptions())
       .assertResults(makeKeyValueRow(0, 3));
+  if (GetParam().writeBackWithoutCopy) {
+    EXPECT_THAT(
+        *loopPools.rlock(),
+        testing::ElementsAre(
+            "fixedpoint.convergence",
+            "fixedpoint.state",
+            "fixedpoint.state.0",
+            "fixedpoint.state.1",
+            "fixedpoint.state.initial"));
+  } else {
+    EXPECT_THAT(
+        *loopPools.rlock(),
+        testing::ElementsAre(
+            "fixedpoint.body", "fixedpoint.convergence", "fixedpoint.state"));
+  }
+}
+
+// An iteration copies the rows of the body's root once, out of the sub-task
+// that produced them.  By default, writing them back copies them again, into
+// the state.  Writing back without a second copy, the loop copies them straight
+// into the pool the state keeps them in, so it holds two values of the state
+// rather than three: the pools the loop allocates from, all under its task's
+// pool, peak at about twice the state.  The state's buffers are rounded up to
+// a word, not to a size class.  A pool's peak is its peak reservation.
+TEST_P(FixedPointTest, writeBack) {
+  // The loop does not shuffle, so one transport covers it, and it compares both
+  // ways of writing back itself.
+  if (isMaterializedShuffle() || GetParam().writeBackWithoutCopy) {
+    return;
+  }
+  // About 30 MB of state, so that the steps of up to 8 MiB in which the pools
+  // reserve memory are small next to it.  An odd number of rows gives buffers
+  // whose sizes are not multiples of a word.
+  constexpr int32_t kNumBatches{16};
+  constexpr vector_size_t kBatchRows{9'999};
+  const auto schema = ROW({
+      {"key", BIGINT()},
+      {"value", BIGINT()},
+      {"rank", INTEGER()},
+      {"destinations", ARRAY(BIGINT())},
+      {"edge", ROW({{"weight", DOUBLE()}, {"name", VARCHAR()}})},
+  });
+  auto makeState = [&](int64_t value) {
+    std::vector<RowVectorPtr> batches;
+    for (int32_t batch = 0; batch < kNumBatches; ++batch) {
+      const int64_t firstKey{int64_t{batch} * kBatchRows};
+      batches.push_back(makeRowVector(
+          schema->names(),
+          {makeFlatVector<int64_t>(
+               kBatchRows, [&](auto row) { return firstKey + row; }),
+           makeFlatVector<int64_t>(
+               kBatchRows, [&](auto /*row*/) { return value; }),
+           makeFlatVector<int32_t>(
+               kBatchRows, [](auto row) { return row % 7; }, nullEvery(5)),
+           makeArrayVector<int64_t>(
+               kBatchRows,
+               [](auto row) { return row % 33; },
+               [&](auto index) { return firstKey + index; }),
+           makeRowVector(
+               {"weight", "name"},
+               {makeFlatVector<double>(
+                    kBatchRows, [](auto row) { return row * 0.5; }),
+                makeFlatVector<std::string>(kBatchRows, [&](auto row) {
+                  return fmt::format("vertex {:020}", firstKey + row);
+                })})}));
+    }
+    return batches;
+  };
+  auto builder = planBuilder();
+  const auto plan =
+      builder.newPlan()
+          .fixedPoint(
+              std::make_shared<VectorStateDeclaration>(
+                  "values",
+                  schema,
+                  builder.newPlan().values(makeState(0)).planNode()),
+              builder.newPlan()
+                  .stateSource("values", schema)
+                  .project(
+                      {"key",
+                       "value + 1 AS value",
+                       "rank",
+                       "destinations",
+                       "edge"}),
+              ConvergenceConfig::withMaxIterations(3),
+              /*outputStateEntry=*/"values")
+          .planNode();
+  const auto expected = makeState(3);
+
+  for (auto mode :
+       {exec::Task::ExecutionMode::kSerial,
+        exec::Task::ExecutionMode::kParallel}) {
+    SCOPED_TRACE(exec::Task::toName(mode));
+    // Runs the loop, writing back without a second copy or not, and checks
+    // its final state.
+    auto run = [&](bool writeBackWithoutCopy) {
+      SCOPED_TRACE(
+          fmt::format("writeBackWithoutCopy {}", writeBackWithoutCopy));
+      auto options = localOptions();
+      options.writeBackWithoutCopy = writeBackWithoutCopy;
+      auto task = makeTask(plan, mode, "write-back", &options);
+      runToEnd(*task);
+      const auto state = task->fixedPoint()->state()->getVector("values");
+      EXPECT_EQ(state.size(), expected.size());
+      for (size_t i = 0; i < std::min(state.size(), expected.size()); ++i) {
+        velox::test::assertEqualVectors(expected[i], state[i]);
+      }
+      return task;
+    };
+    const auto copyTask = run(/*writeBackWithoutCopy=*/false);
+    const auto task = run(/*writeBackWithoutCopy=*/true);
+
+    // Rounds 'bytes' up to a whole number of words.
+    auto roundUpToWord = [](uint64_t bytes) {
+      return (bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t) *
+          sizeof(uint64_t);
+    };
+    uint64_t stateBytes{0};
+    for (const auto& batch : task->fixedPoint()->state()->getVector("values")) {
+      stateBytes += batch->retainedSize();
+      const uint64_t numRows = batch->size();
+      EXPECT_EQ(
+          batch->childAt(0)->values()->capacity(), numRows * sizeof(int64_t));
+      const auto& rank = batch->childAt(2);
+      EXPECT_EQ(
+          rank->values()->capacity(), roundUpToWord(numRows * sizeof(int32_t)));
+      // One bit per row.
+      EXPECT_EQ(rank->nulls()->capacity(), roundUpToWord((numRows + 7) / 8));
+    }
+    EXPECT_LT(task->pool()->peakBytes(), stateBytes * 5 / 2)
+        << "state bytes: " << stateBytes;
+    EXPECT_LT(task->pool()->peakBytes(), copyTask->pool()->peakBytes() * 3 / 4);
+    // The state's pool counts both values while the new one is written.
+    EXPECT_GE(task->fixedPoint()->state()->pool()->peakBytes(), 2 * stateBytes);
+  }
+}
+
+// The persistent state of a loop on its own: the pools it keeps its entries
+// in, and when writing an entry copies it.
+class PersistentStateTest : public testing::Test,
+                            public velox::test::VectorTestBase {
+ protected:
+  static void SetUpTestCase() {
+    memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
+  }
+
+  // The pools of a state under 'parent', in the layout a fixed point uses to
+  // write back without a second copy, named as it names them.
+  static PersistentState::Pools makePools(memory::MemoryPool& parent) {
+    auto state = parent.addAggregateChild("fixedpoint.state");
+    return {
+        .state = state,
+        .initial = state->addLeafChild("fixedpoint.state.initial"),
+        .written =
+            {state->addLeafChild("fixedpoint.state.0"),
+             state->addLeafChild("fixedpoint.state.1")},
+    };
+  }
+
+  // 1,000 rows with every kind of buffer a batch holds: nulls, fixed-width
+  // values, strings too long to inline, and the offsets and sizes of an ARRAY,
+  // also inside a ROW.  'maker' allocates them.
+  static RowVectorPtr makeRows(velox::test::VectorMaker& maker) {
+    constexpr vector_size_t kNumRows{1'000};
+    std::vector<std::string> names;
+    names.reserve(kNumRows);
+    for (vector_size_t row = 0; row < kNumRows; ++row) {
+      names.push_back(fmt::format("vertex number {:010}", row));
+    }
+    return maker.rowVector(
+        {"key", "name", "destinations", "edge"},
+        {maker.flatVector<int64_t>(
+             kNumRows,
+             [](auto row) { return row; },
+             velox::test::VectorMaker::nullEvery(7)),
+         maker.flatVector(names),
+         maker.arrayVector<int64_t>(
+             kNumRows,
+             [](auto row) { return row % 5; },
+             [](auto index) { return index * 3; }),
+         maker.rowVector(
+             {"weight", "tags"},
+             {maker.flatVector<double>(
+                  kNumRows, [](auto row) { return row * 0.5; }),
+              maker.arrayVector<int32_t>(
+                  kNumRows,
+                  [](auto row) { return row % 3; },
+                  [](auto index) { return index; })})});
+  }
+
+  // The name of vertex 'row', too long to inline in a StringView.
+  static std::string vertexName(vector_size_t row) {
+    return fmt::format("vertex number {:010}", row);
+  }
+
+  // 'numRows' rows of a VARCHAR column "name", allocated by 'maker'.
+  static RowVectorPtr makeNames(
+      velox::test::VectorMaker& maker,
+      vector_size_t numRows) {
+    return maker.rowVector(
+        {"name"}, {maker.flatVector<std::string>(numRows, vertexName)});
+  }
+
+  // The pool the tests create their states under.
+  const std::shared_ptr<memory::MemoryPool> parent_{
+      rootPool_->addAggregateChild("loop")};
+
+  // Where the batches the tests write from outside the state come from.
+  const std::shared_ptr<memory::MemoryPool> sourcePool_{
+      rootPool_->addLeafChild("source")};
+
+  // Makes batches in 'sourcePool_'.
+  velox::test::VectorMaker sourceMaker_{sourcePool_.get()};
+};
+
+// A value allocated in its entry's write pool is kept as is.  A replace entry's
+// values alternate between the two written pools; an append entry's all go in
+// the initial pool.
+TEST_F(PersistentStateTest, writePool) {
+  const auto pools = makePools(*parent_);
+  PersistentState state{pools};
+  const auto rowType = asRowType(makeRows(vectorMaker_)->type());
+  state.declareVector("rows", rowType, /*append=*/false);
+  state.declareVector("deltas", rowType, /*append=*/true);
+  state.setVector("rows", {});
+  state.setVector("deltas", {});
+
+  std::vector<memory::MemoryPool*> writePools;
+  for (int32_t write = 0; write < 3; ++write) {
+    SCOPED_TRACE(fmt::format("Write {}", write));
+    auto* pool = state.writePool("rows");
+    writePools.push_back(pool);
+    velox::test::VectorMaker maker{pool};
+    const auto value = makeRows(maker);
+    const auto writePoolBytes = pool->usedBytes();
+    state.writeVector("rows", {value});
+
+    EXPECT_THAT(state.getVector("rows"), testing::ElementsAre(value));
+    EXPECT_EQ(pool->usedBytes(), writePoolBytes);
+    velox::test::assertEqualVectors(makeRows(vectorMaker_), value);
+  }
   EXPECT_THAT(
-      *loopPools.rlock(),
+      writePools,
       testing::ElementsAre(
-          "fixedpoint.body", "fixedpoint.convergence", "fixedpoint.state"));
+          pools.written[0].get(),
+          pools.written[1].get(),
+          pools.written[0].get()));
+  EXPECT_EQ(state.writePool("deltas"), pools.initial.get());
+}
+
+// Writing a value allocated in its write pool reserves no memory, not even for
+// a moment, so it cannot fail near the query's memory limit.
+TEST_F(PersistentStateTest, noReservation) {
+  auto capped = memory::memoryManager()->addRootPool("capped", 24 << 20);
+  PersistentState state{makePools(*capped)};
+  state.declareVector("rows", ROW("key", BIGINT()), /*append=*/false);
+
+  velox::test::VectorMaker maker{state.writePool("rows")};
+  const auto value = maker.rowVector(
+      {"key"},
+      {maker.flatVector<int64_t>(2'000'000, [](auto row) { return row; })});
+  const auto reservedBytes = capped->reservedBytes();
+  const auto peakBytes = capped->peakBytes();
+  state.writeVector("rows", {value});
+  EXPECT_EQ(capped->reservedBytes(), reservedBytes);
+  EXPECT_EQ(capped->peakBytes(), peakBytes);
+  EXPECT_THAT(state.getVector("rows"), testing::ElementsAre(value));
+}
+
+// An append entry keeps every value in the initial pool: a write appends it to
+// the accumulation and makes it the frontier that the next in-loop read sees.
+// An empty write leaves an empty frontier and the accumulation as it was.
+TEST_F(PersistentStateTest, appendEntry) {
+  const auto pools = makePools(*parent_);
+  PersistentState state{pools};
+  state.declareVector("deltas", ROW("key", BIGINT()), /*append=*/true);
+  state.setVector(
+      "deltas", {makeRowVector({"key"}, {makeFlatVector<int64_t>({1})})});
+
+  ASSERT_EQ(state.writePool("deltas"), pools.initial.get());
+  velox::test::VectorMaker maker{state.writePool("deltas")};
+  const auto delta = maker.rowVector({"key"}, {maker.flatVector<int64_t>({2})});
+  state.writeVector("deltas", {delta});
+
+  EXPECT_THAT(state.readVector("deltas"), testing::ElementsAre(delta));
+  const auto accumulation = state.getVector("deltas");
+  ASSERT_EQ(accumulation.size(), 2);
+  velox::test::assertEqualVectors(
+      makeRowVector({"key"}, {makeFlatVector<int64_t>({1})}), accumulation[0]);
+  EXPECT_EQ(accumulation[1], delta);
+  EXPECT_EQ(state.writePool("deltas"), pools.initial.get());
+
+  state.writeVector("deltas", {});
+  EXPECT_THAT(state.readVector("deltas"), testing::IsEmpty());
+  EXPECT_THAT(
+      state.getVector("deltas"), testing::ElementsAreArray(accumulation));
+}
+
+// While the next value is captured, the state's pool holds both values: the
+// one the iteration reads and the one it writes.
+TEST_F(PersistentStateTest, peakBytes) {
+  PersistentState state{makePools(*parent_)};
+  state.declareVector("rows", ROW("key", BIGINT()), /*append=*/false);
+  auto writeValue = [&](vector_size_t numRows) {
+    velox::test::VectorMaker maker{state.writePool("rows")};
+    return maker.rowVector(
+        {"key"},
+        {maker.flatVector<int64_t>(numRows, [](auto row) { return row; })});
+  };
+  auto first = writeValue(100'000);
+  state.writeVector("rows", {first});
+  const auto firstBytes = first->retainedSize();
+  first.reset();
+
+  auto second = writeValue(200'000);
+  const auto bothBytes = firstBytes + second->retainedSize();
+  EXPECT_GE(state.pool()->usedBytes(), bothBytes);
+  state.writeVector("rows", {second});
+  EXPECT_LT(state.pool()->usedBytes(), bothBytes);
+  EXPECT_GE(state.pool()->peakBytes(), bothBytes);
+}
+
+// A holder of the state's pool, as each sub-task is, keeps the vectors it took
+// from the state valid after the state is destroyed, from each of its pools.
+TEST_F(PersistentStateTest, poolLifetime) {
+  auto state = std::make_shared<PersistentState>(makePools(*parent_));
+  state->declareVector("rows", ROW("name", VARCHAR()), /*append=*/false);
+  std::vector<RowVectorPtr> values;
+  {
+    velox::test::VectorMaker maker{state->initialPool()};
+    state->setVector("rows", {makeNames(maker, 1'000)});
+    values.push_back(state->getVector("rows").at(0));
+  }
+  for (int32_t write = 0; write < 2; ++write) {
+    velox::test::VectorMaker maker{state->writePool("rows")};
+    state->writeVector("rows", {makeNames(maker, 1'000)});
+    values.push_back(state->getVector("rows").at(0));
+  }
+  std::vector<std::string> valuePools;
+  valuePools.reserve(values.size());
+  for (const auto& value : values) {
+    valuePools.push_back(value->pool()->name());
+  }
+  EXPECT_THAT(
+      valuePools,
+      testing::ElementsAre(
+          "fixedpoint.state.initial",
+          "fixedpoint.state.0",
+          "fixedpoint.state.1"));
+
+  auto pool = state->pool();
+  state.reset();
+  const auto expected = makeNames(vectorMaker_, 1'000);
+  for (const auto& value : values) {
+    velox::test::assertEqualVectors(expected, value);
+  }
+  EXPECT_GT(pool->usedBytes(), 0);
+  values.clear();
+  EXPECT_EQ(pool->usedBytes(), 0);
+}
+
+// A replace entry's next value, copied from its current value, shares none of
+// its string buffers, so replacing the value frees all of them and leaves the
+// next value intact.
+TEST_F(PersistentStateTest, stringBuffers) {
+  PersistentState state{makePools(*parent_)};
+  state.declareVector("rows", ROW("name", VARCHAR()), /*append=*/false);
+  {
+    velox::test::VectorMaker maker{state.writePool("rows")};
+    state.writeVector("rows", {makeNames(maker, 1'000)});
+  }
+
+  auto current = state.getVector("rows");
+  ASSERT_EQ(current.size(), 1);
+  const auto next =
+      BaseVector::copy<RowVector>(*current[0], state.writePool("rows"));
+  state.writeVector("rows", {next});
+
+  for (const auto& buffer :
+       current[0]->childAt(0)->asFlatVector<StringView>()->stringBuffers()) {
+    EXPECT_TRUE(buffer->unique());
+  }
+  current.clear();
+  velox::test::assertEqualVectors(makeNames(vectorMaker_, 1'000), next);
+}
+
+// A value allocated elsewhere is copied into the entry's write pool, so it
+// stays valid after its own pool is destroyed.
+TEST_F(PersistentStateTest, copy) {
+  PersistentState state{makePools(*parent_)};
+  state.declareVector(
+      "rows", asRowType(makeRows(vectorMaker_)->type()), /*append=*/false);
+  auto* writePool = state.writePool("rows");
+  {
+    auto pool = rootPool_->addLeafChild("elsewhere");
+    velox::test::VectorMaker maker{pool.get()};
+    state.writeVector("rows", {makeRows(maker)});
+  }
+
+  const auto stored = state.getVector("rows");
+  ASSERT_EQ(stored.size(), 1);
+  EXPECT_EQ(stored[0]->pool(), writePool);
+  velox::test::assertEqualVectors(makeRows(vectorMaker_), stored[0]);
+}
+
+// A state whose pool is one leaf keeps every entry there: a value allocated
+// elsewhere is copied into it.
+TEST_F(PersistentStateTest, onePool) {
+  const auto pool = parent_->addLeafChild("fixedpoint.state");
+  PersistentState state{pool};
+  const auto value = makeRows(sourceMaker_);
+  state.declareVector("rows", asRowType(value->type()), /*append=*/false);
+  EXPECT_EQ(state.pool(), pool);
+  EXPECT_EQ(state.initialPool(), pool.get());
+  EXPECT_EQ(state.writePool("rows"), pool.get());
+  state.writeVector("rows", {value});
+
+  const auto stored = state.getVector("rows");
+  ASSERT_EQ(stored.size(), 1);
+  EXPECT_NE(stored[0].get(), value.get());
+  EXPECT_EQ(stored[0]->pool(), pool.get());
+  velox::test::assertEqualVectors(makeRows(vectorMaker_), stored[0]);
+}
+
+// A dictionary-wrapped column is copied into a flat one, which keeps only the
+// rows it shows, not its whole base, and stays valid after the base's pool is
+// destroyed.
+TEST_F(PersistentStateTest, dictionary) {
+  constexpr vector_size_t kNumRows{10};
+  PersistentState state{makePools(*parent_)};
+  state.declareVector("rows", ROW("name", VARCHAR()), /*append=*/false);
+  {
+    auto pool = rootPool_->addLeafChild("elsewhere");
+    velox::test::VectorMaker maker{pool.get()};
+    auto indices = velox::test::makeIndices(
+        kNumRows, [](auto row) { return row * 100; }, pool.get());
+    state.writeVector(
+        "rows",
+        {maker.rowVector(
+            {"name"},
+            {BaseVector::wrapInDictionary(
+                nullptr,
+                std::move(indices),
+                kNumRows,
+                maker.flatVector<std::string>(1'000, vertexName))})});
+  }
+
+  const auto stored = state.getVector("rows");
+  ASSERT_EQ(stored.size(), 1);
+  EXPECT_EQ(stored[0]->childAt(0)->encoding(), VectorEncoding::Simple::FLAT);
+  velox::test::assertEqualVectors(
+      makeRowVector(
+          {"name"},
+          {makeFlatVector<std::string>(
+              kNumRows, [](auto row) { return vertexName(row * 100); })}),
+      stored[0]);
+}
+
+// A write of only null or empty batches leaves the entry empty.
+TEST_F(PersistentStateTest, emptyWrite) {
+  PersistentState state{makePools(*parent_)};
+  state.declareVector("rows", ROW("key", BIGINT()), /*append=*/false);
+  const auto seed = makeRowVector({"key"}, {makeFlatVector<int64_t>({1})});
+  {
+    SCOPED_TRACE("No batches");
+    state.setVector("rows", {seed});
+    ASSERT_EQ(state.numRows("rows"), 1);
+    state.writeVector("rows", {});
+    EXPECT_THAT(state.getVector("rows"), testing::IsEmpty());
+  }
+  {
+    SCOPED_TRACE("Null and empty batches");
+    state.setVector("rows", {seed});
+    ASSERT_EQ(state.numRows("rows"), 1);
+    state.writeVector(
+        "rows",
+        {nullptr,
+         sourceMaker_.rowVector(
+             {"key"},
+             {sourceMaker_.flatVector<int64_t>(std::vector<int64_t>{})})});
+    EXPECT_THAT(state.getVector("rows"), testing::IsEmpty());
+    EXPECT_EQ(state.numRows("rows"), 0);
+  }
+}
+
+// Writing an entry that is not declared fails.
+TEST_F(PersistentStateTest, undeclaredEntry) {
+  PersistentState state{makePools(*parent_)};
+  VELOX_ASSERT_THROW(
+      state.writePool("rows"),
+      "The fixed point declares no vector state entry: rows");
+  VELOX_ASSERT_THROW(
+      state.writeVector("rows", {}),
+      "The fixed point declares no vector state entry: rows");
+}
+
+// A state's pools must have one of the layouts PersistentState::Pools
+// describes.
+TEST_F(PersistentStateTest, invalidPools) {
+  {
+    SCOPED_TRACE("An aggregate pool to allocate in");
+    auto pools = makePools(*parent_);
+    pools.initial = pools.state->addAggregateChild("nested");
+    VELOX_ASSERT_THROW(
+        PersistentState{pools},
+        "A state's allocation pool must be a leaf pool: nested");
+  }
+  {
+    SCOPED_TRACE("A pool outside the state's");
+    auto pools = makePools(*parent_);
+    pools.written[1] = parent_->addLeafChild("outside");
+    VELOX_ASSERT_THROW(
+        PersistentState{pools},
+        "A state's allocation pool must be a child of its aggregate pool: "
+        "outside");
+  }
+  {
+    SCOPED_TRACE("One pool for both written values");
+    auto pools = makePools(*parent_);
+    pools.written[1] = pools.written[0];
+    VELOX_ASSERT_THROW(
+        PersistentState{pools}, "A state's written pools must differ");
+  }
+  {
+    SCOPED_TRACE("One pool for initial and written values");
+    auto pools = makePools(*parent_);
+    pools.initial = pools.written[0];
+    VELOX_ASSERT_THROW(
+        PersistentState{pools},
+        "A state's initial pool must differ from its written pools");
+  }
+  {
+    SCOPED_TRACE("A leaf state with another pool to allocate in");
+    auto state = parent_->addLeafChild("fixedpoint.state");
+    PersistentState::Pools pools{
+        .state = state,
+        .initial = state,
+        .written = {state, parent_->addLeafChild("other")},
+    };
+    VELOX_ASSERT_THROW(
+        PersistentState{pools},
+        "A state whose pool is a leaf must keep every entry in it: other");
+  }
 }
 
 // Aborting a task stops its loop, or abandons a loop that has not started, and
@@ -6179,11 +6760,10 @@ TEST_P(FixedPointTest, initialPlanSplitsComplete) {
           scanId));
 }
 
-// A fixed point nested inside another one's body: the shape Hierarchical
-// Affinity clustering needs, where each outer level runs an inner clustering
-// loop to convergence.  A body plan's primary leaf must be a StateSource, so
-// the nested FixedPointNode sits on a non-primary branch -- here the build side
-// of the outer body's join.
+// A fixed point nested inside another one's body, where each outer iteration
+// runs an inner loop to convergence, as hierarchical clustering does.  A body
+// plan's primary leaf must be a StateSource, so the nested FixedPointNode sits
+// on a non-primary branch -- here the build side of the outer body's join.
 TEST_P(FixedPointTest, nestedFixedPoint) {
   expectBothModes(nestedCountingNode(), {{0, 6}});
 }

@@ -403,8 +403,9 @@ class FixedPointLoop {
   // by transport kind.  Guarded by splitsMutex_.
   folly::F14FastMap<std::string, ClosedClient> closedClients_;
 
-  // This worker's persistent state.  Its pool is a leaf of the owning task's
-  // pool, which every sub-task holds.
+  // This worker's persistent state, whose pools are under the owning task's
+  // pool.  Each sub-task holds the state's pool, so the state's buffers
+  // outlive the sub-task's operators.
   std::shared_ptr<PersistentState> state_;
 
   int64_t subTaskCounter_{0};

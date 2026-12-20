@@ -1243,6 +1243,16 @@ The node is a leaf of its plan tree. The task that runs it also runs the loop:
 it creates the sub-tasks for each iteration and waits for them. The node's
 StateSource operator waits for the loop to finish, then emits the output entry.
 
+Applications can set ``FixedPointOptions::writeBackWithoutCopy`` when they
+create the task, to reduce the memory used to write back each iteration's
+output. By default, the loop collects the output in a temporary pool and then
+copies it into the state. With the option, the loop collects the output
+directly in the state's pool, avoiding the second copy, and the state's pools
+do not round buffers up to a size class. An entry that replaces its contents
+keeps its current and next values in separate pools, so that replacing a value
+releases its string buffers. An entry that appends keeps all the rows written
+to it. The option is off by default and does not change the results.
+
 .. list-table::
   :widths: 10 30
   :align: left

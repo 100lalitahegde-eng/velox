@@ -247,6 +247,18 @@ struct FixedPointOptions {
   /// produce a single verdict row.  The default of 1 runs all of them
   /// single-driver.
   uint32_t iterationMaxDrivers{1};
+
+  /// Whether an iteration writes its output state entry back without a
+  /// second copy.  The loop always copies the rows of the body's root once,
+  /// out of the sub-task that produced them.  By default it copies them into
+  /// a scratch pool, and writing the entry back copies them again into the
+  /// state.  With this option it copies them straight into the pool the state
+  /// keeps the entry's next value in (see PersistentState::writePool()), and
+  /// the state's pools round allocations up to a word rather than to a size
+  /// class.  Writing back a replace entry then holds two values of it, the
+  /// one the body read and the one it wrote, instead of three.  The loop's
+  /// results are the same either way.
+  bool writeBackWithoutCopy{false};
 };
 
 } // namespace facebook::velox::exec
