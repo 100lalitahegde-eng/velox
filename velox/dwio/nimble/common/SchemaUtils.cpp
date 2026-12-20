@@ -770,9 +770,18 @@ void resolveVeloxSubfields(
 // When useFlatMap is true and the MAP column is projected without key
 // subscripts, fails because key names/order cannot be recovered from the
 // velox type alone.
+//
+// 'source' is the node of the source nimble schema that 'type' was converted
+// from, or null when the caller has only a velox type. With a source node,
+// every array and map takes the kind of its source node at any depth, in place
+// of useDictionaryArray, useSlidingWindowArray and useDeduplicatedMap. The
+// writer makes only top-level columns FlatMaps, so the caller still passes
+// useFlatMap. A FlatMap below the top level builds a plain Map, which the
+// stream walk rejects.
 std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
     SchemaBuilder& builder,
     const velox::Type& type,
+    const Type* source,
     const VeloxSelectedChildrenMap& selectedChildren,
     bool useDictionaryArray = false,
     bool useSlidingWindowArray = false,
@@ -805,6 +814,10 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
 
     case velox::TypeKind::ARRAY: {
       const auto& arrayType = type.asArray();
+      if (source != nullptr) {
+        useDictionaryArray = source->isArrayWithOffsets();
+        useSlidingWindowArray = source->isSlidingWindowArray();
+      }
 
       // TODO: Support complex elements once the ArrayWithOffsets and
       // SlidingWindowArray writers do. Both take only scalar elements.
@@ -818,19 +831,28 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
       if (useDictionaryArray) {
         auto nimbleType = builder.createArrayWithOffsetsTypeBuilder();
         nimbleType->setChildren(buildProjectedNimbleType(
-            builder, *arrayType.elementType(), selectedChildren));
+            builder,
+            *arrayType.elementType(),
+            source == nullptr ? nullptr
+                              : source->asArrayWithOffsets().elements().get(),
+            selectedChildren));
         return nimbleType;
       }
       if (useSlidingWindowArray) {
         auto nimbleType = builder.createSlidingWindowArrayTypeBuilder();
         nimbleType->setChildren(buildProjectedNimbleType(
-            builder, *arrayType.elementType(), selectedChildren));
+            builder,
+            *arrayType.elementType(),
+            source == nullptr ? nullptr
+                              : source->asSlidingWindowArray().elements().get(),
+            selectedChildren));
         return nimbleType;
       }
       auto nimbleType = builder.createArrayTypeBuilder();
       nimbleType->setChildren(buildProjectedNimbleType(
           builder,
           *arrayType.elementType(),
+          source == nullptr ? nullptr : source->asArray().elements().get(),
           selectedChildren,
           /*useDictionaryArray=*/false,
           /*useSlidingWindowArray=*/false,
@@ -841,6 +863,9 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
 
     case velox::TypeKind::MAP: {
       const auto& mapType = type.asMap();
+      if (source != nullptr) {
+        useDeduplicatedMap = source->isMapWithOffsets();
+      }
       if (hasSelectedChildren) {
         NIMBLE_CHECK(
             useFlatMap,
@@ -849,6 +874,14 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
             type.toString());
         auto keyScalarKind = toScalarKind(mapType.keyType()->kind());
         auto flatMap = builder.createFlatMapTypeBuilder(keyScalarKind);
+
+        // The writer gives every FlatMap at least one key, a dummy one when all
+        // maps are empty, and the values of all keys the same kinds. So every
+        // key, a missing one included, takes its kinds from the first key,
+        // which the velox value type comes from as well.
+        const auto* sourceValue =
+            source == nullptr ? nullptr : source->asFlatMap().childAt(0).get();
+
         // The names are sorted alphabetically.
         for (const auto& key : it->second) {
           flatMap->addChild(
@@ -856,6 +889,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
               buildProjectedNimbleType(
                   builder,
                   *mapType.valueType(),
+                  sourceValue,
                   selectedChildren,
                   useDictionaryArray,
                   useSlidingWindowArray,
@@ -873,10 +907,13 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
           "nimble-schema-based buildProjectedNimbleType overload instead.");
 
       if (useDeduplicatedMap) {
+        const auto* sourceMap =
+            source == nullptr ? nullptr : &source->asMapWithOffsets();
         auto nimbleType = builder.createMapWithOffsetsTypeBuilder();
         auto key = buildProjectedNimbleType(
             builder,
             *mapType.keyType(),
+            sourceMap == nullptr ? nullptr : sourceMap->keys().get(),
             selectedChildren,
             /*useDictionaryArray=*/false,
             /*useSlidingWindowArray=*/false,
@@ -885,6 +922,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
         auto value = buildProjectedNimbleType(
             builder,
             *mapType.valueType(),
+            sourceMap == nullptr ? nullptr : sourceMap->values().get(),
             selectedChildren,
             /*useDictionaryArray=*/false,
             /*useSlidingWindowArray=*/false,
@@ -894,10 +932,15 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
         return nimbleType;
       }
 
+      // A FlatMap or Hybrid FlatMap below the top level builds from the velox
+      // type alone, and the stream walk rejects it.
+      const auto* sourceMap =
+          source != nullptr && source->isMap() ? &source->asMap() : nullptr;
       auto nimbleType = builder.createMapTypeBuilder();
       auto key = buildProjectedNimbleType(
           builder,
           *mapType.keyType(),
+          sourceMap == nullptr ? nullptr : sourceMap->keys().get(),
           selectedChildren,
           /*useDictionaryArray=*/false,
           /*useSlidingWindowArray=*/false,
@@ -906,6 +949,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
       auto value = buildProjectedNimbleType(
           builder,
           *mapType.valueType(),
+          sourceMap == nullptr ? nullptr : sourceMap->values().get(),
           selectedChildren,
           /*useDictionaryArray=*/false,
           /*useSlidingWindowArray=*/false,
@@ -932,6 +976,8 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
               buildProjectedNimbleType(
                   builder,
                   *rowType.childAt(i),
+                  source == nullptr ? nullptr
+                                    : source->asRow().childAt(i).get(),
                   selectedChildren,
                   /*useDictionaryArray=*/false,
                   /*useSlidingWindowArray=*/false,
@@ -948,6 +994,7 @@ std::shared_ptr<TypeBuilder> buildProjectedNimbleType(
             buildProjectedNimbleType(
                 builder,
                 *rowType.childAt(i),
+                source == nullptr ? nullptr : source->asRow().childAt(i).get(),
                 selectedChildren,
                 /*useDictionaryArray=*/false,
                 /*useSlidingWindowArray=*/false,
@@ -1076,10 +1123,13 @@ std::shared_ptr<HybridFlatMapTypeBuilder> buildProjectedHybridFlatMapType(
   return result;
 }
 
-} // namespace
-
-std::shared_ptr<const Type> buildProjectedNimbleType(
+// Builds the projected nimble schema of 'type'. 'sourceRow' is the source
+// nimble schema that 'type' was converted from, whose nodes give every array
+// and map its kind. It is null when the caller has only 'type', and then
+// 'columnEncodings' gives the kinds of the top-level columns.
+std::shared_ptr<const Type> buildProjectedRoot(
     const velox::RowType& type,
+    const RowType* sourceRow,
     const std::vector<velox::common::Subfield>& projectedSubfields,
     const ColumnEncodings& columnEncodings,
     const ProjectedHybridFlatMaps& projectedHybridFlatMaps,
@@ -1123,13 +1173,18 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
         name);
     const bool useDeduplicatedMap =
         columnEncodings.deduplicatedMapColumns.contains(name);
-    const bool useFlatMap = columnEncodings.flatMapColumns.contains(name);
+    const auto* source =
+        sourceRow == nullptr ? nullptr : sourceRow->childAt(i).get();
+    const bool useFlatMap = source == nullptr
+        ? columnEncodings.flatMapColumns.contains(name)
+        : source->isFlatMap();
 
     root->addChild(
         name,
         buildProjectedNimbleType(
             builder,
             *type.childAt(i),
+            source,
             selectedChildren,
             useDictionaryArray,
             useSlidingWindowArray,
@@ -1138,6 +1193,23 @@ std::shared_ptr<const Type> buildProjectedNimbleType(
   }
 
   return SchemaReader::getSchema(builder.schemaNodes(), pool);
+}
+
+} // namespace
+
+std::shared_ptr<const Type> buildProjectedNimbleType(
+    const velox::RowType& type,
+    const std::vector<velox::common::Subfield>& projectedSubfields,
+    const ColumnEncodings& columnEncodings,
+    const ProjectedHybridFlatMaps& projectedHybridFlatMaps,
+    velox::memory::MemoryPool* pool) {
+  return buildProjectedRoot(
+      type,
+      /*sourceRow=*/nullptr,
+      projectedSubfields,
+      columnEncodings,
+      projectedHybridFlatMaps,
+      pool);
 }
 
 //
@@ -1685,90 +1757,6 @@ void projectHybridFlatMapStreamOffsets(
   }
 }
 
-// Returns true if 'column' holds an ArrayWithOffsets, SlidingWindowArray or
-// MapWithOffsets below the column itself or, in a FlatMap column, below its
-// values. The writer encodes every array or map of a listed column, but the
-// velox-source builder encodes only the column itself or a FlatMap value, so
-// it would rebuild the others as a plain Array or Map.
-bool holdsNestedEncodedType(const std::shared_ptr<const Type>& column) {
-  // Every FlatMap key has the value kinds of the first key.
-  const auto& root =
-      column->isFlatMap() ? column->asFlatMap().childAt(0) : column;
-  bool found{false};
-  SchemaReader::traverseSchema(
-      root,
-      [&](uint32_t level,
-          const Type& node,
-          const SchemaReader::NodeInfo& /*info*/) {
-        found |= level > 0 &&
-            (node.isArrayWithOffsets() || node.isSlidingWindowArray() ||
-             node.isMapWithOffsets());
-      });
-  return found;
-}
-
-// Classifies each projected top-level column of the source nimble Row by
-// `Kind` to build the encoding hints the velox-source
-// `buildProjectedNimbleType` overload requires: FlatMap → flatMapColumns,
-// ArrayWithOffsets → dictionaryArrayColumns, SlidingWindowArray →
-// slidingWindowArrayColumns, MapWithOffsets → deduplicatedMapColumns. Other
-// kinds produce no entry (plain encoding). A FlatMap whose values are
-// ArrayWithOffsets, SlidingWindowArray or MapWithOffsets also lands in
-// dictionaryArrayColumns, slidingWindowArrayColumns or deduplicatedMapColumns,
-// so that its projected keys keep the value kind of the source streams.
-// Columns outside the projection need no entry, since the velox-source builder
-// skips them. A projected column that holds any of these kinds anywhere else
-// fails, even when its projected subfields leave it out.
-// Internal helper of `buildProjectedNimbleType` (nimble-source overload).
-ColumnEncodings getColumnEncodings(
-    const RowType& nimbleType,
-    const std::set<size_t>& columnIndices) {
-  ColumnEncodings encodings;
-  for (const auto columnIndex : columnIndices) {
-    const auto& name = nimbleType.nameAt(columnIndex);
-    const auto& column = nimbleType.childAt(columnIndex);
-
-    // A Hybrid FlatMap copies its value types from the file, so it keeps every
-    // encoding.
-    if (!column->isHybridFlatMap() && holdsNestedEncodedType(column)) {
-      NIMBLE_NOT_IMPLEMENTED(
-          "Projection of a nested ArrayWithOffsets, SlidingWindowArray or "
-          "MapWithOffsets is not supported: {}",
-          name);
-    }
-    switch (column->kind()) {
-      case Kind::FlatMap: {
-        encodings.flatMapColumns.insert(std::string(name));
-        // The writer gives every FlatMap at least one key, a dummy one when all
-        // maps are empty, and the values of all keys the same kind, which the
-        // projections of missing keys follow as well.
-        const auto valueKind = column->asFlatMap().childAt(0)->kind();
-        if (valueKind == Kind::ArrayWithOffsets) {
-          encodings.dictionaryArrayColumns.insert(std::string(name));
-        } else if (valueKind == Kind::SlidingWindowArray) {
-          encodings.slidingWindowArrayColumns.insert(std::string(name));
-        } else if (valueKind == Kind::MapWithOffsets) {
-          encodings.deduplicatedMapColumns.insert(std::string(name));
-        }
-        break;
-      }
-      case Kind::ArrayWithOffsets:
-        encodings.dictionaryArrayColumns.insert(std::string(name));
-        break;
-      case Kind::SlidingWindowArray:
-        encodings.slidingWindowArrayColumns.insert(std::string(name));
-        break;
-      case Kind::MapWithOffsets:
-        encodings.deduplicatedMapColumns.insert(std::string(name));
-        break;
-      default:
-        // Plain encoding; no entry needed.
-        break;
-    }
-  }
-  return encodings;
-}
-
 } // namespace
 
 NimbleTypeProjection buildProjectedNimbleType(
@@ -1828,11 +1816,11 @@ NimbleTypeProjection buildProjectedNimbleType(
   // view cannot represent and reserve the exact descriptor count for later
   // siblings.
   auto veloxSource = convertToVeloxType(*type);
-  const auto encodings = getColumnEncodings(rootRow, selectedColumnIndices);
-  projection.nimbleType = buildProjectedNimbleType(
+  projection.nimbleType = buildProjectedRoot(
       veloxSource->asRow(),
+      &rootRow,
       projectedSubfields,
-      encodings,
+      /*columnEncodings=*/{},
       projectedHybridFlatMaps,
       pool);
 

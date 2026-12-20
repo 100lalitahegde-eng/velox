@@ -5682,6 +5682,134 @@ TEST_P(NimbleIndexProjectorTest, projectsSlidingWindowArrayRows) {
   expectVectorRows(result.values, expected);
 }
 
+TEST_P(NimbleIndexProjectorTest, projectsNestedEncodedTypes) {
+  // A column listed in dictionaryArrayColumns, slidingWindowArrayColumns or
+  // deduplicatedMapColumns encodes every array or map in it, here the fields
+  // of Row columns: tags as ArrayWithOffsets, events as SlidingWindowArray and
+  // scores as MapWithOffsets. Equal values repeat in the next row, and each
+  // events array slides the window of the row before.
+  auto batch = vectorMaker_->rowVector(
+      {"key", "sessions", "windows", "profiles"},
+      {
+          vectorMaker_->flatVector<int64_t>({0, 1, 2, 3, 4, 5, 6, 7}),
+          vectorMaker_->rowVector(
+              {"id", "tags"},
+              {
+                  vectorMaker_->flatVector<int64_t>(
+                      {10, 11, 12, 13, 14, 15, 16, 17}),
+                  vectorMaker_->arrayVector<int64_t>(
+                      {{1, 2}, {1, 2}, {3}, {3}, {}, {}, {4, 5, 6}, {4, 5, 6}}),
+              }),
+          vectorMaker_->rowVector(
+              {"events"},
+              {
+                  vectorMaker_->arrayVector<int64_t>(
+                      {{1, 2, 3},
+                       {2, 3, 4},
+                       {3, 4},
+                       {3, 4, 5, 6},
+                       {},
+                       {7},
+                       {7, 8},
+                       {8, 9}}),
+              }),
+          vectorMaker_->rowVector(
+              {"scores"},
+              {
+                  vectorMaker_->mapVector<int32_t, float>({
+                      {{1, 0.5f}},
+                      {{1, 0.5f}},
+                      {{2, 1.5f}, {3, 2.5f}},
+                      {{2, 1.5f}, {3, 2.5f}},
+                      {},
+                      {},
+                      {{4, 3.5f}},
+                      {{4, 3.5f}},
+                  }),
+              }),
+      });
+  WriterOptions options;
+  options.clusterIndexConfig = makeClusterIndexConfig({"key"});
+  options.clusterIndexKeyStreamLayout = GetParam().keyStreamLayout;
+  options.dictionaryArrayColumns = {"sessions"};
+  options.slidingWindowArrayColumns = {"windows"};
+  options.deduplicatedMapColumns = {"profiles"};
+  // Ends a stripe after every two-row batch.
+  options.flushPolicyFactory = [] {
+    return std::make_unique<LambdaFlushPolicy>(
+        /*shouldFlush=*/[](const StripeProgress&) { return true; });
+  };
+  std::vector<RowVectorPtr> batches;
+  for (vector_size_t row = 0; row < batch->size(); row += 2) {
+    batches.push_back(
+        std::dynamic_pointer_cast<RowVector>(batch->slice(row, 2)));
+  }
+  writeBatches(batches, std::move(options));
+
+  std::vector<Subfield> subfields;
+  subfields.emplace_back("sessions");
+  subfields.emplace_back("windows");
+  subfields.emplace_back("profiles");
+  auto projector = createProjector(subfields);
+  const auto& projectedRow = projector->projectedNimbleType()->asRow();
+  ASSERT_EQ(
+      projectedRow.childAt(0)->asRow().childAt(1)->kind(),
+      Kind::ArrayWithOffsets);
+  ASSERT_EQ(
+      projectedRow.childAt(1)->asRow().childAt(0)->kind(),
+      Kind::SlidingWindowArray);
+  ASSERT_EQ(
+      projectedRow.childAt(2)->asRow().childAt(0)->kind(),
+      Kind::MapWithOffsets);
+  const auto projected = vectorMaker_->rowVector(
+      {"sessions", "windows", "profiles"},
+      {batch->childAt(1), batch->childAt(2), batch->childAt(3)});
+  const auto keyType = ROW({"key"}, {BIGINT()});
+
+  {
+    // Key 1 is in the first stripe, and keys 3 to 5 span the next two.
+    const auto request = index::IndexLookup::LookupRequest::rangeScan({
+        makePointLookup(keyType, {"key"}, 1),
+        makeRangeLookup(keyType, {"key"}, 3, 6),
+    });
+    const auto result = projectRows(*projector, *request, {});
+
+    auto expected = BaseVector::create(projected->type(), 4, leafPool_.get());
+    expected->copy(
+        projected.get(), /*targetIndex=*/0, /*sourceIndex=*/1, /*count=*/1);
+    expected->copy(
+        projected.get(), /*targetIndex=*/1, /*sourceIndex=*/3, /*count=*/3);
+    expectVectorRows(result.values, expected);
+  }
+
+  {
+    // The stream slicer cannot slice these kinds, so each of the two stripes
+    // that keys 2 to 5 span goes out whole, and its header selects the rows.
+    const auto request = index::IndexLookup::LookupRequest::rangeScan(
+        {makeRangeLookup(keyType, {"key"}, 2, 6)});
+    NimbleIndexProjector::Options projectOptions;
+    projectOptions.maxOverfetchRowsRatio = 1.0;
+    const auto result = projector->projectStreams(*request, projectOptions);
+    ASSERT_EQ(result.responses.size(), 1);
+    const auto& slices = result.responses[0].slices;
+    ASSERT_EQ(slices.size(), 2);
+    std::vector<folly::IOBuf> owned;
+    std::vector<std::string_view> serializedBatches;
+    owned.reserve(slices.size());
+    for (const auto& slice : slices) {
+      EXPECT_TRUE(readEmbeddedTabletChunkHeader(slice).requiredBarrier);
+      owned.push_back(coalesceChunkSlice(slice));
+      serializedBatches.emplace_back(
+          reinterpret_cast<const char*>(owned.back().data()),
+          owned.back().length());
+    }
+
+    expectVectorRows(
+        deserializeProjectedBatches(*projector, serializedBatches),
+        projected->slice(2, 4));
+  }
+}
+
 TEST_P(NimbleIndexProjectorTest, projectedTabletNullBarrierFlag) {
   constexpr vector_size_t kRows = 6;
   auto nestedValueType = ROW({{"score", INTEGER()}});
