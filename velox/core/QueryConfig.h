@@ -517,15 +517,26 @@ class QueryConfig {
       false,
       "Flush PartitionedOutput rows eagerly without buffering.")
 
-  /// The maximum number of bytes to buffer in PartitionedOutput operator to
-  /// avoid creating tiny SerializedPages.
+  /// Lowers the minimum page target from 60 KiB to 16 KiB. At 16 KiB the
+  /// default 32 MiB budget covers up to 2'048 destinations per driver.
+  /// Smaller pages can reduce memory use at the cost of sending more pages.
+  VELOX_QUERY_CONFIG(
+      kPartitionedOutputSmallPages,
+      partitionedOutputSmallPages,
+      "partitioned_output_small_pages",
+      bool,
+      false,
+      "Allow PartitionedOutput page targets as small as 16 KiB instead of 60 KiB.")
+
+  /// Per-driver budget for sizing partially filled pages. The minimum page
+  /// target can make their combined size exceed this budget.
   VELOX_QUERY_CONFIG(
       kMaxPartitionedOutputBufferSize,
       maxPartitionedOutputBufferSize,
       "max_page_partitioning_buffer_size",
       uint64_t,
       32UL << 20,
-      "Maximum bytes to buffer in PartitionedOutput operator.")
+      "Per-driver byte budget for sizing PartitionedOutput pages.")
 
   /// The maximum size in bytes for the task's buffered output. Must be at
   /// least 1.

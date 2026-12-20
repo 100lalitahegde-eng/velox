@@ -15,6 +15,7 @@
  */
 
 #include "velox/exec/PartitionedOutput.h"
+#include <algorithm>
 #include "velox/exec/DefaultOutputBufferManager.h"
 #include "velox/exec/OperatorType.h"
 #include "velox/exec/OperatorUtils.h"
@@ -192,6 +193,22 @@ void Destination::updateStats(Operator* op) {
 
 } // namespace detail
 
+namespace {
+
+uint64_t pageTargetBytes(const core::QueryConfig& config, int numDestinations) {
+  constexpr uint64_t kSmallPageMinBytes = 16 << 10;
+  constexpr uint64_t kMaxPageBytes = 1 << 20;
+  const auto minBytes = config.partitionedOutputSmallPages()
+      ? kSmallPageMinBytes
+      : PartitionedOutput::kMinDestinationSize;
+  return std::clamp(
+      config.maxPartitionedOutputBufferSize() / numDestinations,
+      minBytes,
+      kMaxPageBytes);
+}
+
+} // namespace
+
 PartitionedOutput::PartitionedOutput(
     int32_t operatorId,
     DriverCtx* ctx,
@@ -222,12 +239,9 @@ PartitionedOutput::PartitionedOutput(
       // out of the partitioned output buffer manager such as in Prestissimo,
       // the http server holds the buffers while sending the data response.
       bufferReleaseFn_([task = operatorCtx_->task()]() {}),
-      maxBufferedBytes_(ctx->task->queryCtx()
-                            ->queryConfig()
-                            .maxPartitionedOutputBufferSize()),
+      pageTargetBytes_(pageTargetBytes(ctx->queryConfig(), numDestinations_)),
       eagerFlush_(
-          eagerFlush ||
-          ctx->task->queryCtx()->queryConfig().partitionedOutputEagerFlush()),
+          eagerFlush || ctx->queryConfig().partitionedOutputEagerFlush()),
       serde_(getNamedVectorSerde(planNode->serdeKind())),
       serdeOptions_(getVectorSerdeOptions(
           common::stringToCompressionKind(operatorCtx_->driverCtx()
@@ -434,19 +448,13 @@ RowVectorPtr PartitionedOutput::getOutput() {
   VELOX_CHECK_NOT_NULL(
       bufferManager, "DefaultOutputBufferManager was already destructed");
 
-  // Limit serialized pages to 1MB.
-  static const uint64_t kMaxPageSize = 1 << 20;
-  const uint64_t maxPageSize = std::max<uint64_t>(
-      kMinDestinationSize,
-      std::min<uint64_t>(kMaxPageSize, maxBufferedBytes_ / numDestinations_));
-
   bool workLeft;
   do {
     workLeft = false;
     for (auto& destination : destinations_) {
       bool atEnd = false;
       blockingReason_ = destination->advance(
-          maxPageSize,
+          pageTargetBytes_,
           rowSize_,
           output_,
           outputCompactRow_.get(),
