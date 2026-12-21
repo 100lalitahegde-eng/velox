@@ -120,8 +120,7 @@ register date-time functions with ``ignoreTimeZoneLabel`` set to true. The
 two settings apply the same semantic choice at different stages. The query
 configuration controls how deterministic functions render zoned timestamps.
 The registration argument makes ``at_timezone`` return ``TIMESTAMP`` for
-timestamp values. Functions that inspect the stored zone label, such as
-``timezone_hour`` and ``timezone_minute``, are exceptions.
+timestamp values.
 
 Use the false settings only to preserve existing behavior. Functions then
 render each value using its stored zone label, and ``at_timezone`` returns
@@ -587,11 +586,15 @@ arbitrary large timestamps.
 
 .. function:: timezone_hour(timestamp) -> bigint
 
-    Returns the hour of the time zone offset from ``timestamp``.
+    Returns the hour of the UTC offset of the zone ``timestamp`` is rendered
+    in: the session zone under session-zone semantics, the stored zone
+    otherwise.
 
 .. function:: timezone_minute(timestamp) -> bigint
 
-    Returns the minute of the time zone offset from ``timestamp``.
+    Returns the minute of the UTC offset of the zone ``timestamp`` is rendered
+    in: the session zone under session-zone semantics, the stored zone
+    otherwise.
 
 .. function:: week(x) -> bigint
 

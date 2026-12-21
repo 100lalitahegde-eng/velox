@@ -146,10 +146,8 @@ since epoch) for “America/Los_Angeles”.</p></td>
 <td><p>false</p></td>
 <td><p>Selects whether to ignore a TIMESTAMP WITH TIME ZONE value’s stored time zone label. If true, values render the
 UTC instant in the session time zone, so values that compare equal produce equal results. If false, each value
-renders using its stored time zone label. Covers field extraction (except <code class="docutils literal notranslate"><span class="pre">timezone_hour</span></code> and
-<code class="docutils literal notranslate"><span class="pre">timezone_minute</span></code>, which report
-the offset stored in the value), formatting, date arithmetic, and <code class="docutils literal notranslate"><span class="pre">CAST</span></code> to <code class="docutils literal notranslate"><span class="pre">VARCHAR</span></code>, <code class="docutils literal notranslate"><span class="pre">DATE</span></code>, <code class="docutils literal notranslate"><span class="pre">TIME</span></code>
-and <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code>. Of the interval operators only <code class="docutils literal notranslate"><span class="pre">INTERVAL</span> <span class="pre">YEAR</span> <span class="pre">TO</span> <span class="pre">MONTH</span></code> is affected; <code class="docutils literal notranslate"><span class="pre">INTERVAL</span> <span class="pre">DAY</span> <span class="pre">TO</span>
+renders using its stored time zone label. Covers field extraction, formatting, date arithmetic, and <code class="docutils literal notranslate"><span class="pre">CAST</span></code> to
+<code class="docutils literal notranslate"><span class="pre">VARCHAR</span></code>, <code class="docutils literal notranslate"><span class="pre">DATE</span></code>, <code class="docutils literal notranslate"><span class="pre">TIME</span></code> and <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code>. Of the interval operators only <code class="docutils literal notranslate"><span class="pre">INTERVAL</span> <span class="pre">YEAR</span> <span class="pre">TO</span> <span class="pre">MONTH</span></code> is affected; <code class="docutils literal notranslate"><span class="pre">INTERVAL</span> <span class="pre">DAY</span> <span class="pre">TO</span>
 <span class="pre">SECOND</span></code> operates on milliseconds and never consults a time zone. For <code class="docutils literal notranslate"><span class="pre">CAST</span></code> to <code class="docutils literal notranslate"><span class="pre">TIMESTAMP</span></code>,
 <code class="docutils literal notranslate"><span class="pre">adjust_timestamp_to_session_timezone=true</span></code> returns the UTC instant. When that property is false, this
 property selects the session or stored time zone.</p></td>
@@ -824,23 +822,18 @@ memory to build normalized prefix keys, which might have potential risk of runni
 <td><p>268435456</p></td>
 <td><p>Maximum scratch memory in bytes per spill run for prefix-sort when <cite>spill_prefixsort_enabled</cite> is true. 0 means unlimited.</p></td>
 </tr>
-<tr class="row-even"><td><p>spill_parallel_merge_enabled</p></td>
-<td><p>bool</p></td>
-<td><p>true</p></td>
-<td><p>Enable parallel single-copy gatherCopy batches during ExternalSorter spill merge when a spill executor is configured.</p></td>
-</tr>
-<tr class="row-odd"><td><p>spiller_start_partition_bit</p></td>
+<tr class="row-even"><td><p>spiller_start_partition_bit</p></td>
 <td><p>integer</p></td>
 <td><p>29</p></td>
 <td><p>The start partition bit which is used with <cite>spiller_num_partition_bits</cite> together to calculate the spilling partition number.</p></td>
 </tr>
-<tr class="row-even"><td><p>spiller_num_partition_bits</p></td>
+<tr class="row-odd"><td><p>spiller_num_partition_bits</p></td>
 <td><p>integer</p></td>
 <td><p>3</p></td>
 <td><p>The number of bits (N) used to calculate the spilling partition number for hash join and RowNumber: 2 ^ N. At the moment the maximum
 value is 3, meaning we only support up to 8-way spill partitioning.</p></td>
 </tr>
-<tr class="row-odd"><td><p>testing.spill_pct</p></td>
+<tr class="row-even"><td><p>testing.spill_pct</p></td>
 <td><p>integer</p></td>
 <td><p>0</p></td>
 <td><p>Percentage of aggregation or join input batches that will be forced to spill for testing. 0 means no extra spilling.</p></td>
