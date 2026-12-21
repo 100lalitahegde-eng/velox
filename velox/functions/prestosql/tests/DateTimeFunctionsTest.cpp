@@ -6803,12 +6803,6 @@ TEST_F(DateTimeFunctionsTest, timezoneHourTimestampWithTimezone) {
             TimestampWithTimezone::pack(timestampWithTimezone));
       };
 
-  // New York is -05:00 at this instant, so reading the session zone would
-  // report -5 for both instead of the offset each value carries.
-  useSessionZoneForRendering("America/New_York");
-  EXPECT_EQ(-4, timezoneHour(TimestampWithTimezone(28'800'000, "-04:00")));
-  EXPECT_EQ(-7, timezoneHour(TimestampWithTimezone(28'800'000, "-07:00")));
-
   setQueryTimeZone("America/New_York");
   EXPECT_EQ(-4, timezoneHour(TimestampWithTimezone(28'800'000, "-04:00")));
   EXPECT_EQ(-7, timezoneHour(TimestampWithTimezone(28'800'000, "-07:00")));
@@ -6851,30 +6845,41 @@ TEST_F(DateTimeFunctionsTest, timeZoneMinute) {
   VELOX_ASSERT_THROW(
       timezone_minute("2023-", "Pacific/Chatham"),
       "Unable to parse timestamp value: \"2023-\", expected format is (YYYY-MM-DD HH:MM:SS[.MS])");
-
-  // New York is -05:00 at this instant, so reading the session zone would
-  // report 0 for both instead of the offset each value carries.
-  useSessionZoneForRendering("America/New_York");
-  EXPECT_EQ(30, timezone_minute("1970-01-01 03:20:00", "Asia/Kolkata"));
-  EXPECT_EQ(45, timezone_minute("1970-01-01 03:20:00", "Pacific/Chatham"));
 }
 
-TEST_F(
-    DateTimeFunctionsTest,
-    timestampWithTimezoneOffsetAccessorsIgnoreSessionZone) {
+TEST_F(DateTimeFunctionsTest, timezoneOffsetReadsSessionZone) {
+  const auto evaluateOffset =
+      [&](const char* expression, int64_t millisUtc, const char* timeZone) {
+        return evaluateOnce<int64_t>(
+            expression,
+            TIMESTAMP_WITH_TIME_ZONE(),
+            TimestampWithTimezone::pack(
+                TimestampWithTimezone(millisUtc, timeZone)));
+      };
+
+  // Equal instants stored in different zones read the session zone's offset.
+  // Los Angeles is -08:00 at 2027-01-01 03:30 UTC.
+  useSessionZoneForRendering("America/Los_Angeles");
+  for (const auto* storedZone :
+       {"UTC", "America/Los_Angeles", "Asia/Kolkata"}) {
+    SCOPED_TRACE(storedZone);
+    EXPECT_EQ(
+        -8, evaluateOffset("timezone_hour(c0)", 1'798'774'200'000, storedZone));
+    EXPECT_EQ(
+        0,
+        evaluateOffset("timezone_minute(c0)", 1'798'774'200'000, storedZone));
+  }
+
+  // The offset is the one in effect at the instant: -07:00 at 2027-07-01
+  // 03:30 UTC.
+  EXPECT_EQ(-7, evaluateOffset("timezone_hour(c0)", 1'814'412'600'000, "UTC"));
+
+  // Kathmandu is +05:45 in 2027.
   useSessionZoneForRendering("Asia/Kathmandu");
-
-  const auto evaluateOffset = [&](const char* expression,
-                                  const char* timeZone) {
-    return evaluateOnce<int64_t>(
-        expression,
-        TIMESTAMP_WITH_TIME_ZONE(),
-        TimestampWithTimezone::pack(
-            TimestampWithTimezone(28'800'000, timeZone)));
-  };
-
-  EXPECT_EQ(-4, evaluateOffset("timezone_hour(c0)", "-04:00"));
-  EXPECT_EQ(30, evaluateOffset("timezone_minute(c0)", "+05:30"));
+  EXPECT_EQ(
+      5, evaluateOffset("timezone_hour(c0)", 1'798'774'200'000, "-04:00"));
+  EXPECT_EQ(
+      45, evaluateOffset("timezone_minute(c0)", 1'798'774'200'000, "+05:30"));
 }
 
 TEST_F(DateTimeFunctionsTest, timestampWithTimezoneComparisons) {

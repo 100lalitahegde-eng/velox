@@ -120,13 +120,12 @@ struct FromUnixtimeFunction {
 
 namespace {
 
-// Returns the embedded zone's UTC offset at the represented instant.
-VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int64_t
-getTimeZoneOffsetSeconds(int64_t timestampWithTimezone) {
-  const auto* embeddedZone =
-      tz::locateZone(unpackZoneKeyId(timestampWithTimezone));
-  return embeddedZone
-      ->utcOffset(
+// Returns the UTC offset of 'zone' at the represented instant.
+VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int64_t getTimeZoneOffsetSeconds(
+    int64_t timestampWithTimezone,
+    const tz::TimeZone& zone) {
+  return zone
+      .utcOffset(
           std::chrono::seconds(
               unpackTimestampUtc(timestampWithTimezone).getSeconds()))
       .count();
@@ -1530,25 +1529,25 @@ struct DateDiffFunction : public TimestampWithTimezoneSupport<T> {
 };
 
 template <typename T>
-struct TimeZoneHourFunction {
+struct TimeZoneHourFunction : public TimestampWithTimezoneSupport<T> {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
       int64_t& result,
       const arg_type<TimestampWithTimezone>& input) {
-    auto offset = getTimeZoneOffsetSeconds(*input);
-    result = offset / 3600;
+    result = getTimeZoneOffsetSeconds(*input, *this->renderZone(input)) / 3600;
   }
 };
 
 template <typename T>
-struct TimeZoneMinuteFunction {
+struct TimeZoneMinuteFunction : public TimestampWithTimezoneSupport<T> {
   VELOX_DEFINE_FUNCTION_TYPES(T);
 
   VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE void call(
       int64_t& result,
       const arg_type<TimestampWithTimezone>& input) {
-    auto offset = getTimeZoneOffsetSeconds(*input);
+    const auto offset =
+        getTimeZoneOffsetSeconds(*input, *this->renderZone(input));
     result = (offset / 60) % 60;
   }
 };
