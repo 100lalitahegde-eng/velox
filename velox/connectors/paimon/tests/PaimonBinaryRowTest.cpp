@@ -679,6 +679,30 @@ TEST(PaimonBinaryRowTest, reset) {
       })));
 }
 
+TEST(PaimonBinaryRowTest, serialize) {
+  // The number of fields as a big-endian int, then the row.
+  const auto empty = makeRow(0, [](auto&) {});
+  const auto serializedEmpty = PaimonBinaryRow::serialize(0, empty);
+  EXPECT_EQ(folly::hexlify(serializedEmpty), "000000000000000000000000");
+  EXPECT_EQ(PaimonBinaryRow::deserialize(serializedEmpty, 0), empty);
+
+  const auto row = makeRow(1, [](auto& writer) { writer.writeInt(0, 5); });
+  const auto serialized = PaimonBinaryRow::serialize(1, row);
+  EXPECT_EQ(
+      folly::hexlify(serialized),
+      "00000001000000000000000005000000"
+      "00000000");
+  EXPECT_EQ(PaimonBinaryRow::deserialize(serialized, 1), row);
+
+  VELOX_ASSERT_USER_THROW(
+      PaimonBinaryRow::deserialize(serialized, 2),
+      "(1 vs. 2) Serialized BinaryRow must have the expected number of fields.");
+  VELOX_ASSERT_USER_THROW(
+      PaimonBinaryRow::deserialize(std::string_view("\0\0", 2), 0),
+      "(2 vs. 4) Serialized BinaryRow is too short for its number of fields.");
+  VELOX_ASSERT_THROW(PaimonBinaryRow::serialize(-1, row), "(-1 vs. 0)");
+}
+
 TEST(PaimonBinaryRowTest, errors) {
   auto writer = PaimonBinaryWriter::row(1);
   VELOX_ASSERT_THROW(

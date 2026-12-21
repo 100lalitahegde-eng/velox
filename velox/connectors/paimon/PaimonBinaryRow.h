@@ -278,4 +278,24 @@ class PaimonBinaryReader {
   const int32_t slotsOffset_;
 };
 
+/// The schemaless serialized form of BinaryRows, as Paimon Java's
+/// SerializationUtils.serializeBinaryRow and deserializeBinaryRow handle it:
+/// the number of fields of the row as a big-endian int, then the BinaryRow.
+/// Commit messages and data file metadata hold partition values and the min
+/// and max keys of files in this form.
+class PaimonBinaryRow {
+ public:
+  /// Returns the serialized form of the BinaryRow 'row' of 'numFields'
+  /// fields.
+  static std::string serialize(int32_t numFields, std::string_view row);
+
+  /// Returns the BinaryRow in 'serialized', the serialized form of a row of
+  /// 'numFields' fields. Throws a user error if 'serialized', which comes from
+  /// outside, is shorter than its header or holds a row of another number of
+  /// fields.
+  static std::string_view deserialize(
+      std::string_view serialized,
+      int32_t numFields);
+};
+
 } // namespace facebook::velox::connector::paimon

@@ -58,6 +58,15 @@ velox_link_libraries(
   velox_exception
 )
 
+velox_add_library(velox_paimon_commit_message PaimonCommitMessage.cpp HEADERS PaimonCommitMessage.h)
+
+velox_link_libraries(
+  velox_paimon_commit_message
+  velox_paimon_binary_row
+  velox_paimon_split
+  velox_exception
+)
+
 velox_add_library(
   velox_paimon_bucket_function
   PaimonBucketFunction.cpp
