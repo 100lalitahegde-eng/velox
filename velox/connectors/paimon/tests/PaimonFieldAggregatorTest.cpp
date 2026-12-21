@@ -241,6 +241,49 @@ TEST_F(PaimonFieldAggregatorTest, dictionaryInputs) {
   }
 }
 
+// Aggregators called directly, not through the merge stream, can get lazy
+// inputs. They merge as the loaded vectors do.
+TEST_F(PaimonFieldAggregatorTest, lazyInputs) {
+  const auto strings = makeNullableFlatVector<std::string>(
+      {"apple", std::nullopt, "a string longer than inline", "b"});
+  const auto bigints =
+      makeNullableFlatVector<int64_t>({3, std::nullopt, 5, -2});
+  const auto arrays =
+      makeArrayVectorFromJson<int64_t>({"[1, 2]", "null", "[3]", "[2, 1]"});
+  struct TestParam {
+    std::string function;
+    VectorPtr input;
+
+    std::string debugString() const {
+      return function;
+    }
+  };
+  const std::vector<TestParam> testSettings{
+      {"last_value", bigints},
+      {"last_value", strings},
+      {"last_non_null_value", arrays},
+      {"first_non_null_value", bigints},
+      {"max", strings},
+      {"min", bigints},
+      {"sum", bigints},
+      {"listagg", strings},
+      {"collect", arrays},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto lazy = std::make_shared<LazyVector>(
+        pool(),
+        testData.input->type(),
+        testData.input->size(),
+        std::make_unique<test::SimpleVectorLoader>(
+            [input = testData.input](RowSet /*rows*/) { return input; }));
+    const std::vector<Step> steps{add(3), add(1), add(2), add(0)};
+    test::assertEqualVectors(
+        aggregate(testData.function, testData.input, steps),
+        aggregate(testData.function, lazy, steps));
+  }
+}
+
 // Paimon Java's FieldAggregator.aggReversed merges a value older than the
 // accumulator, from a sequence group of a partial-update table, as agg does
 // with the two swapped: functions of the last value keep the accumulator, and
@@ -2056,6 +2099,36 @@ TEST_F(PaimonFieldAggregatorTest, nestedPartialUpdate) {
     test::assertEqualVectors(
         input->slice(1, 1), aggregate(aggregation, input, {add(1)}));
   }
+}
+
+// A RowVector can have fewer children than its type, when a query does not
+// project the trailing fields. Those fields of the nested rows are null.
+TEST_F(PaimonFieldAggregatorTest, nestedPartialUpdateUnprojectedFields) {
+  auto aggregation = makeAggregation("nested_partial_update");
+  aggregation.nestedKey = {"k"};
+  const auto rows = std::make_shared<RowVector>(
+      pool(),
+      ROW({"k", "v"}, INTEGER()),
+      nullptr,
+      3,
+      std::vector<VectorPtr>{makeFlatVector<int32_t>({1, 2, 1})});
+  const auto input = makeArrayVector({0, 2}, rows);
+  const auto nullValues = [&](vector_size_t size) {
+    return makeNullableFlatVector<int32_t>(
+        std::vector<std::optional<int32_t>>(size));
+  };
+  test::assertEqualVectors(
+      makeArrayVector(
+          {0},
+          makeRowVector(
+              {"k", "v"}, {makeFlatVector<int32_t>({1, 2}), nullValues(2)})),
+      aggregate(aggregation, input, {set(0)}));
+  test::assertEqualVectors(
+      makeArrayVector(
+          {0},
+          makeRowVector(
+              {"k", "v"}, {makeFlatVector<int32_t>({1}), nullValues(1)})),
+      aggregate(aggregation, input, {add(1), add(1)}));
 }
 
 // rbm32 and rbm64 OR the bitmaps of a key with PaimonRoaringBitmap, which
