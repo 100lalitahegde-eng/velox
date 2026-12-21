@@ -191,6 +191,51 @@ TEST_F(ChunkedDecoderTest, ensureInput) {
   ASSERT_FALSE(helper.ensureInput(1));
 }
 
+// Input split across runs of the stream is copied to be joined, and the copied
+// bytes are counted. Input that arrives in one run is not copied.
+TEST_F(ChunkedDecoderTest, ensureInputCountsCopies) {
+  const std::string data = "abcdefgh";
+  {
+    dwio::common::DecodingStats stats;
+    ChunkedDecoder decoder(
+        std::make_unique<dwio::common::SeekableArrayInputStream>(
+            data.data(), data.size(), /*block_size=*/3),
+        /*streamIndex=*/nullptr,
+        /*decodeValuesWithNulls=*/false,
+        &encodingFactory(),
+        &pool(),
+        &stats);
+    ChunkedDecoderTestHelper helper(&decoder);
+
+    // "abc" moves into the decoder's buffer, then "def" is appended to it.
+    ASSERT_TRUE(helper.ensureInput(5));
+    EXPECT_EQ(helper.inputData().substr(0, 5), "abcde");
+    EXPECT_EQ(stats.inputCopyBytes.sum(), 6);
+    EXPECT_EQ(stats.inputCopyBytes.count(), 2);
+
+    std::unordered_map<std::string, RuntimeMetric> metrics;
+    stats.toRuntimeMetrics("column", metrics);
+    const auto& metric = metrics.at("column.inputCopyBytes");
+    EXPECT_EQ(metric.sum, 6);
+    EXPECT_EQ(metric.unit, RuntimeCounter::Unit::kBytes);
+  }
+  {
+    dwio::common::DecodingStats stats;
+    ChunkedDecoder decoder(
+        std::make_unique<dwio::common::SeekableArrayInputStream>(
+            data.data(), data.size(), /*block_size=*/data.size()),
+        /*streamIndex=*/nullptr,
+        /*decodeValuesWithNulls=*/false,
+        &encodingFactory(),
+        &pool(),
+        &stats);
+    ChunkedDecoderTestHelper helper(&decoder);
+
+    ASSERT_TRUE(helper.ensureInput(5));
+    EXPECT_EQ(stats.inputCopyBytes.count(), 0);
+  }
+}
+
 // Verify that ensureInput correctly appends data when inputData_ is mid-buffer
 // (the memmove-skip optimization in prepareInputBuffer fires).
 // Regression test: the old code used inputBuffer_->asMutable<char>() +
