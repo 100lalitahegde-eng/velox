@@ -134,27 +134,13 @@ class QueryConfig {
   /// stored time zone label. When adjust_timestamp_to_session_timezone is
   /// false, casts to TIMESTAMP use the session zone when this property is true
   /// and the stored zone when it is false.
-  VELOX_QUERY_CONFIG_PROPERTY(
+  VELOX_QUERY_CONFIG(
       kIgnoreTimeZoneLabel,
+      ignoreTimeZoneLabel,
       "ignore_time_zone_label",
       bool,
       false,
       "Ignore TIMESTAMP WITH TIME ZONE labels and render values in the session timezone (true), or render each value using its stored label (false); when adjust_timestamp_to_session_timezone is false, casts to TIMESTAMP use the session zone (true) or stored zone (false).")
-
-  /// Returns the explicitly configured value, or the deprecated property's
-  /// value when the new property is absent.
-  bool ignoreTimeZoneLabel() const;
-
-#ifdef VELOX_ENABLE_BACKWARD_COMPATIBILITY
-  /// Deprecated config key retained while downstream callers migrate.
-  static constexpr const char* kUseSessionTimezoneForTimestampWithTimezone =
-      "use_session_timezone_for_timestamp_with_timezone";
-
-  /// Legacy API. Prefer ignoreTimeZoneLabel().
-  bool useSessionTimezoneForTimestampWithTimezone() const {
-    return ignoreTimeZoneLabel();
-  }
-#endif // VELOX_ENABLE_BACKWARD_COMPATIBILITY
 
   /// Whether to use the simplified expression evaluation path. False by
   /// default.

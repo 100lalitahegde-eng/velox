@@ -397,40 +397,19 @@ TEST_F(QueryConfigTest, ignoreTimeZoneLabel) {
     const QueryConfig& config = queryCtx->queryConfig();
     EXPECT_FALSE(config.ignoreTimeZoneLabel());
   }
-
-  {
-    std::unordered_map<std::string, std::string> configData(
-        {{"use_session_timezone_for_timestamp_with_timezone", "true"}});
-    auto queryCtx =
-        QueryCtx::create(nullptr, QueryConfig{std::move(configData)});
-    const QueryConfig& config = queryCtx->queryConfig();
-    EXPECT_TRUE(config.ignoreTimeZoneLabel());
-  }
-
-  {
-    std::unordered_map<std::string, std::string> configData(
-        {{"use_session_timezone_for_timestamp_with_timezone", "false"}});
-    auto queryCtx =
-        QueryCtx::create(nullptr, QueryConfig{std::move(configData)});
-    const QueryConfig& config = queryCtx->queryConfig();
-    EXPECT_FALSE(config.ignoreTimeZoneLabel());
-  }
-
-  {
-    std::unordered_map<std::string, std::string> configData({
-        {"use_session_timezone_for_timestamp_with_timezone", "true"},
-        {QueryConfig::kIgnoreTimeZoneLabel, "false"},
-    });
-    auto queryCtx =
-        QueryCtx::create(nullptr, QueryConfig{std::move(configData)});
-    const QueryConfig& config = queryCtx->queryConfig();
-    EXPECT_FALSE(config.ignoreTimeZoneLabel());
-  }
 }
 
 TEST_F(QueryConfigTest, legacyTimestampWithTimezoneIsIgnored) {
   std::unordered_map<std::string, std::string> configData(
       {{"legacy_timestamp_with_timezone", "false"}});
+  auto queryCtx = QueryCtx::create(nullptr, QueryConfig{std::move(configData)});
+  const QueryConfig& config = queryCtx->queryConfig();
+  EXPECT_FALSE(config.ignoreTimeZoneLabel());
+}
+
+TEST_F(QueryConfigTest, useSessionTimezoneForTimestampWithTimezoneIsIgnored) {
+  std::unordered_map<std::string, std::string> configData(
+      {{"use_session_timezone_for_timestamp_with_timezone", "true"}});
   auto queryCtx = QueryCtx::create(nullptr, QueryConfig{std::move(configData)});
   const QueryConfig& config = queryCtx->queryConfig();
   EXPECT_FALSE(config.ignoreTimeZoneLabel());
