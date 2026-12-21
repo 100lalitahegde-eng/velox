@@ -29,6 +29,7 @@
 #include <folly/String.h>
 
 #include "velox/common/base/Exceptions.h"
+#include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/functions/lib/HiveHash.h"
 #include "velox/vector/FlatVector.h"
 
@@ -211,7 +212,7 @@ void checkBucketFunction(
           "Precision of a Paimon TIMESTAMP bucket key must be from 0 to 9");
       VELOX_USER_CHECK_LE(
           key.timestampPrecision,
-          9,
+          kMaxTimestampPrecision,
           "Precision of a Paimon TIMESTAMP bucket key must be from 0 to 9");
     }
     VELOX_USER_CHECK_GE(
@@ -274,74 +275,6 @@ int32_t binaryRowHashCode(std::string_view row) {
   hash *= 0xc2b2ae35;
   hash ^= hash >> 16;
   return static_cast<int32_t>(hash);
-}
-
-// Writes the value of 'key' in row 'row' of 'decoded' to field 'pos' of the
-// BinaryRow that 'writer' writes, as Paimon Java's projection of the bucket
-// key does.
-void writeKey(
-    const PaimonBucketFunction::Key& key,
-    const DecodedVector& decoded,
-    vector_size_t row,
-    int32_t pos,
-    PaimonBinaryWriter& writer) {
-  const auto& type = *key.type;
-  // A null decimal of precision over 18 and a null timestamp of precision
-  // over 3 still take their bytes of the variable-length part.
-  if (decoded.isNullAt(row)) {
-    if (type.isLongDecimal()) {
-      writer.writeDecimal(
-          pos, std::nullopt, getDecimalPrecisionScale(type).first);
-    } else if (type.isTimestamp() && key.timestampPrecision > 3) {
-      writer.writeTimestamp(pos, std::nullopt, key.timestampPrecision);
-    } else {
-      writer.setNullAt(pos);
-    }
-    return;
-  }
-  if (type.isDecimal()) {
-    const int128_t unscaled = type.isShortDecimal()
-        ? decoded.valueAt<int64_t>(row)
-        : decoded.valueAt<int128_t>(row);
-    writer.writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
-    return;
-  }
-  switch (type.kind()) {
-    case TypeKind::BOOLEAN:
-      writer.writeBoolean(pos, decoded.valueAt<bool>(row));
-      return;
-    case TypeKind::TINYINT:
-      writer.writeByte(pos, decoded.valueAt<int8_t>(row));
-      return;
-    case TypeKind::SMALLINT:
-      writer.writeShort(pos, decoded.valueAt<int16_t>(row));
-      return;
-    case TypeKind::INTEGER:
-      writer.writeInt(pos, decoded.valueAt<int32_t>(row));
-      return;
-    case TypeKind::BIGINT:
-      writer.writeLong(pos, decoded.valueAt<int64_t>(row));
-      return;
-    case TypeKind::REAL:
-      writer.writeFloat(pos, decoded.valueAt<float>(row));
-      return;
-    case TypeKind::DOUBLE:
-      writer.writeDouble(pos, decoded.valueAt<double>(row));
-      return;
-    case TypeKind::VARCHAR:
-    case TypeKind::VARBINARY: {
-      // An inline StringView holds its bytes.
-      const auto value = decoded.valueAt<StringView>(row);
-      writer.writeBinary(pos, value);
-      return;
-    }
-    case TypeKind::TIMESTAMP:
-      writer.writeTimestamp(
-          pos, decoded.valueAt<Timestamp>(row), key.timestampPrecision);
-      return;
-    default:
-      VELOX_UNREACHABLE("Unexpected type of a bucket key: {}", type.toString());
-  }
 }
 
 // Returns Math.floorMod(value, numBuckets) for a positive 'numBuckets'.
@@ -576,12 +509,12 @@ std::optional<uint32_t> PaimonBucketFunction::partition(
       for (vector_size_t row = 0; row < numRows; ++row) {
         keyWriter_.reset();
         for (size_t i = 0; i < keys_.size(); ++i) {
-          writeKey(
-              keys_[i],
+          keyWriter_.writeField(
+              static_cast<int32_t>(i),
               decodedKeys_[i],
               row,
-              static_cast<int32_t>(i),
-              keyWriter_);
+              *keys_[i].type,
+              keys_[i].timestampPrecision);
         }
         const auto hash = binaryRowHashCode(keyWriter_.complete());
         partitions[row] = std::abs(hash % numBuckets_);

@@ -226,6 +226,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_paimon_binary_row_test
     velox_paimon_binary_row
     velox_dwio_common_test_utils
+    velox_vector_test_lib
     GTest::gtest
     GTest::gtest_main
     fmt::fmt
@@ -245,6 +246,27 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_dwio_common_test_utils
     GTest::gtest
     GTest::gtest_main
+  )
+
+  add_executable(
+    velox_paimon_partition_computer_test
+    PaimonPartitionComputerTest.cpp
+    PaimonPartitionPathTest.cpp
+  )
+  add_test(
+    NAME velox_paimon_partition_computer_test
+    COMMAND velox_paimon_partition_computer_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_partition_computer_test
+    velox_paimon_partition_computer
+    velox_dwio_common_test_utils
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
+    fmt::fmt
   )
 
   add_executable(velox_paimon_special_fields_test PaimonSpecialFieldsTest.cpp)
