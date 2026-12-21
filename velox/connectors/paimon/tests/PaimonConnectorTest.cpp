@@ -627,8 +627,8 @@ TEST_F(PaimonConnectorTest, connectorRegistration) {
   EXPECT_FALSE(connector->supportsIndexLookup());
   VELOX_ASSERT_THROW(
       connector->createDataSink(
-          ROW({}), nullptr, nullptr, CommitStrategy::kNoCommit),
-      "Paimon connector does not support writes");
+          ROW({}), nullptr, nullptr, CommitStrategy::kTaskCommit),
+      "Paimon writes are committed by the coordinator");
 }
 
 TEST_F(PaimonConnectorTest, connectorFactory) {

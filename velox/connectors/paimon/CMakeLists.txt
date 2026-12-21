@@ -104,6 +104,34 @@ velox_link_libraries(
 )
 
 velox_add_library(
+  velox_paimon_writer
+  PaimonDataSink.cpp
+  PaimonFileStats.cpp
+  PaimonInsertTableHandle.cpp
+  PaimonPartitionPath.cpp
+  HEADERS
+  PaimonDataSink.h
+  PaimonFileStats.h
+  PaimonInsertTableHandle.h
+  PaimonPartitionPath.h
+)
+
+velox_link_libraries(
+  velox_paimon_writer
+  velox_paimon_binary_row
+  velox_paimon_split
+  velox_hive_connector
+  velox_exec
+  velox_encode
+  Boost::headers
+)
+
+if(VELOX_ENABLE_PARQUET)
+  velox_link_libraries(velox_paimon_writer velox_dwio_arrow_parquet_writer)
+  velox_compile_definitions(velox_paimon_writer PUBLIC VELOX_ENABLE_PARQUET)
+endif()
+
+velox_add_library(
   velox_paimon_connector
   PaimonConnector.cpp
   PaimonDataSource.cpp
@@ -125,6 +153,7 @@ velox_add_library(
 
 velox_link_libraries(
   velox_paimon_connector
+  velox_paimon_writer
   velox_paimon_binary_row
   velox_paimon_merge_function
   velox_paimon_split

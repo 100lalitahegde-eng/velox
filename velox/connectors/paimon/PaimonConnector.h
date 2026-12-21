@@ -54,14 +54,16 @@ class PaimonConnector final : public connector::FileConnector {
     return false;
   }
 
-  /// Paimon writes are not supported.
+  /// Creates the sink of a Paimon write. Workers write files only; the
+  /// coordinator commits them, so the commit strategy must be kNoCommit.
   std::unique_ptr<DataSink> createDataSink(
       RowTypePtr inputType,
       ConnectorInsertTableHandlePtr connectorInsertTableHandle,
       ConnectorQueryCtx* connectorQueryCtx,
       CommitStrategy commitStrategy) override;
 
-  /// Registers serde for Paimon table, column and split handles.
+  /// Registers serde for Paimon table, column, split and insert handles and
+  /// the bucket partition function.
   /// Callers must register type, filter and expression serde separately.
   static void registerSerDe();
 

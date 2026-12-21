@@ -75,6 +75,27 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gtest_main
   )
 
+  if(VELOX_ENABLE_PARQUET)
+    add_executable(
+      velox_paimon_writer_test
+      PaimonDataSinkTest.cpp
+      PaimonInsertTableHandleTest.cpp
+      PaimonPartitionPathTest.cpp
+    )
+    add_test(velox_paimon_writer_test velox_paimon_writer_test)
+    target_link_libraries(
+      velox_paimon_writer_test
+      velox_paimon_connector
+      velox_paimon_writer
+      velox_dwio_parquet_reader
+      velox_dwio_parquet_writer
+      velox_exec_test_lib
+      velox_vector_test_lib
+      GTest::gtest
+      GTest::gtest_main
+    )
+  endif()
+
   add_executable(velox_paimon_merge_stream_test PaimonMergeStreamTest.cpp)
   add_test(velox_paimon_merge_stream_test velox_paimon_merge_stream_test)
   target_link_libraries(
