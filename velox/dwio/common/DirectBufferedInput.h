@@ -34,6 +34,56 @@
 
 namespace facebook::velox::dwio::common {
 
+/// Bytes of memory held outside of a pool, reported to the pool for as long as
+/// this object lives.
+class ExternalMemoryCharge {
+ public:
+  ExternalMemoryCharge(memory::MemoryPool* pool, int64_t bytes);
+
+  ~ExternalMemoryCharge();
+
+  ExternalMemoryCharge(const ExternalMemoryCharge&) = delete;
+  ExternalMemoryCharge& operator=(const ExternalMemoryCharge&) = delete;
+  ExternalMemoryCharge(ExternalMemoryCharge&&) = delete;
+  ExternalMemoryCharge& operator=(ExternalMemoryCharge&&) = delete;
+
+ private:
+  memory::MemoryPool* const pool_;
+  const int64_t bytes_;
+};
+
+/// An IOBuf chain over a file's own buffers, with the charges for those
+/// buffers. Chains that slice the same buffer share its charge, so the pool
+/// gets the bytes back only when the last chain holding the buffer is dropped.
+struct ChargedIOBuf {
+  folly::IOBuf data;
+  std::vector<std::shared_ptr<const ExternalMemoryCharge>> charges;
+
+  /// Returns a chain over the same buffers that shares their charges.
+  ChargedIOBuf clone() const {
+    return ChargedIOBuf{data.cloneAsValue(), charges};
+  }
+
+  bool empty() const {
+    return data.empty();
+  }
+};
+
+/// Reads 'regions' from 'input' as IOBufs that keep the file's own buffers
+/// instead of copying them. Reserves the requested bytes in 'pool' before the
+/// read, so that the arbitrator can reclaim or fail before the file allocates.
+/// After the read, replaces the reservation with a charge for each buffer,
+/// once, at its full capacity: a slice keeps its whole buffer alive, and the
+/// file may have read the gaps between regions into the same buffer. Counts the
+/// kept segments in 'ioStats'. Sets 'readUs' to the time spent in the read
+/// alone, without waits for memory.
+std::vector<ChargedIOBuf> readChargedIOBufs(
+    ReadFileInputStream& input,
+    folly::Range<const velox::common::Region*> regions,
+    memory::MemoryPool* pool,
+    IoStatistics& ioStats,
+    uint64_t& readUs);
+
 /// Loaded bytes for one region.
 struct LoadedBuffer {
   /// Read-only slice of the load's shared allocation. The consumer keeps the
@@ -51,7 +101,7 @@ struct LoadedBuffer {
   std::variant<
       std::monostate,
       SharedSlice,
-      folly::IOBuf,
+      ChargedIOBuf,
       memory::Allocation,
       std::string>
       data;
@@ -117,13 +167,6 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
     }
   };
 
-  ~DirectCoalescedLoad() override;
-
-  DirectCoalescedLoad(const DirectCoalescedLoad&) = delete;
-  DirectCoalescedLoad& operator=(const DirectCoalescedLoad&) = delete;
-  DirectCoalescedLoad(DirectCoalescedLoad&&) = delete;
-  DirectCoalescedLoad& operator=(DirectCoalescedLoad&&) = delete;
-
   /// Loads the regions. Returns {} since no cache entries are made. The loaded
   /// data is retrieved with getData().
   std::vector<cache::CachePin> loadData(bool prefetch) override;
@@ -136,8 +179,9 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
 
   /// Returns the loaded buffer for 'region', a region given to
   /// DirectBufferedInput::enqueue(). Streams of the same region take the
-  /// buffers of its requests in turn. Returns an empty buffer if there is none
-  /// left.
+  /// buffers of its requests in turn, so with zero-copy reads the load stops
+  /// holding IOBufs once every stream has its data. Returns an empty buffer if
+  /// there is none left.
   LoadedBuffer getData(const velox::common::Region& region);
 
   const std::vector<LoadRequest>& requests() {
@@ -185,8 +229,6 @@ class DirectCoalescedLoad : public cache::CoalescedLoad {
   // into a few allocations, freed as a unit on destruction.
   memory::AllocationPool sharedAllocation_;
   std::vector<LoadRequest> requests_;
-  // Bytes of the kept IOBufs charged to 'pool_', released on destruction.
-  int64_t iobufBytes_{0};
 };
 
 class DirectBufferedInput : public BufferedInput {
