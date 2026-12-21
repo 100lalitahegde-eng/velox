@@ -25,6 +25,11 @@
 #include "velox/type/HugeInt.h"
 #include "velox/type/Timestamp.h"
 #include "velox/type/Type.h"
+#include "velox/vector/TypeAliases.h"
+
+namespace facebook::velox {
+class DecodedVector;
+} // namespace facebook::velox
 
 namespace facebook::velox::connector::paimon {
 
@@ -123,6 +128,27 @@ class PaimonBinaryWriter {
 
   /// Writes the nested row, array or map 'bytes'.
   void writeNested(int32_t pos, std::string_view bytes);
+
+  /// Sets field 'pos' of a row, a field of 'type', to null as Paimon Java's
+  /// BinaryRowWriter writes a null field. A DECIMAL of precision over 18 and a
+  /// TIMESTAMP of 'timestampPrecision' over 3 still take their bytes of the
+  /// variable-length part, and fields of other types only set their null bit.
+  /// 'timestampPrecision' is the Paimon precision of a TIMESTAMP, which
+  /// Velox's TIMESTAMP type does not have.
+  void setNullField(int32_t pos, const Type& type, int32_t timestampPrecision);
+
+  /// Writes field 'pos' of a row from row 'row' of 'decoded', as Paimon Java
+  /// writes the fields of rows: a null field is setNullField(). 'type' is the
+  /// type of 'decoded': BOOLEAN, TINYINT,
+  /// SMALLINT, INTEGER, BIGINT, REAL, DOUBLE, DATE, DECIMAL, VARCHAR,
+  /// VARBINARY or TIMESTAMP. 'timestampPrecision' is the Paimon precision of a
+  /// TIMESTAMP, which Velox's TIMESTAMP type does not have.
+  void writeField(
+      int32_t pos,
+      const DecodedVector& decoded,
+      vector_size_t row,
+      const Type& type,
+      int32_t timestampPrecision);
 
   /// Returns the row or array. It stays valid until the next write or reset().
   std::string_view complete() const {

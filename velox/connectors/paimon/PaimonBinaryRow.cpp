@@ -23,7 +23,9 @@
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
+#include "velox/connectors/paimon/PaimonConstants.h"
 #include "velox/type/DecimalUtil.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -32,10 +34,6 @@ static_assert(
     folly::kIsLittleEndian,
     "Paimon BinaryRows are read and written on little-endian hosts only.");
 
-// Highest precision of a decimal that Paimon stores in a slot.
-constexpr int32_t kMaxCompactDecimalPrecision{18};
-// Highest precision of a timestamp that Paimon stores in a slot.
-constexpr int32_t kMaxCompactTimestampPrecision{3};
 // Size of the variable-length part of a decimal of higher precision.
 constexpr int32_t kDecimalSize{16};
 // Longest string or binary value that Paimon stores in a slot.
@@ -296,6 +294,78 @@ void PaimonBinaryWriter::writeTimestamp(
 
 void PaimonBinaryWriter::writeNested(int32_t pos, std::string_view bytes) {
   writeVariableLength(pos, bytes);
+}
+
+void PaimonBinaryWriter::setNullField(
+    int32_t pos,
+    const Type& type,
+    int32_t timestampPrecision) {
+  if (type.isLongDecimal()) {
+    writeDecimal(pos, std::nullopt, getDecimalPrecisionScale(type).first);
+    return;
+  }
+  if (type.isTimestamp() &&
+      timestampPrecision > kMaxCompactTimestampPrecision) {
+    writeTimestamp(pos, std::nullopt, timestampPrecision);
+    return;
+  }
+  setNullAt(pos);
+}
+
+void PaimonBinaryWriter::writeField(
+    int32_t pos,
+    const DecodedVector& decoded,
+    vector_size_t row,
+    const Type& type,
+    int32_t timestampPrecision) {
+  if (decoded.isNullAt(row)) {
+    setNullField(pos, type, timestampPrecision);
+    return;
+  }
+  if (type.isDecimal()) {
+    const int128_t unscaled = type.isShortDecimal()
+        ? decoded.valueAt<int64_t>(row)
+        : decoded.valueAt<int128_t>(row);
+    writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
+    return;
+  }
+  switch (type.kind()) {
+    case TypeKind::BOOLEAN:
+      writeBoolean(pos, decoded.valueAt<bool>(row));
+      return;
+    case TypeKind::TINYINT:
+      writeByte(pos, decoded.valueAt<int8_t>(row));
+      return;
+    case TypeKind::SMALLINT:
+      writeShort(pos, decoded.valueAt<int16_t>(row));
+      return;
+    case TypeKind::INTEGER:
+      writeInt(pos, decoded.valueAt<int32_t>(row));
+      return;
+    case TypeKind::BIGINT:
+      writeLong(pos, decoded.valueAt<int64_t>(row));
+      return;
+    case TypeKind::REAL:
+      writeFloat(pos, decoded.valueAt<float>(row));
+      return;
+    case TypeKind::DOUBLE:
+      writeDouble(pos, decoded.valueAt<double>(row));
+      return;
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY: {
+      // An inline StringView holds its bytes.
+      const auto value = decoded.valueAt<StringView>(row);
+      writeBinary(pos, value);
+      return;
+    }
+    case TypeKind::TIMESTAMP:
+      writeTimestamp(pos, decoded.valueAt<Timestamp>(row), timestampPrecision);
+      return;
+    default:
+      VELOX_FAIL(
+          "Type of a Paimon BinaryRow field is not supported: {}",
+          type.toString());
+  }
 }
 
 int32_t PaimonBinaryWriter::slotOffset(int32_t pos) const {

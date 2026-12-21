@@ -281,16 +281,13 @@ std::string writeBinaryRow(
     const auto& keyType = types[i];
     const auto& type = *keyType.type;
     const auto& field = fields[i];
-    if (keyType.longDecimal) {
-      std::optional<int128_t> unscaled;
-      if (!field.isNull()) {
-        unscaled = valueAt<int128_t>(field);
-      }
-      writer.writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
+    if (field.isNull()) {
+      writer.setNullField(pos, type, /*timestampPrecision=*/0);
       continue;
     }
-    if (field.isNull()) {
-      writer.setNullAt(pos);
+    if (keyType.longDecimal) {
+      writer.writeDecimal(
+          pos, valueAt<int128_t>(field), getDecimalPrecisionScale(type).first);
       continue;
     }
     if (keyType.shortDecimal) {

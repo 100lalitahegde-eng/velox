@@ -48,13 +48,20 @@ velox_link_libraries(
   velox_type
 )
 
-velox_add_library(velox_paimon_binary_row PaimonBinaryRow.cpp HEADERS PaimonBinaryRow.h)
+velox_add_library(
+  velox_paimon_binary_row
+  PaimonBinaryRow.cpp
+  HEADERS
+  PaimonBinaryRow.h
+  PaimonConstants.h
+)
 
 velox_link_libraries(
   velox_paimon_binary_row
   velox_paimon_split
   velox_type
   velox_common_base
+  velox_vector
   velox_exception
 )
 
@@ -81,6 +88,25 @@ velox_link_libraries(
   velox_core
   velox_vector
   velox_exception
+)
+
+velox_add_library(
+  velox_paimon_partition_computer
+  PaimonPartitionComputer.cpp
+  PaimonPartitionPath.cpp
+  HEADERS
+  PaimonPartitionComputer.h
+  PaimonPartitionPath.h
+)
+
+velox_link_libraries(
+  velox_paimon_partition_computer
+  velox_paimon_binary_row
+  velox_functions_string
+  velox_vector
+  velox_type
+  velox_exception
+  fmt::fmt
 )
 
 velox_add_library(velox_paimon_special_fields PaimonSpecialFields.cpp HEADERS PaimonSpecialFields.h)

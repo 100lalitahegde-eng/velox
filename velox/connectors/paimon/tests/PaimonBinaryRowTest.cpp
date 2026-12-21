@@ -31,6 +31,8 @@
 
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/dwio/common/tests/utils/DataFiles.h"
+#include "velox/vector/DecodedVector.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -330,6 +332,121 @@ TEST(PaimonBinaryRowTest, timestamps) {
     SCOPED_TRACE(fmt::format("field {}", i));
     EXPECT_EQ(reader.getTimestamp(i, values[i].precision), values[i].stored);
   }
+}
+
+// Returns the memory pool of the vectors of the tests.
+memory::MemoryPool* pool() {
+  static const auto leafPool = [] {
+    memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
+    return memory::memoryManager()->addLeafPool();
+  }();
+  return leafPool.get();
+}
+
+TEST(PaimonBinaryRowTest, writeField) {
+  test::VectorMaker maker(pool());
+  const Timestamp timestamp(1'700'000'000, 123'456'789);
+  const auto longUnscaled = HugeInt::build(1, 2);
+  struct Field {
+    VectorPtr values;
+    int32_t timestampPrecision{0};
+  };
+  // Row 0 of each field holds a value, and row 1 a null.
+  const std::vector<Field> fields = {
+      {maker.flatVectorNullable<bool>({true, std::nullopt})},
+      {maker.flatVectorNullable<int8_t>({-8, std::nullopt})},
+      {maker.flatVectorNullable<int16_t>({-16, std::nullopt})},
+      {maker.flatVectorNullable<int32_t>({-32, std::nullopt})},
+      {maker.flatVectorNullable<int64_t>({-64, std::nullopt})},
+      {maker.flatVectorNullable<float>({1.5F, std::nullopt})},
+      {maker.flatVectorNullable<double>({2.5, std::nullopt})},
+      {maker.flatVectorNullable<int32_t>({19'000, std::nullopt}, DATE())},
+      {maker.flatVectorNullable<int64_t>(
+          {12'345, std::nullopt}, DECIMAL(10, 2))},
+      {maker.flatVectorNullable<int128_t>(
+          {longUnscaled, std::nullopt}, DECIMAL(38, 2))},
+      {maker.flatVectorNullable<std::string>({"short", std::nullopt})},
+      {maker.flatVectorNullable<std::string>({kLongString, std::nullopt})},
+      {maker.flatVectorNullable<std::string>(
+          {kLongString, std::nullopt}, VARBINARY())},
+      {maker.flatVectorNullable<Timestamp>({timestamp, std::nullopt}), 3},
+      {maker.flatVectorNullable<Timestamp>({timestamp, std::nullopt}), 6},
+  };
+  const auto numFields = static_cast<int32_t>(fields.size());
+  const auto writeRow = [&](vector_size_t row) {
+    auto writer = PaimonBinaryWriter::row(numFields);
+    for (int32_t i = 0; i < numFields; ++i) {
+      const DecodedVector decoded(*fields[i].values);
+      writer.writeField(
+          i,
+          decoded,
+          row,
+          *fields[i].values->type(),
+          fields[i].timestampPrecision);
+    }
+    return std::string(writer.complete());
+  };
+
+  const auto values = makeRow(numFields, [&](auto& writer) {
+    writer.writeBoolean(0, true);
+    writer.writeByte(1, -8);
+    writer.writeShort(2, -16);
+    writer.writeInt(3, -32);
+    writer.writeLong(4, -64);
+    writer.writeFloat(5, 1.5F);
+    writer.writeDouble(6, 2.5);
+    writer.writeInt(7, 19'000);
+    writer.writeDecimal(8, 12'345, 10);
+    writer.writeDecimal(9, longUnscaled, 38);
+    writer.writeBinary(10, "short");
+    writer.writeBinary(11, kLongString);
+    writer.writeBinary(12, kLongString);
+    writer.writeTimestamp(13, timestamp, 3);
+    writer.writeTimestamp(14, timestamp, 6);
+  });
+  EXPECT_EQ(folly::hexlify(writeRow(0)), folly::hexlify(values));
+
+  // A null decimal of precision over 18 and a null timestamp of precision over
+  // 3 keep their bytes of the variable-length part, as in Paimon Java.
+  const auto nulls = makeRow(numFields, [&](auto& writer) {
+    for (int32_t i = 0; i < numFields; ++i) {
+      writer.setNullAt(i);
+    }
+    writer.writeDecimal(9, std::nullopt, 38);
+    writer.writeTimestamp(14, std::nullopt, 6);
+  });
+  EXPECT_EQ(folly::hexlify(writeRow(1)), folly::hexlify(nulls));
+
+  const auto arrays = maker.arrayVector<int32_t>({{1}});
+  const DecodedVector decoded(*arrays);
+  auto writer = PaimonBinaryWriter::row(1);
+  VELOX_ASSERT_THROW(
+      writer.writeField(0, decoded, 0, *arrays->type(), 0),
+      "Type of a Paimon BinaryRow field is not supported: ARRAY<INTEGER>");
+}
+
+TEST(PaimonBinaryRowTest, setNullField) {
+  // A null DECIMAL of precision over 18 and a null TIMESTAMP of precision over
+  // 3 keep their bytes of the variable-length part. Other nulls only set their
+  // null bit, a TIMESTAMP of precision 3 and a short DECIMAL included.
+  const auto actual = makeRow(5, [](auto& writer) {
+    writer.setNullField(0, *DECIMAL(38, 2), 0);
+    writer.setNullField(1, *TIMESTAMP(), 6);
+    writer.setNullField(2, *TIMESTAMP(), 3);
+    writer.setNullField(3, *DECIMAL(10, 2), 0);
+    writer.setNullField(4, *VARCHAR(), 0);
+  });
+  const auto expected = makeRow(5, [](auto& writer) {
+    writer.writeDecimal(0, std::nullopt, 38);
+    writer.writeTimestamp(1, std::nullopt, 6);
+    writer.setNullAt(2);
+    writer.setNullAt(3);
+    writer.setNullAt(4);
+  });
+  EXPECT_EQ(folly::hexlify(actual), folly::hexlify(expected));
+  // 8 bytes of row kind and null bits, 5 slots, 16 bytes of the decimal and
+  // 8 bytes of the timestamp.
+  EXPECT_EQ(actual.size(), 8 + 5 * 8 + 16 + 8);
 }
 
 TEST(PaimonBinaryRowTest, nestedRows) {
