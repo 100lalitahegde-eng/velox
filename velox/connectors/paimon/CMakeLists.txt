@@ -153,6 +153,7 @@ velox_link_libraries(
   velox_paimon_table_handle
   velox_hive_hash
   velox_murmur3_hash32_base
+  velox_functions_utf8_utils
   velox_memory
   velox_vector
   Boost::headers

@@ -43,6 +43,10 @@ velox_add_library(
 
 velox_link_libraries(velox_functions_lib_date_time_formatter velox_type_tz)
 
+velox_add_library(velox_functions_utf8_utils Utf8Utils.cpp HEADERS Utf8Utils.h)
+
+velox_link_libraries(velox_functions_utf8_utils velox_exception Folly::folly)
+
 velox_add_library(
   velox_functions_lib
   ArrayContains.cpp
@@ -62,7 +66,6 @@ velox_add_library(
   StringEncodingUtils.cpp
   SubscriptUtil.cpp
   TimeUtils.cpp
-  Utf8Utils.cpp
   HEADERS
   ApproxMostFrequentStreamSummary.h
   ArrayContains.h
@@ -98,7 +101,6 @@ velox_add_library(
   TimeUtilsCore.h
   ToHex.h
   UpperLower.h
-  Utf8Utils.h
   ZetaDistribution.h
 )
 
@@ -106,6 +108,7 @@ velox_link_libraries(
   velox_functions_lib
   velox_expression
   velox_functions_util
+  velox_functions_utf8_utils
   velox_vector
   velox_type_tz
   velox_common_hyperloglog
