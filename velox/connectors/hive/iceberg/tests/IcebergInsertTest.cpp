@@ -14,6 +14,8 @@
  * limitations under the License.
  */
 
+#include <filesystem>
+
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/connectors/hive/HiveConfig.h"
 #include "velox/connectors/hive/iceberg/IcebergColumnHandle.h"
