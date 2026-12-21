@@ -55,6 +55,51 @@ TEST_F(PaimonBucketFunctionTest, defaultBucketIsAbsOfRemainder) {
       2);
 }
 
+TEST_F(PaimonBucketFunctionTest, nullTimestamps) {
+  const auto timestamps = makeNullableFlatVector<Timestamp>({std::nullopt});
+  const DecodedVector decoded(*timestamps);
+  const PaimonBinaryRowWriter writer({{TIMESTAMP(), 3}, {TIMESTAMP(), 6}});
+
+  auto expected = PaimonBinaryWriter::row(2);
+  expected.setNullAt(0);
+  expected.writeTimestamp(1, std::nullopt, 6);
+  EXPECT_EQ(writer.write({&decoded, &decoded}, 0), expected.complete());
+}
+
+TEST_F(PaimonBucketFunctionTest, charPadding) {
+  const auto strings = makeFlatVector<std::string>({"ab", "日本", "abcde"});
+  const DecodedVector decoded(*strings);
+  // A CHAR(4) field and a VARCHAR field.
+  const PaimonBinaryRowWriter writer({{VARCHAR(), 6, 4}, {VARCHAR()}});
+
+  struct TestParam {
+    vector_size_t row;
+    std::string expectedChar;
+    std::string expectedVarchar;
+
+    std::string debugString() const {
+      return fmt::format(
+          "row {}, expectedChar '{}', expectedVarchar '{}'",
+          row,
+          expectedChar,
+          expectedVarchar);
+    }
+  };
+  const std::vector<TestParam> testSettings = {
+      {0, "ab  ", "ab"},
+      {1, "日本  ", "日本"},
+      {2, "abcde", "abcde"},
+  };
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    auto expected = PaimonBinaryWriter::row(2);
+    expected.writeBinary(0, testData.expectedChar);
+    expected.writeBinary(1, testData.expectedVarchar);
+    EXPECT_EQ(
+        writer.write({&decoded, &decoded}, testData.row), expected.complete());
+  }
+}
+
 TEST_F(PaimonBucketFunctionTest, modOfInteger) {
   const PaimonBucketFunction function(
       PaimonBucketFunctionType::kMod, 4, {{INTEGER()}});
@@ -90,7 +135,7 @@ TEST_F(PaimonBucketFunctionTest, invalidArguments) {
       "Paimon bucket count must be positive");
   VELOX_ASSERT_USER_THROW(
       PaimonBucketFunction(PaimonBucketFunctionType::kDefault, 3, {}),
-      "A Paimon bucket key needs at least a field");
+      "A Paimon BinaryRow key must have at least one field.");
   VELOX_ASSERT_USER_THROW(
       paimonBucketFunctionTypeFromName("hive"),
       "Unsupported Paimon bucket function type: hive");

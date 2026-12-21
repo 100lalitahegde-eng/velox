@@ -48,16 +48,32 @@ velox_link_libraries(
   velox_type
 )
 
-velox_add_library(
+velox_add_library(velox_paimon_binary_row PaimonBinaryRow.cpp HEADERS PaimonBinaryRow.h)
+
+velox_link_libraries(
   velox_paimon_binary_row
-  PaimonBinaryRow.cpp
+  velox_paimon_split
+  velox_type
+  velox_common_base
+  velox_exception
+)
+
+velox_add_library(
+  velox_paimon_bucket_function
   PaimonBucketFunction.cpp
   HEADERS
-  PaimonBinaryRow.h
   PaimonBucketFunction.h
 )
 
-velox_link_libraries(velox_paimon_binary_row velox_core velox_vector velox_type fmt::fmt)
+velox_link_libraries(
+  velox_paimon_bucket_function
+  velox_paimon_binary_row
+  velox_core
+  velox_vector
+  velox_type
+  velox_exception
+  fmt::fmt
+)
 
 velox_add_library(
   velox_paimon_merge_function
@@ -125,7 +141,7 @@ velox_add_library(
 
 velox_link_libraries(
   velox_paimon_connector
-  velox_paimon_binary_row
+  velox_paimon_bucket_function
   velox_paimon_merge_function
   velox_paimon_split
   velox_paimon_table_handle

@@ -275,48 +275,55 @@ struct NestedKeyType {
 std::string writeBinaryRow(
     const std::vector<NestedKeyType>& types,
     const std::vector<ValueRef>& fields) {
-  PaimonBinaryRowBuilder builder(fields.size());
+  auto writer = PaimonBinaryWriter::row(static_cast<int32_t>(fields.size()));
   for (size_t i = 0; i < fields.size(); ++i) {
-    const auto& type = *types[i].type;
+    const auto pos = static_cast<int32_t>(i);
+    const auto& keyType = types[i];
+    const auto& type = *keyType.type;
     const auto& field = fields[i];
+    if (keyType.longDecimal) {
+      std::optional<int128_t> unscaled;
+      if (!field.isNull()) {
+        unscaled = valueAt<int128_t>(field);
+      }
+      writer.writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
+      continue;
+    }
     if (field.isNull()) {
-      builder.setNull(i, types[i].longDecimal);
+      writer.setNullAt(pos);
       continue;
     }
-    if (types[i].shortDecimal) {
-      builder.setShortDecimal(i, valueAt<int64_t>(field));
-      continue;
-    }
-    if (types[i].longDecimal) {
-      builder.setLongDecimal(i, valueAt<int128_t>(field));
+    if (keyType.shortDecimal) {
+      writer.writeDecimal(
+          pos, valueAt<int64_t>(field), getDecimalPrecisionScale(type).first);
       continue;
     }
     switch (type.kind()) {
       case TypeKind::BOOLEAN:
-        builder.setBoolean(i, valueAt<bool>(field));
+        writer.writeBoolean(pos, valueAt<bool>(field));
         break;
       case TypeKind::TINYINT:
-        builder.setByte(i, valueAt<int8_t>(field));
+        writer.writeByte(pos, valueAt<int8_t>(field));
         break;
       case TypeKind::SMALLINT:
-        builder.setShort(i, valueAt<int16_t>(field));
+        writer.writeShort(pos, valueAt<int16_t>(field));
         break;
       case TypeKind::INTEGER:
-        builder.setInt(i, valueAt<int32_t>(field));
+        writer.writeInt(pos, valueAt<int32_t>(field));
         break;
       case TypeKind::BIGINT:
-        builder.setLong(i, valueAt<int64_t>(field));
+        writer.writeLong(pos, valueAt<int64_t>(field));
         break;
       case TypeKind::REAL:
-        builder.setFloat(i, valueAt<float>(field));
+        writer.writeFloat(pos, valueAt<float>(field));
         break;
       case TypeKind::DOUBLE:
-        builder.setDouble(i, valueAt<double>(field));
+        writer.writeDouble(pos, valueAt<double>(field));
         break;
       case TypeKind::VARCHAR:
       case TypeKind::VARBINARY: {
         const auto value = valueAt<StringView>(field);
-        builder.setBytes(i, std::string_view(value.data(), value.size()));
+        writer.writeBinary(pos, std::string_view(value.data(), value.size()));
         break;
       }
       case TypeKind::TIMESTAMP:
@@ -336,7 +343,7 @@ std::string writeBinaryRow(
         VELOX_FAIL("Unknown TypeKind: {}", static_cast<int>(type.kind()));
     }
   }
-  return std::move(builder).finish();
+  return std::string(writer.complete());
 }
 
 // Java HashMaps from the nested keys of rows, which Paimon Java's nested

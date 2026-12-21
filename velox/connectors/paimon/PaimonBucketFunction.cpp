@@ -19,6 +19,8 @@
 #include <fmt/format.h>
 #include <algorithm>
 #include <cstdlib>
+#include <cstring>
+#include <optional>
 #include <random>
 
 #include "velox/common/base/Exceptions.h"
@@ -26,6 +28,33 @@
 
 namespace facebook::velox::connector::paimon {
 namespace {
+
+uint32_t mixK1(uint32_t k1) {
+  k1 *= 0xcc9e2d51;
+  k1 = (k1 << 15) | (k1 >> 17);
+  return k1 * 0x1b873593;
+}
+
+uint32_t mixH1(uint32_t h1, uint32_t k1) {
+  h1 ^= k1;
+  h1 = (h1 << 13) | (h1 >> 19);
+  return h1 * 5 + 0xe6546b64;
+}
+
+// Returns the number of characters of 'text', as Paimon Java's
+// BinaryString.numChars() counts them: UTF-8 code points, not bytes. "日本"
+// has 6 bytes and 2 characters.
+size_t numChars(std::string_view text) {
+  size_t count{0};
+  for (const auto byte : text) {
+    // Counts the first byte of each character and skips its continuation
+    // bytes, which UTF-8 marks as 10xxxxxx.
+    if ((static_cast<uint8_t>(byte) & 0xC0) != 0x80) {
+      ++count;
+    }
+  }
+  return count;
+}
 
 // Java's Math.floorMod.
 template <typename T>
@@ -37,6 +66,149 @@ T floorMod(T value, T divisor) {
 }
 
 } // namespace
+
+int32_t hashByWords(std::string_view bytes) {
+  VELOX_CHECK_EQ(bytes.size() % 4, 0, "BinaryRow size must be whole words");
+  uint32_t h1{42};
+  for (size_t i = 0; i < bytes.size(); i += 4) {
+    uint32_t word;
+    std::memcpy(&word, bytes.data() + i, sizeof(word));
+    h1 = mixH1(h1, mixK1(word));
+  }
+  h1 ^= static_cast<uint32_t>(bytes.size());
+  h1 ^= h1 >> 16;
+  h1 *= 0x85ebca6b;
+  h1 ^= h1 >> 13;
+  h1 *= 0xc2b2ae35;
+  h1 ^= h1 >> 16;
+  return static_cast<int32_t>(h1);
+}
+
+PaimonBinaryRowWriter::PaimonBinaryRowWriter(std::vector<PaimonRowField> fields)
+    : fields_(std::move(fields)) {
+  VELOX_USER_CHECK(
+      !fields_.empty(), "A Paimon BinaryRow key must have at least one field.");
+  for (const auto& field : fields_) {
+    VELOX_USER_CHECK(
+        isSupported(*field.type),
+        "Unsupported type of a Paimon key field: {}",
+        field.type->toString());
+  }
+}
+
+bool PaimonBinaryRowWriter::isSupported(const Type& type) {
+  if (type.isDecimal()) {
+    return true;
+  }
+  switch (type.kind()) {
+    case TypeKind::BOOLEAN:
+    case TypeKind::TINYINT:
+    case TypeKind::SMALLINT:
+    case TypeKind::INTEGER:
+    case TypeKind::BIGINT:
+    case TypeKind::REAL:
+    case TypeKind::DOUBLE:
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY:
+    case TypeKind::TIMESTAMP:
+      return true;
+    default:
+      return false;
+  }
+}
+
+std::string PaimonBinaryRowWriter::write(
+    const std::vector<const DecodedVector*>& values,
+    vector_size_t row) const {
+  VELOX_CHECK_EQ(values.size(), fields_.size());
+  auto writer = PaimonBinaryWriter::row(static_cast<int32_t>(fields_.size()));
+  for (size_t i = 0; i < fields_.size(); ++i) {
+    const auto pos = static_cast<int32_t>(i);
+    const auto& field = fields_[i];
+    const auto& type = *field.type;
+    const auto& decoded = *values[i];
+    if (type.isDecimal()) {
+      const auto precision = getDecimalPrecisionScale(type).first;
+      if (decoded.isNullAt(row)) {
+        if (type.isShortDecimal()) {
+          writer.setNullAt(pos);
+        } else {
+          writer.writeDecimal(pos, std::nullopt, precision);
+        }
+      } else if (type.isShortDecimal()) {
+        writer.writeDecimal(pos, decoded.valueAt<int64_t>(row), precision);
+      } else {
+        writer.writeDecimal(pos, decoded.valueAt<int128_t>(row), precision);
+      }
+      continue;
+    }
+    if (decoded.isNullAt(row)) {
+      if (type.kind() == TypeKind::TIMESTAMP && field.timestampPrecision > 3) {
+        writer.writeTimestamp(pos, std::nullopt, field.timestampPrecision);
+      } else {
+        writer.setNullAt(pos);
+      }
+      continue;
+    }
+    switch (type.kind()) {
+      case TypeKind::BOOLEAN:
+        writer.writeBoolean(pos, decoded.valueAt<bool>(row));
+        break;
+      case TypeKind::TINYINT:
+        writer.writeByte(pos, decoded.valueAt<int8_t>(row));
+        break;
+      case TypeKind::SMALLINT:
+        writer.writeShort(pos, decoded.valueAt<int16_t>(row));
+        break;
+      case TypeKind::INTEGER:
+        writer.writeInt(pos, decoded.valueAt<int32_t>(row));
+        break;
+      case TypeKind::BIGINT:
+        writer.writeLong(pos, decoded.valueAt<int64_t>(row));
+        break;
+      case TypeKind::REAL:
+        writer.writeFloat(pos, decoded.valueAt<float>(row));
+        break;
+      case TypeKind::DOUBLE:
+        writer.writeDouble(pos, decoded.valueAt<double>(row));
+        break;
+      case TypeKind::VARCHAR: {
+        const auto value = decoded.valueAt<StringView>(row);
+        const std::string_view text(value.data(), value.size());
+        if (field.charLength == 0) {
+          writer.writeBinary(pos, text);
+          break;
+        }
+        // Paimon Java stores a CHAR(n) value padded with spaces to n
+        // characters (BinaryStringUtils.toCharacterString), and Velox has no
+        // CHAR type to keep the padding, so pad here to write and hash the
+        // bytes Java does. 'charLength' is n, in characters, so compare it
+        // with the characters of the value, not its bytes.
+        const auto length = numChars(text);
+        if (length >= static_cast<size_t>(field.charLength)) {
+          writer.writeBinary(pos, text);
+          break;
+        }
+        std::string padded(text);
+        padded.append(field.charLength - length, ' ');
+        writer.writeBinary(pos, padded);
+        break;
+      }
+      case TypeKind::VARBINARY: {
+        const auto value = decoded.valueAt<StringView>(row);
+        writer.writeBinary(pos, std::string_view(value.data(), value.size()));
+        break;
+      }
+      case TypeKind::TIMESTAMP:
+        writer.writeTimestamp(
+            pos, decoded.valueAt<Timestamp>(row), field.timestampPrecision);
+        break;
+      default:
+        VELOX_UNREACHABLE("Unsupported type: {}", type.toString());
+    }
+  }
+  return std::string(writer.complete());
+}
 
 PaimonBucketFunctionType paimonBucketFunctionTypeFromName(
     const std::string& name) {
@@ -67,8 +239,6 @@ PaimonBucketFunction::PaimonBucketFunction(
       numBuckets_(numBuckets),
       writer_(std::move(bucketKeyFields)) {
   VELOX_USER_CHECK_GT(numBuckets_, 0, "Paimon bucket count must be positive");
-  VELOX_USER_CHECK(
-      !writer_.fields().empty(), "A Paimon bucket key needs at least a field");
   if (type_ == PaimonBucketFunctionType::kMod) {
     VELOX_USER_CHECK_EQ(
         writer_.fields().size(),
