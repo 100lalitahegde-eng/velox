@@ -953,6 +953,17 @@ columns and by column.</p></td>
 <td><p>The CPU time spent decoding column data. Reported across all columns,
 and by column.</p></td>
 </tr>
+<tr class="row-even"><td><div class="line-block">
+<div class="line">nimble.inputCopyBytes</div>
+<div class="line">nimble.column_&lt;nodeId&gt;.&lt;type&gt;.inputCopyBytes</div>
+</div>
+</td>
+<td><p>bytes</p></td>
+<td><p>The bytes the Nimble decoder copied to join column data that its input
+stream returned in separate pieces, such as a chunk spanning two IOBuf
+segments of a zero-copy read. Reported across all columns and by
+column.</p></td>
+</tr>
 </tbody>
 </table>
 </section>
