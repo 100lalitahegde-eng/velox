@@ -117,6 +117,17 @@ in <code class="docutils literal notranslate"><span class="pre">string</span></c
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">regexp_extract_all</span><span class="p">(</span><span class="s1">'1a 2b 14m'</span><span class="p">,</span> <span class="s1">'(\d+)([a-z]+)'</span><span class="p">,</span> <span class="mi">2</span><span class="p">);</span> <span class="o">--</span> <span class="p">[</span><span class="s1">'a'</span><span class="p">,</span> <span class="s1">'b'</span><span class="p">,</span> <span class="s1">'m'</span><span class="p">]</span>
 </pre></div>
 </div>
+<p>For both signatures, after an empty match the search resumes at the next
+character, i.e. UTF-8 code point, as in Spark:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">regexp_extract_all</span><span class="p">(</span><span class="s1">'ΟΣ'</span><span class="p">,</span> <span class="s1">'x*'</span><span class="p">,</span> <span class="mi">0</span><span class="p">);</span> <span class="o">--</span> <span class="p">[</span><span class="s1">''</span><span class="p">,</span> <span class="s1">''</span><span class="p">,</span> <span class="s1">''</span><span class="p">]</span>
+</pre></div>
+</div>
+<p>Unlike Spark, the search does not resume between the two UTF-16 code units
+of a character outside the Basic Multilingual Plane, such as an emoji, so
+an empty match there is not returned:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">regexp_extract_all</span><span class="p">(</span><span class="s1">'😀'</span><span class="p">,</span> <span class="s1">'x*'</span><span class="p">,</span> <span class="mi">0</span><span class="p">);</span> <span class="o">--</span> <span class="p">[</span><span class="s1">''</span><span class="p">,</span> <span class="s1">''</span><span class="p">]</span> <span class="p">(</span><span class="n">Spark</span> <span class="n">returns</span> <span class="p">[</span><span class="s1">''</span><span class="p">,</span> <span class="s1">''</span><span class="p">,</span> <span class="s1">''</span><span class="p">])</span>
+</pre></div>
+</div>
 </dd></dl>
 
 <dl class="spark function">

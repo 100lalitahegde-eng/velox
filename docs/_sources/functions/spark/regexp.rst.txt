@@ -73,6 +73,17 @@ See https://github.com/google/re2/wiki/Syntax for more information.
 
         SELECT regexp_extract_all('1a 2b 14m', '(\d+)([a-z]+)', 2); -- ['a', 'b', 'm']
 
+    For both signatures, after an empty match the search resumes at the next
+    character, i.e. UTF-8 code point, as in Spark::
+
+        SELECT regexp_extract_all('ΟΣ', 'x*', 0); -- ['', '', '']
+
+    Unlike Spark, the search does not resume between the two UTF-16 code units
+    of a character outside the Basic Multilingual Plane, such as an emoji, so
+    an empty match there is not returned::
+
+        SELECT regexp_extract_all('😀', 'x*', 0); -- ['', ''] (Spark returns ['', '', ''])
+
 .. spark:function:: regexp_instr(string, pattern) -> integer
 
     Returns the 1-based character position of the first substring in ``string``
