@@ -131,11 +131,9 @@ class QueryConfig {
   /// If true, operations that render a TIMESTAMP WITH TIME ZONE ignore the
   /// stored time zone label and use the session time zone, so values that
   /// compare equal produce equal results. If false, they use each value's
-  /// stored time zone label. The timezone_hour and timezone_minute functions
-  /// always report the offset stored in the value. When
-  /// adjust_timestamp_to_session_timezone is false, casts to TIMESTAMP use the
-  /// session zone when this property is true and the stored zone when it is
-  /// false.
+  /// stored time zone label. When adjust_timestamp_to_session_timezone is
+  /// false, casts to TIMESTAMP use the session zone when this property is true
+  /// and the stored zone when it is false.
   VELOX_QUERY_CONFIG_PROPERTY(
       kIgnoreTimeZoneLabel,
       "ignore_time_zone_label",

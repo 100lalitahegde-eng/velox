@@ -88,10 +88,8 @@ Generic Configuration
      - false
      - Selects whether to ignore a TIMESTAMP WITH TIME ZONE value's stored time zone label. If true, values render the
        UTC instant in the session time zone, so values that compare equal produce equal results. If false, each value
-       renders using its stored time zone label. Covers field extraction (except ``timezone_hour`` and
-       ``timezone_minute``, which report
-       the offset stored in the value), formatting, date arithmetic, and ``CAST`` to ``VARCHAR``, ``DATE``, ``TIME``
-       and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
+       renders using its stored time zone label. Covers field extraction, formatting, date arithmetic, and ``CAST`` to
+       ``VARCHAR``, ``DATE``, ``TIME`` and ``TIMESTAMP``. Of the interval operators only ``INTERVAL YEAR TO MONTH`` is affected; ``INTERVAL DAY TO
        SECOND`` operates on milliseconds and never consults a time zone. For ``CAST`` to ``TIMESTAMP``,
        ``adjust_timestamp_to_session_timezone=true`` returns the UTC instant. When that property is false, this
        property selects the session or stored time zone.
