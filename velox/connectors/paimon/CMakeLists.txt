@@ -83,6 +83,10 @@ velox_link_libraries(
   velox_exception
 )
 
+velox_add_library(velox_paimon_special_fields PaimonSpecialFields.cpp HEADERS PaimonSpecialFields.h)
+
+velox_link_libraries(velox_paimon_special_fields velox_dwio_common velox_type velox_exception)
+
 velox_add_library(
   velox_paimon_merge_function
   PaimonFieldAggregator.cpp
