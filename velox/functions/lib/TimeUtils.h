@@ -44,12 +44,9 @@ namespace facebook::velox::functions {
 
 extern const folly::F14FastMap<std::string, int8_t> kDayOfWeekNames;
 
-/// Returns the configured session time zone, or GMT when it is unset.
-FOLLY_ALWAYS_INLINE const tz::TimeZone* getSessionTimeZone(
-    std::string_view sessionTimeZoneName) {
-  return sessionTimeZoneName.empty() ? tz::locateZone(0)
-                                     : tz::locateZone(sessionTimeZoneName);
-}
+/// Returns the name of the session time zone of the query, or of GMT when it
+/// is unset.
+std::string getSessionTimeZoneName(const core::QueryConfig& config);
 
 /// Returns the session time zone of the query, or GMT when it is unset.
 const tz::TimeZone* getSessionTimeZone(const core::QueryConfig& config);
