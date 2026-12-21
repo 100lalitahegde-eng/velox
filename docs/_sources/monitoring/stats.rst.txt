@@ -681,10 +681,3 @@ engines, a merged split reads each file once and reports only IO stats.
      - nanos
      - The CPU time spent decoding column data. Reported across all columns,
        and by column.
-   * - | nimble.inputCopyBytes
-       | nimble.column_<nodeId>.<type>.inputCopyBytes
-     - bytes
-     - The bytes the Nimble decoder copied to join column data that its input
-       stream returned in separate pieces, such as a chunk spanning two IOBuf
-       segments of a zero-copy read. Reported across all columns and by
-       column.
