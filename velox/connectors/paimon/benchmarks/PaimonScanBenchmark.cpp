@@ -124,7 +124,7 @@ struct ScanCase {
   std::string name;
   // Fraction of the keys that each sorted run after the first updates. Empty
   // for a table of one sorted run.
-  std::vector<double> updateFractions;
+  std::vector<double> updateFractions{};
   // Number of files of the first sorted run, which split its keys in ranges.
   int32_t numBaseFiles{1};
   // Fraction of the rows of the files of the first sorted run that their
@@ -135,7 +135,7 @@ struct ScanCase {
   // Whether the updates leave about half of their values null, as partial
   // updates do.
   bool partialUpdates{false};
-  std::unordered_map<std::string, std::string> options;
+  std::unordered_map<std::string, std::string> options{};
 };
 
 std::vector<ScanCase> scanCases() {
