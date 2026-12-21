@@ -30,6 +30,8 @@ class FixedPointPlanNodesTest : public testing::Test,
  protected:
   static void SetUpTestCase() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
+    Type::registerSerDe();
+    PlanNode::registerSerDe();
   }
 
   // Nodes are built by hand rather than through PlanBuilder because most of
@@ -389,6 +391,76 @@ TEST_F(FixedPointPlanNodesTest, validation) {
               .maxIterations = 5, .errorWhenMaxIterationReached = false},
           "n"),
       "initial plan must not read state");
+}
+
+// Declarations require a non-null ROW schema, and FixedPointNode rejects null
+// entries.
+TEST_F(FixedPointPlanNodesTest, malformedDeclarations) {
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<VectorStateDeclaration>("n", nullptr),
+      "VectorStateDeclaration schema must not be null: n");
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<HashTableStateDeclaration>(
+          "h", nullptr, std::vector<std::string>{"k"}),
+      "HashTableStateDeclaration schema must not be null: h");
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<FixedPointNode>(
+          "fp",
+          std::vector<StateDeclarationPtr>{declaration(), nullptr},
+          std::vector<PlanNodePtr>{stateSource()},
+          noConvergence(),
+          "n"),
+      "FixedPointNode: a state entry must not be null");
+
+  const auto serialized =
+      fixedPoint({stateSource()}, noConvergence())->serialize();
+  {
+    auto plan = serialized;
+    plan["stateDeclarations"][0]["schema"] = BIGINT()->serialize();
+    VELOX_ASSERT_USER_THROW(
+        ISerializable::deserialize<PlanNode>(plan, pool()),
+        "StateDeclaration schema must be a ROW type: n");
+  }
+  {
+    auto plan = serialized;
+    plan["stateDeclarations"][0]["initialPlan"] = BIGINT()->serialize();
+    VELOX_ASSERT_USER_THROW(
+        ISerializable::deserialize<PlanNode>(plan, pool()),
+        "StateDeclaration initialPlan must be a PlanNode: n");
+  }
+  {
+    auto plan = serialized;
+    plan["stateDeclarations"][0]["type"] = "matrix";
+    VELOX_ASSERT_USER_THROW(
+        ISerializable::deserialize<PlanNode>(plan, pool()),
+        "Unknown StateDeclaration type: matrix");
+  }
+}
+
+// StateSource and StateHashJoin require a ROW output type.
+TEST_F(FixedPointPlanNodesTest, malformedStateNodes) {
+  {
+    auto plan = stateSource()->serialize();
+    plan["outputType"] = BIGINT()->serialize();
+    VELOX_ASSERT_USER_THROW(
+        ISerializable::deserialize<PlanNode>(plan, pool()),
+        "StateSource output type must be a ROW type: n");
+  }
+
+  const auto probe = stateSource();
+  VELOX_ASSERT_USER_THROW(
+      std::make_shared<StateHashJoinNode>(
+          "j", "h", std::vector<std::string>{"x"}, nullptr, probe),
+      "StateHashJoin output type must not be null: h");
+  {
+    auto plan = std::make_shared<StateHashJoinNode>(
+                    "j", "h", std::vector<std::string>{"x"}, schema_, probe)
+                    ->serialize();
+    plan["outputType"] = BIGINT()->serialize();
+    VELOX_ASSERT_USER_THROW(
+        ISerializable::deserialize<PlanNode>(plan, pool()),
+        "StateHashJoin output type must be a ROW type: h");
+  }
 }
 
 // The body and the convergence are each one logical plan cut at its shuffles.

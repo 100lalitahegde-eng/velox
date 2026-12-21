@@ -95,10 +95,7 @@ class VectorStateDeclaration : public StateDeclaration {
       std::string name,
       RowTypePtr schema,
       PlanNodePtr initialPlan = nullptr,
-      bool append = false)
-      : StateDeclaration{std::move(name), std::move(initialPlan)},
-        schema_{std::move(schema)},
-        append_{append} {}
+      bool append = false);
 
   const RowTypePtr& schema() const {
     return schema_;

@@ -191,8 +191,13 @@ FixedPointNode::FixedPointNode(
       body_{std::move(body)},
       convergenceConfig_{std::move(convergenceConfig)},
       outputStateEntry_{std::move(outputStateEntry)},
-      outputOnWorkerZero_{outputOnWorkerZero},
-      outputType_{outputEntrySchema(stateDeclarations_, outputStateEntry_)} {
+      outputOnWorkerZero_{outputOnWorkerZero} {
+  // Every check below reads the declarations.
+  for (const auto& declaration : stateDeclarations_) {
+    VELOX_USER_CHECK_NOT_NULL(
+        declaration, "FixedPointNode: a state entry must not be null");
+  }
+  outputType_ = outputEntrySchema(stateDeclarations_, outputStateEntry_);
   // Contradictions in the config itself are reported before anything validates
   // the structure they describe, so the message names the contradiction rather
   // than a consequence of it.
@@ -924,16 +929,24 @@ std::shared_ptr<const StateDeclaration> StateDeclaration::deserialize(
     void* context) {
   const auto type = obj["type"].asString();
   auto name = obj["name"].asString();
+  // An object of another registered class, such as a type that is not a ROW,
+  // deserializes to null.
   PlanNodePtr initialPlan;
   if (obj.count("initialPlan") != 0u) {
     initialPlan =
         ISerializable::deserialize<PlanNode>(obj["initialPlan"], context);
+    VELOX_USER_CHECK_NOT_NULL(
+        initialPlan,
+        "StateDeclaration initialPlan must be a PlanNode: {}",
+        name);
   }
   auto schema = ISerializable::deserialize<RowType>(obj["schema"]);
+  VELOX_USER_CHECK_NOT_NULL(
+      schema, "StateDeclaration schema must be a ROW type: {}", name);
   if (type == "vector") {
     return std::make_shared<VectorStateDeclaration>(
         std::move(name),
-        schema,
+        std::move(schema),
         std::move(initialPlan),
         obj["append"].asBool());
   }
@@ -941,9 +954,26 @@ std::shared_ptr<const StateDeclaration> StateDeclaration::deserialize(
     auto keyColumns =
         ISerializable::deserialize<std::vector<std::string>>(obj["keyColumns"]);
     return std::make_shared<HashTableStateDeclaration>(
-        std::move(name), schema, std::move(keyColumns), std::move(initialPlan));
+        std::move(name),
+        std::move(schema),
+        std::move(keyColumns),
+        std::move(initialPlan));
   }
-  VELOX_FAIL("Unknown StateDeclaration type: {}", type);
+  VELOX_USER_FAIL("Unknown StateDeclaration type: {}", type);
+}
+
+VectorStateDeclaration::VectorStateDeclaration(
+    std::string name,
+    RowTypePtr schema,
+    PlanNodePtr initialPlan,
+    bool append)
+    : StateDeclaration{std::move(name), std::move(initialPlan)},
+      schema_{std::move(schema)},
+      append_{append} {
+  VELOX_USER_CHECK_NOT_NULL(
+      schema_,
+      "VectorStateDeclaration schema must not be null: {}",
+      this->name());
 }
 
 folly::dynamic VectorStateDeclaration::serialize() const {
@@ -974,6 +1004,10 @@ HashTableStateDeclaration::HashTableStateDeclaration(
     : StateDeclaration{std::move(name), std::move(initialPlan)},
       schema_{std::move(schema)},
       keyColumns_{std::move(keyColumns)} {
+  VELOX_USER_CHECK_NOT_NULL(
+      schema_,
+      "HashTableStateDeclaration schema must not be null: {}",
+      this->name());
   VELOX_USER_CHECK(
       !keyColumns_.empty(),
       "HashTableStateDeclaration requires at least one key column for entry: {}",
@@ -1299,12 +1333,17 @@ folly::dynamic StateSourceNode::serialize() const {
 PlanNodePtr StateSourceNode::create(
     const folly::dynamic& obj,
     void* /*context*/) {
+  auto stateName = obj["stateName"].asString();
+  // A registered type that is not a ROW deserializes to null.
+  auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType, "StateSource output type must be a ROW type: {}", stateName);
   return std::make_shared<StateSourceNode>(
       obj["id"].asString(),
-      obj["stateName"].asString(),
+      std::move(stateName),
       ISerializable::deserialize<std::vector<std::string>>(obj["stateColumns"]),
       obj["delta"].asBool(),
-      ISerializable::deserialize<RowType>(obj["outputType"]));
+      std::move(outputType));
 }
 
 StateHashJoinNode::StateHashJoinNode(
@@ -1318,6 +1357,10 @@ StateHashJoinNode::StateHashJoinNode(
       probeKeys_{std::move(probeKeys)},
       outputType_{std::move(outputType)},
       sources_{std::move(source)} {
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType_,
+      "StateHashJoin output type must not be null: {}",
+      stateName_);
   VELOX_USER_CHECK_NOT_NULL(
       sources_[0], "StateHashJoin requires a non-null probe source");
   VELOX_USER_CHECK(
@@ -1386,11 +1429,18 @@ void StateHashJoinNode::addDetails(std::stringstream& stream) const {
 PlanNodePtr StateHashJoinNode::create(
     const folly::dynamic& obj,
     void* context) {
+  auto stateName = obj["stateName"].asString();
+  // A registered type that is not a ROW deserializes to null.
+  auto outputType = ISerializable::deserialize<RowType>(obj["outputType"]);
+  VELOX_USER_CHECK_NOT_NULL(
+      outputType,
+      "StateHashJoin output type must be a ROW type: {}",
+      stateName);
   return std::make_shared<StateHashJoinNode>(
       obj["id"].asString(),
-      obj["stateName"].asString(),
+      std::move(stateName),
       ISerializable::deserialize<std::vector<std::string>>(obj["probeKeys"]),
-      ISerializable::deserialize<RowType>(obj["outputType"]),
+      std::move(outputType),
       deserializeSingleSource(obj, context));
 }
 
