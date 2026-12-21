@@ -16,36 +16,474 @@
 
 #include "velox/connectors/paimon/PaimonBucketFunction.h"
 
-#include <fmt/format.h>
 #include <algorithm>
+#include <bit>
+#include <cctype>
 #include <cstdlib>
 #include <cstring>
-#include <optional>
+#include <limits>
 #include <random>
+#include <unordered_set>
+
+#include <fmt/ranges.h>
+#include <folly/String.h>
 
 #include "velox/common/base/Exceptions.h"
-#include "velox/vector/ComplexVector.h"
+#include "velox/functions/lib/HiveHash.h"
+#include "velox/vector/FlatVector.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
 
-uint32_t mixK1(uint32_t k1) {
-  k1 *= 0xcc9e2d51;
-  k1 = (k1 << 15) | (k1 >> 17);
-  return k1 * 0x1b873593;
+using functions::HiveHash;
+
+// Returns true if 'names' has 'name'.
+bool contains(const std::vector<std::string>& names, std::string_view name) {
+  return std::find(names.begin(), names.end(), name) != names.end();
 }
 
-uint32_t mixH1(uint32_t h1, uint32_t k1) {
-  h1 ^= k1;
-  h1 = (h1 << 13) | (h1 >> 19);
-  return h1 * 5 + 0xe6546b64;
+// Returns the columns that a 'bucket-key' option lists. Java splits the option
+// with String.split(","), which drops trailing empty names, and does not trim
+// the names.
+std::vector<std::string> parseBucketKeyOption(
+    const RowType& rowType,
+    const std::vector<std::string>& partitionKeys,
+    const std::vector<std::string>& primaryKeys,
+    std::string_view option) {
+  const bool whitespaceOnly =
+      std::all_of(option.begin(), option.end(), [](char character) {
+        return std::isspace(static_cast<unsigned char>(character));
+      });
+  // A blank option, such as 'bucket-key' = '' in the table options, is not an
+  // error. Paimon Java's TableSchema.originalBucketKeys() treats it as unset
+  // (StringUtils.isNullOrWhitespaceOnly), and the bucket key falls back to the
+  // primary keys.
+  if (whitespaceOnly) {
+    return {};
+  }
+  std::vector<std::string_view> names;
+  folly::split(',', option, names);
+  while (!names.empty() && names.back().empty()) {
+    names.pop_back();
+  }
+  std::vector<std::string> keys;
+  keys.reserve(names.size());
+  std::unordered_set<std::string> uniqueKeys;
+  for (const auto name : names) {
+    std::string key{name};
+    VELOX_USER_CHECK(
+        rowType.containsChild(key),
+        "Paimon bucket key must be a column of the table: {}",
+        key);
+    VELOX_USER_CHECK(
+        !contains(partitionKeys, key),
+        "Paimon bucket key must not be a partition column: {}",
+        key);
+    if (!primaryKeys.empty()) {
+      VELOX_USER_CHECK(
+          contains(primaryKeys, key),
+          "Paimon bucket key of a primary-key table must be a primary key: {}",
+          key);
+    }
+    VELOX_USER_CHECK(
+        uniqueKeys.insert(key).second, "Duplicate Paimon bucket key: {}", key);
+    keys.push_back(std::move(key));
+  }
+  return keys;
+}
+
+} // namespace
+
+std::string paimonBucketFunctionTypeString(PaimonBucketFunctionType type) {
+  switch (type) {
+    case PaimonBucketFunctionType::kDefault:
+      return "default";
+    case PaimonBucketFunctionType::kMod:
+      return "mod";
+    case PaimonBucketFunctionType::kHive:
+      return "hive";
+    default:
+      VELOX_FAIL(
+          "Unknown PaimonBucketFunctionType: {}", static_cast<int>(type));
+  }
+}
+
+PaimonBucketFunctionType paimonBucketFunctionTypeFromString(
+    std::string_view value) {
+  std::string lower{value};
+  folly::toLowerAscii(lower);
+  for (const auto type :
+       {PaimonBucketFunctionType::kDefault,
+        PaimonBucketFunctionType::kMod,
+        PaimonBucketFunctionType::kHive}) {
+    if (lower == paimonBucketFunctionTypeString(type)) {
+      return type;
+    }
+  }
+  VELOX_USER_FAIL("Unknown Paimon bucket function type: {}", value);
+}
+
+std::vector<std::string> paimonBucketKeys(
+    const RowType& rowType,
+    const std::vector<std::string>& partitionKeys,
+    const std::vector<std::string>& primaryKeys,
+    const std::unordered_map<std::string, std::string>& options) {
+  std::vector<std::string> keys;
+  if (const auto it = options.find("bucket-key"); it != options.end()) {
+    keys =
+        parseBucketKeyOption(rowType, partitionKeys, primaryKeys, it->second);
+  }
+  // Without a bucket key option, Paimon Java's TableSchema uses the primary
+  // keys that are not partition columns (TableSchema.trimmedPrimaryKeys()).
+  // All rows of a primary key then land in one bucket of their partition,
+  // which merging the rows of a key on read needs. An append-only table has
+  // no primary keys, so it must set the option.
+  if (keys.empty()) {
+    VELOX_USER_CHECK(
+        !primaryKeys.empty(),
+        "Paimon append-only table with a fixed number of buckets must set the 'bucket-key' option");
+    for (const auto& key : primaryKeys) {
+      if (!contains(partitionKeys, key)) {
+        keys.push_back(key);
+      }
+    }
+    VELOX_USER_CHECK(
+        !keys.empty(),
+        "Paimon primary keys must not all be partition columns: [{}]",
+        fmt::join(primaryKeys, ", "));
+  }
+  for (const auto& key : keys) {
+    VELOX_USER_CHECK(
+        rowType.findChild(key)->isPrimitiveType(),
+        "Paimon bucket key must not be an ARRAY, MAP or ROW column: {}",
+        key);
+  }
+  return keys;
+}
+
+namespace {
+
+// Returns true if a bucket key column may have 'type'.
+bool isBucketKeyType(const Type& type) {
+  if (type.isDate() || type.isDecimal()) {
+    return true;
+  }
+  static const std::vector<TypePtr> kTypes = {
+      BOOLEAN(),
+      TINYINT(),
+      SMALLINT(),
+      INTEGER(),
+      BIGINT(),
+      REAL(),
+      DOUBLE(),
+      VARCHAR(),
+      VARBINARY(),
+      TIMESTAMP(),
+  };
+  return std::any_of(kTypes.begin(), kTypes.end(), [&](const auto& keyType) {
+    return *keyType == type;
+  });
+}
+
+// Checks that the function 'type' of 'numBuckets' buckets takes the bucket key
+// 'keys'.
+void checkBucketFunction(
+    PaimonBucketFunctionType type,
+    int32_t numBuckets,
+    const std::vector<PaimonBucketFunction::Key>& keys) {
+  // The number of buckets need not be a power of two. Paimon Java's 'bucket'
+  // option takes any positive number for a table with a fixed number of
+  // buckets (-1 and -2 select the dynamic and postpone bucket modes, which
+  // have no bucket function), and each function takes the hash or key modulo
+  // the number, not a bit mask.
+  VELOX_USER_CHECK_GT(
+      numBuckets, 0, "Paimon table must have a positive number of buckets");
+  VELOX_USER_CHECK(!keys.empty(), "Paimon bucket key must have a column");
+  for (const auto& key : keys) {
+    VELOX_USER_CHECK(
+        isBucketKeyType(*key.type),
+        "Type of a Paimon bucket key is not supported: {}",
+        key.type->toString());
+    if (key.type->isTimestamp()) {
+      VELOX_USER_CHECK_GE(
+          key.timestampPrecision,
+          0,
+          "Precision of a Paimon TIMESTAMP bucket key must be from 0 to 9");
+      VELOX_USER_CHECK_LE(
+          key.timestampPrecision,
+          9,
+          "Precision of a Paimon TIMESTAMP bucket key must be from 0 to 9");
+    }
+    VELOX_USER_CHECK_GE(
+        key.charLength, 0, "Length of a Paimon CHAR bucket key is negative");
+    if (key.charLength > 0) {
+      VELOX_USER_CHECK(
+          *key.type == *VARCHAR(),
+          "Paimon CHAR bucket key must be a VARCHAR column: {}",
+          key.type->toString());
+    }
+  }
+  switch (type) {
+    case PaimonBucketFunctionType::kDefault:
+      return;
+    case PaimonBucketFunctionType::kMod: {
+      VELOX_USER_CHECK_EQ(
+          keys.size(),
+          1,
+          "Paimon bucket function 'mod' must have a bucket key of one column");
+      const auto& keyType = *keys[0].type;
+      VELOX_USER_CHECK(
+          keyType == *INTEGER() || keyType == *BIGINT(),
+          "Paimon bucket function 'mod' must have an INTEGER or BIGINT bucket key: {}",
+          keyType.toString());
+      return;
+    }
+    case PaimonBucketFunctionType::kHive:
+      for (const auto& key : keys) {
+        VELOX_USER_CHECK(
+            !key.type->isTimestamp(),
+            "Paimon bucket function 'hive' must not have a TIMESTAMP bucket key");
+      }
+      return;
+    default:
+      VELOX_FAIL(
+          "Unknown PaimonBucketFunctionType: {}", static_cast<int>(type));
+  }
+}
+
+// Returns Paimon Java's BinaryRow.hashCode of 'row', which is
+// MurmurHashUtils.hashBytesByWords with seed 42: the Murmur3 hash of the
+// little-endian 4-byte words of the row. A row takes a multiple of 8 bytes.
+int32_t binaryRowHashCode(std::string_view row) {
+  VELOX_DCHECK_EQ(row.size() % 8, 0);
+  uint32_t hash{42};
+  for (size_t offset = 0; offset < row.size(); offset += sizeof(uint32_t)) {
+    uint32_t word;
+    std::memcpy(&word, row.data() + offset, sizeof(word));
+    word *= 0xcc9e2d51;
+    word = std::rotl(word, 15);
+    word *= 0x1b873593;
+    hash ^= word;
+    hash = std::rotl(hash, 13);
+    hash = hash * 5 + 0xe6546b64;
+  }
+  hash ^= static_cast<uint32_t>(row.size());
+  hash ^= hash >> 16;
+  hash *= 0x85ebca6b;
+  hash ^= hash >> 13;
+  hash *= 0xc2b2ae35;
+  hash ^= hash >> 16;
+  return static_cast<int32_t>(hash);
+}
+
+// Writes the value of 'key' in row 'row' of 'decoded' to field 'pos' of the
+// BinaryRow that 'writer' writes, as Paimon Java's projection of the bucket
+// key does.
+void writeKey(
+    const PaimonBucketFunction::Key& key,
+    const DecodedVector& decoded,
+    vector_size_t row,
+    int32_t pos,
+    PaimonBinaryWriter& writer) {
+  const auto& type = *key.type;
+  // A null decimal of precision over 18 and a null timestamp of precision
+  // over 3 still take their bytes of the variable-length part.
+  if (decoded.isNullAt(row)) {
+    if (type.isLongDecimal()) {
+      writer.writeDecimal(
+          pos, std::nullopt, getDecimalPrecisionScale(type).first);
+    } else if (type.isTimestamp() && key.timestampPrecision > 3) {
+      writer.writeTimestamp(pos, std::nullopt, key.timestampPrecision);
+    } else {
+      writer.setNullAt(pos);
+    }
+    return;
+  }
+  if (type.isDecimal()) {
+    const int128_t unscaled = type.isShortDecimal()
+        ? decoded.valueAt<int64_t>(row)
+        : decoded.valueAt<int128_t>(row);
+    writer.writeDecimal(pos, unscaled, getDecimalPrecisionScale(type).first);
+    return;
+  }
+  switch (type.kind()) {
+    case TypeKind::BOOLEAN:
+      writer.writeBoolean(pos, decoded.valueAt<bool>(row));
+      return;
+    case TypeKind::TINYINT:
+      writer.writeByte(pos, decoded.valueAt<int8_t>(row));
+      return;
+    case TypeKind::SMALLINT:
+      writer.writeShort(pos, decoded.valueAt<int16_t>(row));
+      return;
+    case TypeKind::INTEGER:
+      writer.writeInt(pos, decoded.valueAt<int32_t>(row));
+      return;
+    case TypeKind::BIGINT:
+      writer.writeLong(pos, decoded.valueAt<int64_t>(row));
+      return;
+    case TypeKind::REAL:
+      writer.writeFloat(pos, decoded.valueAt<float>(row));
+      return;
+    case TypeKind::DOUBLE:
+      writer.writeDouble(pos, decoded.valueAt<double>(row));
+      return;
+    case TypeKind::VARCHAR:
+    case TypeKind::VARBINARY: {
+      // An inline StringView holds its bytes.
+      const auto value = decoded.valueAt<StringView>(row);
+      writer.writeBinary(pos, value);
+      return;
+    }
+    case TypeKind::TIMESTAMP:
+      writer.writeTimestamp(
+          pos, decoded.valueAt<Timestamp>(row), key.timestampPrecision);
+      return;
+    default:
+      VELOX_UNREACHABLE("Unexpected type of a bucket key: {}", type.toString());
+  }
+}
+
+// Returns Math.floorMod(value, numBuckets) for a positive 'numBuckets'.
+template <typename T>
+uint32_t floorMod(T value, int32_t numBuckets) {
+  const auto remainder = value % numBuckets;
+  return static_cast<uint32_t>(
+      remainder < 0 ? remainder + numBuckets : remainder);
+}
+
+// Sets 'buckets' to the buckets of the mod function of the first 'numRows'
+// keys of 'decoded', of type 'T'. A null key goes to bucket 0, as Paimon Java
+// reads the slot of a null field, which holds 0.
+template <typename T>
+void modBuckets(
+    const DecodedVector& decoded,
+    vector_size_t numRows,
+    int32_t numBuckets,
+    std::vector<uint32_t>& buckets) {
+  if (!decoded.mayHaveNulls()) {
+    for (vector_size_t row = 0; row < numRows; ++row) {
+      buckets[row] = floorMod(decoded.valueAt<T>(row), numBuckets);
+    }
+    return;
+  }
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    buckets[row] = decoded.isNullAt(row)
+        ? 0
+        : floorMod(decoded.valueAt<T>(row), numBuckets);
+  }
+}
+
+// Returns Paimon Java's HiveHasher.normalizeDecimal(value).hashCode() of the
+// decimal 'unscaled' / 10^'scale'. Normalizing drops the trailing zeros after
+// the decimal point. It would also round a value of more than 38 digits,
+// which a decimal does not have. BigDecimal's hashCode is 31 times the hash
+// code of the unscaled BigInteger, whose magnitude hashes as big-endian ints,
+// plus the scale.
+uint32_t hiveDecimalHash(int128_t unscaled, int32_t scale) {
+  if (unscaled == 0) {
+    return 0;
+  }
+  while (scale > 0 && unscaled % 10 == 0) {
+    unscaled /= 10;
+    --scale;
+  }
+  const bool negative = unscaled < 0;
+  const auto magnitude = negative ? -static_cast<uint128_t>(unscaled)
+                                  : static_cast<uint128_t>(unscaled);
+  // Leading zero words leave the hash 0, as if BigInteger skipped them.
+  uint32_t hash{0};
+  for (int32_t shift = 96; shift >= 0; shift -= 32) {
+    hash = 31 * hash + static_cast<uint32_t>(magnitude >> shift);
+  }
+  if (negative) {
+    hash = 0 - hash;
+  }
+  return 31 * hash + static_cast<uint32_t>(scale);
+}
+
+// Folds the Hive hashes of the decimals of 'decoded', of 'type', into
+// 'hashes'.
+void hashHiveDecimals(
+    const Type& type,
+    const DecodedVector& decoded,
+    vector_size_t numRows,
+    bool mix,
+    std::vector<uint32_t>& hashes) {
+  VELOX_CHECK_GE(hashes.size(), static_cast<size_t>(numRows));
+  const auto scale = getDecimalPrecisionScale(type).second;
+  for (vector_size_t row = 0; row < numRows; ++row) {
+    uint32_t hash{0};
+    if (!decoded.isNullAt(row)) {
+      const int128_t unscaled = type.isShortDecimal()
+          ? decoded.valueAt<int64_t>(row)
+          : decoded.valueAt<int128_t>(row);
+      hash = hiveDecimalHash(unscaled, scale);
+    }
+    HiveHash::mergeHash(mix, hash, hashes[row]);
+  }
+}
+
+// Folds the Hive hashes of the values of 'decoded', of 'type', into 'hashes',
+// as Paimon Java's HiveBucketFunction does: both zeros hash as 0.
+void hashHiveValues(
+    const Type& type,
+    const DecodedVector& decoded,
+    const SelectivityVector& rows,
+    bool mix,
+    std::vector<uint32_t>& hashes) {
+  if (type.isDecimal()) {
+    hashHiveDecimals(type, decoded, rows.size(), mix, hashes);
+    return;
+  }
+  constexpr auto kNormalize = HiveHash::ZeroMode::kNormalize;
+  switch (type.kind()) {
+    case TypeKind::BOOLEAN:
+      HiveHash::hashPrimitive<TypeKind::BOOLEAN, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    case TypeKind::TINYINT:
+      HiveHash::hashPrimitive<TypeKind::TINYINT, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    case TypeKind::SMALLINT:
+      HiveHash::hashPrimitive<TypeKind::SMALLINT, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    case TypeKind::INTEGER:
+      HiveHash::hashPrimitive<TypeKind::INTEGER, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    case TypeKind::BIGINT:
+      HiveHash::hashPrimitive<TypeKind::BIGINT, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    case TypeKind::REAL:
+      HiveHash::hashPrimitive<TypeKind::REAL, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    case TypeKind::DOUBLE:
+      HiveHash::hashPrimitive<TypeKind::DOUBLE, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    case TypeKind::VARCHAR:
+      HiveHash::hashPrimitive<TypeKind::VARCHAR, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    case TypeKind::VARBINARY:
+      HiveHash::hashPrimitive<TypeKind::VARBINARY, kNormalize>(
+          decoded, rows, mix, hashes);
+      return;
+    default:
+      VELOX_UNREACHABLE(
+          "Unexpected type of a Hive bucket key: {}", type.toString());
+  }
 }
 
 // Returns the number of characters of 'text', as Paimon Java's
-// BinaryString.numChars() counts them: UTF-8 code points, not bytes. "日本"
-// has 6 bytes and 2 characters.
-size_t numChars(std::string_view text) {
-  size_t count{0};
+// BinaryString.numChars() counts them: UTF-8 code points, not bytes.
+int32_t numChars(std::string_view text) {
+  int32_t count{0};
   for (const auto byte : text) {
     // Counts the first byte of each character and skips its continuation
     // bytes, which UTF-8 marks as 10xxxxxx.
@@ -56,366 +494,216 @@ size_t numChars(std::string_view text) {
   return count;
 }
 
-// Java's Math.floorMod.
-template <typename T>
-T floorMod(T value, T divisor) {
-  const T remainder = value % divisor;
-  return (remainder != 0 && ((remainder < 0) != (divisor < 0)))
-      ? remainder + divisor
-      : remainder;
-}
-
 } // namespace
 
-int32_t hashByWords(std::string_view bytes) {
-  VELOX_CHECK_EQ(bytes.size() % 4, 0, "BinaryRow size must be whole words");
-  uint32_t h1{42};
-  for (size_t i = 0; i < bytes.size(); i += 4) {
-    uint32_t word;
-    std::memcpy(&word, bytes.data() + i, sizeof(word));
-    h1 = mixH1(h1, mixK1(word));
+VectorPtr padPaimonChars(
+    const VectorPtr& values,
+    int32_t charLength,
+    memory::MemoryPool* pool) {
+  VELOX_CHECK_GT(charLength, 0);
+  VELOX_CHECK_EQ(values->typeKind(), TypeKind::VARCHAR);
+  const auto numRows = values->size();
+  const SelectivityVector rows(numRows);
+  const DecodedVector decoded(*values, rows);
+  const auto length = [&](vector_size_t row) {
+    const auto value = decoded.valueAt<StringView>(row);
+    return numChars(std::string_view(value.data(), value.size()));
+  };
+  bool needsPadding{false};
+  for (vector_size_t row = 0; row < numRows && !needsPadding; ++row) {
+    needsPadding = !decoded.isNullAt(row) && length(row) < charLength;
   }
-  h1 ^= static_cast<uint32_t>(bytes.size());
-  h1 ^= h1 >> 16;
-  h1 *= 0x85ebca6b;
-  h1 ^= h1 >> 13;
-  h1 *= 0xc2b2ae35;
-  h1 ^= h1 >> 16;
-  return static_cast<int32_t>(h1);
-}
-
-PaimonBinaryRowWriter::PaimonBinaryRowWriter(std::vector<PaimonRowField> fields)
-    : fields_(std::move(fields)) {
-  VELOX_USER_CHECK(
-      !fields_.empty(), "A Paimon BinaryRow key must have at least one field.");
-  for (const auto& field : fields_) {
-    VELOX_USER_CHECK(
-        isSupported(*field.type),
-        "Unsupported type of a Paimon key field: {}",
-        field.type->toString());
+  if (!needsPadding) {
+    return values;
   }
-}
-
-bool PaimonBinaryRowWriter::isSupported(const Type& type) {
-  if (type.isDecimal()) {
-    return true;
-  }
-  switch (type.kind()) {
-    case TypeKind::BOOLEAN:
-    case TypeKind::TINYINT:
-    case TypeKind::SMALLINT:
-    case TypeKind::INTEGER:
-    case TypeKind::BIGINT:
-    case TypeKind::REAL:
-    case TypeKind::DOUBLE:
-    case TypeKind::VARCHAR:
-    case TypeKind::VARBINARY:
-    case TypeKind::TIMESTAMP:
-      return true;
-    default:
-      return false;
-  }
-}
-
-std::string PaimonBinaryRowWriter::write(
-    const std::vector<const DecodedVector*>& values,
-    vector_size_t row) const {
-  VELOX_CHECK_EQ(values.size(), fields_.size());
-  auto writer = PaimonBinaryWriter::row(static_cast<int32_t>(fields_.size()));
-  for (size_t i = 0; i < fields_.size(); ++i) {
-    const auto pos = static_cast<int32_t>(i);
-    const auto& field = fields_[i];
-    const auto& type = *field.type;
-    const auto& decoded = *values[i];
-    if (type.isDecimal()) {
-      const auto precision = getDecimalPrecisionScale(type).first;
-      if (decoded.isNullAt(row)) {
-        if (type.isShortDecimal()) {
-          writer.setNullAt(pos);
-        } else {
-          writer.writeDecimal(pos, std::nullopt, precision);
-        }
-      } else if (type.isShortDecimal()) {
-        writer.writeDecimal(pos, decoded.valueAt<int64_t>(row), precision);
-      } else {
-        writer.writeDecimal(pos, decoded.valueAt<int128_t>(row), precision);
-      }
-      continue;
-    }
+  auto padded =
+      BaseVector::create<FlatVector<StringView>>(VARCHAR(), numRows, pool);
+  std::string value;
+  for (vector_size_t row = 0; row < numRows; ++row) {
     if (decoded.isNullAt(row)) {
-      if (type.kind() == TypeKind::TIMESTAMP && field.timestampPrecision > 3) {
-        writer.writeTimestamp(pos, std::nullopt, field.timestampPrecision);
-      } else {
-        writer.setNullAt(pos);
-      }
+      padded->setNull(row, true);
       continue;
     }
-    switch (type.kind()) {
-      case TypeKind::BOOLEAN:
-        writer.writeBoolean(pos, decoded.valueAt<bool>(row));
-        break;
-      case TypeKind::TINYINT:
-        writer.writeByte(pos, decoded.valueAt<int8_t>(row));
-        break;
-      case TypeKind::SMALLINT:
-        writer.writeShort(pos, decoded.valueAt<int16_t>(row));
-        break;
-      case TypeKind::INTEGER:
-        writer.writeInt(pos, decoded.valueAt<int32_t>(row));
-        break;
-      case TypeKind::BIGINT:
-        writer.writeLong(pos, decoded.valueAt<int64_t>(row));
-        break;
-      case TypeKind::REAL:
-        writer.writeFloat(pos, decoded.valueAt<float>(row));
-        break;
-      case TypeKind::DOUBLE:
-        writer.writeDouble(pos, decoded.valueAt<double>(row));
-        break;
-      case TypeKind::VARCHAR: {
-        const auto value = decoded.valueAt<StringView>(row);
-        const std::string_view text(value.data(), value.size());
-        if (field.charLength == 0) {
-          writer.writeBinary(pos, text);
-          break;
-        }
-        // Paimon Java stores a CHAR(n) value padded with spaces to n
-        // characters (BinaryStringUtils.toCharacterString), and Velox has no
-        // CHAR type to keep the padding, so pad here to write and hash the
-        // bytes Java does. 'charLength' is n, in characters, so compare it
-        // with the characters of the value, not its bytes.
-        const auto length = numChars(text);
-        if (length >= static_cast<size_t>(field.charLength)) {
-          writer.writeBinary(pos, text);
-          break;
-        }
-        std::string padded(text);
-        padded.append(field.charLength - length, ' ');
-        writer.writeBinary(pos, padded);
-        break;
-      }
-      case TypeKind::VARBINARY: {
-        const auto value = decoded.valueAt<StringView>(row);
-        writer.writeBinary(pos, std::string_view(value.data(), value.size()));
-        break;
-      }
-      case TypeKind::TIMESTAMP:
-        writer.writeTimestamp(
-            pos, decoded.valueAt<Timestamp>(row), field.timestampPrecision);
-        break;
-      default:
-        VELOX_UNREACHABLE("Unsupported type: {}", type.toString());
-    }
+    const auto text = decoded.valueAt<StringView>(row);
+    value.assign(text.data(), text.size());
+    value.append(std::max(charLength - length(row), 0), ' ');
+    padded->set(row, StringView(value));
   }
-  return std::string(writer.complete());
-}
-
-PaimonBucketFunctionType paimonBucketFunctionTypeFromName(
-    const std::string& name) {
-  if (name.empty() || name == "default") {
-    return PaimonBucketFunctionType::kDefault;
-  }
-  if (name == "mod") {
-    return PaimonBucketFunctionType::kMod;
-  }
-  VELOX_USER_FAIL("Unsupported Paimon bucket function type: {}", name);
-}
-
-std::string paimonBucketFunctionTypeName(PaimonBucketFunctionType type) {
-  switch (type) {
-    case PaimonBucketFunctionType::kDefault:
-      return "default";
-    case PaimonBucketFunctionType::kMod:
-      return "mod";
-  }
-  VELOX_UNREACHABLE();
+  return padded;
 }
 
 PaimonBucketFunction::PaimonBucketFunction(
     PaimonBucketFunctionType type,
     int32_t numBuckets,
-    std::vector<PaimonRowField> bucketKeyFields)
-    : type_(type),
-      numBuckets_(numBuckets),
-      writer_(std::move(bucketKeyFields)) {
-  VELOX_USER_CHECK_GT(numBuckets_, 0, "Paimon bucket count must be positive");
-  if (type_ == PaimonBucketFunctionType::kMod) {
-    VELOX_USER_CHECK_EQ(
-        writer_.fields().size(),
-        1,
-        "bucket key must have exactly one field in mod bucket function");
-    const auto kind = writer_.fields()[0].type->kind();
-    VELOX_USER_CHECK(
-        kind == TypeKind::INTEGER || kind == TypeKind::BIGINT,
-        "bucket key type must be INT or BIGINT in mod bucket function, but got {}",
-        writer_.fields()[0].type->toString());
+    std::vector<Key> keys,
+    std::vector<int32_t> bucketToPartition)
+    : type_{type},
+      numBuckets_{numBuckets},
+      keys_{std::move(keys)},
+      bucketToPartition_{std::move(bucketToPartition)},
+      decodedKeys_(keys_.size()),
+      keyWriter_{PaimonBinaryWriter::row(static_cast<int32_t>(keys_.size()))} {
+  checkBucketFunction(type_, numBuckets_, keys_);
+  if (!bucketToPartition_.empty()) {
+    VELOX_CHECK_EQ(bucketToPartition_.size(), static_cast<size_t>(numBuckets_));
   }
 }
 
-int32_t PaimonBucketFunction::defaultBucket(
-    int32_t hashCode,
-    int32_t numBuckets) {
-  // Java's Math.abs(hashCode % numBuckets): the remainder is never
-  // Integer.MIN_VALUE, so its absolute value fits.
-  return std::abs(hashCode % numBuckets);
-}
-
-int32_t PaimonBucketFunction::bucket(
-    const std::vector<const DecodedVector*>& bucketKeys,
-    vector_size_t row) const {
-  if (type_ == PaimonBucketFunctionType::kMod) {
-    const auto& key = *bucketKeys[0];
-    // A null key reads as 0 from the BinaryRow slot.
-    if (key.isNullAt(row)) {
-      return 0;
-    }
-    if (writer_.fields()[0].type->kind() == TypeKind::INTEGER) {
-      return floorMod<int32_t>(key.valueAt<int32_t>(row), numBuckets_);
-    }
-    return static_cast<int32_t>(floorMod<int64_t>(
-        key.valueAt<int64_t>(row), static_cast<int64_t>(numBuckets_)));
-  }
-  return defaultBucket(
-      hashByWords(writer_.write(bucketKeys, row)), numBuckets_);
-}
-
-PaimonBucketPartitionFunction::PaimonBucketPartitionFunction(
-    PaimonBucketFunction bucketFunction,
-    std::vector<int32_t> bucketToPartition,
-    std::vector<column_index_t> keyChannels)
-    : bucketFunction_(std::move(bucketFunction)),
-      bucketToPartition_(std::move(bucketToPartition)),
-      keyChannels_(std::move(keyChannels)),
-      decoded_(keyChannels_.size()) {
-  VELOX_CHECK_EQ(
-      bucketToPartition_.size(),
-      static_cast<size_t>(bucketFunction_.numBuckets()));
-  VELOX_CHECK_EQ(keyChannels_.size(), bucketFunction_.bucketKeyFields().size());
-}
-
-std::optional<uint32_t> PaimonBucketPartitionFunction::partition(
+std::optional<uint32_t> PaimonBucketFunction::partition(
     const RowVector& input,
     std::vector<uint32_t>& partitions) {
   const auto numRows = input.size();
-  partitions.resize(numRows);
-  std::vector<const DecodedVector*> keys(keyChannels_.size());
-  for (size_t i = 0; i < keyChannels_.size(); ++i) {
-    decoded_[i].decode(*input.childAt(keyChannels_[i]));
-    keys[i] = &decoded_[i];
+  rows_.resizeFill(numRows, true);
+  // Padded CHAR columns, which 'decodedKeys_' point into.
+  std::vector<VectorPtr> paddedKeys(keys_.size());
+  for (size_t i = 0; i < keys_.size(); ++i) {
+    const auto& column = input.childAt(keys_[i].channel);
+    VELOX_CHECK(
+        column->type()->equivalent(*keys_[i].type),
+        "Paimon bucket key column has a different type: {} vs. {}",
+        column->type()->toString(),
+        keys_[i].type->toString());
+    if (keys_[i].charLength == 0) {
+      decodedKeys_[i].decode(*column, rows_);
+      continue;
+    }
+    paddedKeys[i] = padPaimonChars(column, keys_[i].charLength, input.pool());
+    decodedKeys_[i].decode(*paddedKeys[i], rows_);
   }
-  for (vector_size_t row = 0; row < numRows; ++row) {
-    partitions[row] = bucketToPartition_[bucketFunction_.bucket(keys, row)];
+  partitions.resize(numRows);
+  switch (type_) {
+    case PaimonBucketFunctionType::kDefault:
+      for (vector_size_t row = 0; row < numRows; ++row) {
+        keyWriter_.reset();
+        for (size_t i = 0; i < keys_.size(); ++i) {
+          writeKey(
+              keys_[i],
+              decodedKeys_[i],
+              row,
+              static_cast<int32_t>(i),
+              keyWriter_);
+        }
+        const auto hash = binaryRowHashCode(keyWriter_.complete());
+        partitions[row] = std::abs(hash % numBuckets_);
+      }
+      break;
+    case PaimonBucketFunctionType::kMod:
+      if (keys_[0].type->kind() == TypeKind::INTEGER) {
+        modBuckets<int32_t>(decodedKeys_[0], numRows, numBuckets_, partitions);
+      } else {
+        modBuckets<int64_t>(decodedKeys_[0], numRows, numBuckets_, partitions);
+      }
+      break;
+    case PaimonBucketFunctionType::kHive:
+      hashes_.resize(numRows);
+      for (size_t i = 0; i < keys_.size(); ++i) {
+        hashHiveValues(
+            *keys_[i].type, decodedKeys_[i], rows_, /*mix=*/i > 0, hashes_);
+      }
+      for (vector_size_t row = 0; row < numRows; ++row) {
+        partitions[row] =
+            (hashes_[row] & std::numeric_limits<int32_t>::max()) % numBuckets_;
+      }
+      break;
+    default:
+      VELOX_FAIL(
+          "Unknown PaimonBucketFunctionType: {}", static_cast<int>(type_));
+  }
+  if (!bucketToPartition_.empty()) {
+    for (auto& partition : partitions) {
+      partition = bucketToPartition_[partition];
+    }
   }
   return std::nullopt;
 }
 
-PaimonBucketPartitionFunctionSpec::PaimonBucketPartitionFunctionSpec(
+PaimonPartitionFunctionSpec::PaimonPartitionFunctionSpec(
     PaimonBucketFunctionType type,
     int32_t numBuckets,
-    std::vector<int32_t> bucketToPartition,
-    std::vector<column_index_t> keyChannels,
-    std::vector<PaimonRowField> keyFields)
-    : type_(type),
-      numBuckets_(numBuckets),
-      bucketToPartition_(std::move(bucketToPartition)),
-      keyChannels_(std::move(keyChannels)),
-      keyFields_(std::move(keyFields)) {}
-
-std::unique_ptr<core::PartitionFunction>
-PaimonBucketPartitionFunctionSpec::create(int numPartitions, bool localExchange)
-    const {
-  std::vector<int32_t> bucketToPartition = bucketToPartition_;
-  if (bucketToPartition.empty()) {
-    bucketToPartition.resize(numBuckets_);
-    for (int32_t bucket = 0; bucket < numBuckets_; ++bucket) {
-      bucketToPartition[bucket] = bucket % numPartitions;
-    }
-    if (localExchange) {
-      // Shuffle within aligned runs of numPartitions buckets, as Hive does,
-      // so that consecutive buckets spread over the local writers.
-      std::mt19937 rng{0};
-      for (int32_t start = 0; start < numBuckets_; start += numPartitions) {
-        std::shuffle(
-            bucketToPartition.begin() + start,
-            bucketToPartition.begin() +
-                std::min(start + numPartitions, numBuckets_),
-            rng);
-      }
-    }
-  }
-  return std::make_unique<PaimonBucketPartitionFunction>(
-      PaimonBucketFunction(type_, numBuckets_, keyFields_),
-      std::move(bucketToPartition),
-      keyChannels_);
+    std::vector<PaimonBucketFunction::Key> keys)
+    : type_{type}, numBuckets_{numBuckets}, keys_{std::move(keys)} {
+  checkBucketFunction(type_, numBuckets_, keys_);
 }
 
-std::string PaimonBucketPartitionFunctionSpec::toString() const {
-  std::string keys;
-  for (size_t i = 0; i < keyChannels_.size(); ++i) {
-    keys += fmt::format("{}{}", i > 0 ? ", " : "", keyChannels_[i]);
+std::unique_ptr<core::PartitionFunction> PaimonPartitionFunctionSpec::create(
+    int numPartitions,
+    bool localExchange) const {
+  VELOX_CHECK_GT(numPartitions, 0);
+  std::vector<int32_t> bucketToPartition(numBuckets_);
+  for (int32_t bucket = 0; bucket < numBuckets_; ++bucket) {
+    bucketToPartition[bucket] = bucket % numPartitions;
+  }
+  if (localExchange) {
+    // A fixed seed maps the buckets alike in every task. Each run stays a
+    // permutation of the partitions, so they get equal numbers of buckets.
+    std::mt19937 rng{0};
+    for (int64_t start = 0; start < numBuckets_; start += numPartitions) {
+      std::shuffle(
+          bucketToPartition.begin() + start,
+          bucketToPartition.begin() +
+              std::min<int64_t>(start + numPartitions, numBuckets_),
+          rng);
+    }
+  }
+  return std::make_unique<PaimonBucketFunction>(
+      type_, numBuckets_, keys_, std::move(bucketToPartition));
+}
+
+std::string PaimonPartitionFunctionSpec::toString() const {
+  std::vector<column_index_t> channels;
+  channels.reserve(keys_.size());
+  for (const auto& key : keys_) {
+    channels.push_back(key.channel);
   }
   return fmt::format(
-      "PAIMON(({}) buckets: {}, function: {})",
-      keys,
-      numBuckets_,
-      paimonBucketFunctionTypeName(type_));
+      "PAIMON({}, ({}) buckets: {})",
+      type_,
+      fmt::join(channels, ", "),
+      numBuckets_);
 }
 
-folly::dynamic serializeRowFields(const std::vector<PaimonRowField>& fields) {
-  folly::dynamic array = folly::dynamic::array;
-  for (const auto& field : fields) {
+folly::dynamic PaimonPartitionFunctionSpec::serialize() const {
+  folly::dynamic keys = folly::dynamic::array;
+  for (const auto& key : keys_) {
     folly::dynamic obj = folly::dynamic::object;
-    obj["type"] = field.type->serialize();
-    obj["timestampPrecision"] = field.timestampPrecision;
-    obj["charLength"] = field.charLength;
-    array.push_back(std::move(obj));
+    obj["channel"] = key.channel;
+    obj["type"] = key.type->serialize();
+    obj["timestampPrecision"] = key.timestampPrecision;
+    obj["charLength"] = key.charLength;
+    keys.push_back(std::move(obj));
   }
-  return array;
-}
-
-std::vector<PaimonRowField> deserializeRowFields(
-    const folly::dynamic& obj,
-    void* context) {
-  std::vector<PaimonRowField> fields;
-  fields.reserve(obj.size());
-  for (const auto& field : obj) {
-    fields.push_back(
-        {ISerializable::deserialize<Type>(field.at("type"), context),
-         static_cast<int32_t>(field.at("timestampPrecision").asInt()),
-         static_cast<int32_t>(field.at("charLength").asInt())});
-  }
-  return fields;
-}
-
-folly::dynamic PaimonBucketPartitionFunctionSpec::serialize() const {
   folly::dynamic obj = folly::dynamic::object;
-  obj["name"] = "PaimonBucketPartitionFunctionSpec";
-  obj["bucketFunctionType"] = paimonBucketFunctionTypeName(type_);
+  obj["name"] = "PaimonPartitionFunctionSpec";
+  obj["bucketFunctionType"] = paimonBucketFunctionTypeString(type_);
   obj["numBuckets"] = numBuckets_;
-  obj["bucketToPartition"] = ISerializable::serialize(bucketToPartition_);
-  obj["keys"] = ISerializable::serialize(keyChannels_);
-  obj["keyFields"] = serializeRowFields(keyFields_);
+  obj["keys"] = std::move(keys);
   return obj;
 }
 
 // static
-core::PartitionFunctionSpecPtr PaimonBucketPartitionFunctionSpec::deserialize(
+core::PartitionFunctionSpecPtr PaimonPartitionFunctionSpec::deserialize(
     const folly::dynamic& obj,
-    void* context) {
-  return std::make_shared<PaimonBucketPartitionFunctionSpec>(
-      paimonBucketFunctionTypeFromName(obj.at("bucketFunctionType").asString()),
+    void* /*context*/) {
+  std::vector<PaimonBucketFunction::Key> keys;
+  for (const auto& key : obj.at("keys")) {
+    keys.push_back(
+        {static_cast<column_index_t>(key.at("channel").asInt()),
+         ISerializable::deserialize<Type>(key.at("type")),
+         static_cast<int32_t>(key.at("timestampPrecision").asInt()),
+         static_cast<int32_t>(key.at("charLength").asInt())});
+  }
+  return std::make_shared<PaimonPartitionFunctionSpec>(
+      paimonBucketFunctionTypeFromString(
+          obj.at("bucketFunctionType").asString()),
       static_cast<int32_t>(obj.at("numBuckets").asInt()),
-      ISerializable::deserialize<std::vector<int32_t>>(
-          obj.at("bucketToPartition"), context),
-      ISerializable::deserialize<std::vector<column_index_t>>(
-          obj.at("keys"), context),
-      deserializeRowFields(obj.at("keyFields"), context));
+      std::move(keys));
 }
 
-void PaimonBucketPartitionFunctionSpec::registerSerDe() {
-  DeserializationWithContextRegistryForSharedPtr().Register(
-      "PaimonBucketPartitionFunctionSpec",
-      PaimonBucketPartitionFunctionSpec::deserialize);
+// static
+void PaimonPartitionFunctionSpec::registerSerDe() {
+  auto& registry = DeserializationWithContextRegistryForSharedPtr();
+  registry.Register(
+      "PaimonPartitionFunctionSpec", PaimonPartitionFunctionSpec::deserialize);
 }
 
 } // namespace facebook::velox::connector::paimon

@@ -68,11 +68,10 @@ velox_add_library(
 velox_link_libraries(
   velox_paimon_bucket_function
   velox_paimon_binary_row
+  velox_hive_hash
   velox_core
   velox_vector
-  velox_type
   velox_exception
-  fmt::fmt
 )
 
 velox_add_library(

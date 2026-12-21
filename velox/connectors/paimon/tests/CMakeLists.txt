@@ -232,12 +232,20 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
   )
 
   add_executable(velox_paimon_bucket_function_test PaimonBucketFunctionTest.cpp)
-  add_test(velox_paimon_bucket_function_test velox_paimon_bucket_function_test)
+  add_test(
+    NAME velox_paimon_bucket_function_test
+    COMMAND velox_paimon_bucket_function_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
   target_link_libraries(
     velox_paimon_bucket_function_test
     velox_paimon_bucket_function
+    velox_dwio_common_test_utils
     velox_vector_test_lib
     GTest::gtest
     GTest::gtest_main
+    GTest::gmock
+    fmt::fmt
   )
 endif()

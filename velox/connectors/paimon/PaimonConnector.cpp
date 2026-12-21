@@ -70,8 +70,8 @@ std::unique_ptr<DataSink> PaimonConnector::createDataSink(
 void PaimonConnector::registerSerDe() {
   PaimonColumnHandle::registerSerDe();
   PaimonConnectorSplit::registerSerDe();
+  PaimonPartitionFunctionSpec::registerSerDe();
   PaimonTableHandle::registerSerDe();
-  PaimonBucketPartitionFunctionSpec::registerSerDe();
 }
 
 } // namespace facebook::velox::connector::paimon
