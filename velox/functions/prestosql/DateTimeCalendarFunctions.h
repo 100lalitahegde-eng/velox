@@ -125,11 +125,11 @@ VELOX_GPU_COMPATIBLE FOLLY_ALWAYS_INLINE int64_t
 getTimeZoneOffsetSeconds(int64_t timestampWithTimezone) {
   const auto* embeddedZone =
       tz::locateZone(unpackZoneKeyId(timestampWithTimezone));
-  auto inputTimestamp = unpackTimestampUtc(timestampWithTimezone);
-  inputTimestamp.toTimezone(*embeddedZone);
-  auto gmtTimestamp = inputTimestamp;
-  gmtTimestamp.toGMT(*embeddedZone);
-  return inputTimestamp.getSeconds() - gmtTimestamp.getSeconds();
+  return embeddedZone
+      ->utcOffset(
+          std::chrono::seconds(
+              unpackTimestampUtc(timestampWithTimezone).getSeconds()))
+      .count();
 }
 
 template <typename T>

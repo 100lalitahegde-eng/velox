@@ -6770,6 +6770,11 @@ TEST_F(DateTimeFunctionsTest, timeZoneHour) {
   EXPECT_EQ(-7, timezone_hour("2023-11-05 01:30:00", "America/Los_Angeles"));
   EXPECT_EQ(-8, timezone_hour("2023-12-05 01:30:00", "America/Los_Angeles"));
 
+  // Los Angeles falls back on 2023-11-05, so 01:30 local happens twice: at
+  // 08:30 UTC (daylight time) and at 09:30 UTC (standard time).
+  EXPECT_EQ(-7, timezone_hour("2023-11-05 08:30:00", "America/Los_Angeles"));
+  EXPECT_EQ(-8, timezone_hour("2023-11-05 09:30:00", "America/Los_Angeles"));
+
   // Different time with same date
   EXPECT_EQ(-4, timezone_hour("2023-01-01 03:20:00", "Canada/Atlantic"));
   EXPECT_EQ(-4, timezone_hour("2023-01-01 10:00:00", "Canada/Atlantic"));
@@ -6828,6 +6833,11 @@ TEST_F(DateTimeFunctionsTest, timeZoneMinute) {
   EXPECT_EQ(0, timezone_minute("1970-01-01 03:20:00", "Canada/Atlantic"));
   EXPECT_EQ(30, timezone_minute("1970-01-01 03:20:00", "Asia/Katmandu"));
   EXPECT_EQ(45, timezone_minute("1970-01-01 03:20:00", "Pacific/Chatham"));
+
+  // Lord Howe falls back half an hour, from +11:00 to +10:30, on 2023-04-02,
+  // so 01:45 local happens at 14:45 UTC and again at 15:15 UTC.
+  EXPECT_EQ(0, timezone_minute("2023-04-01 14:45:00", "Australia/Lord_Howe"));
+  EXPECT_EQ(30, timezone_minute("2023-04-01 15:15:00", "Australia/Lord_Howe"));
 
   // By definition (+/-) 00:00 offsets should always return the minute part of
   // the offset itself.
