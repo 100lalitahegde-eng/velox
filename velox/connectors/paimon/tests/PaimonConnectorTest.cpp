@@ -4580,6 +4580,94 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadAggregation) {
   }
 }
 
+// A merged batch reuses the vectors of the previous batch only once the caller
+// is done with it, so batches the caller holds keep their rows.
+TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadAggregationBatches) {
+  const auto rowType =
+      ROW({{"id", BIGINT()}, {"total", BIGINT()}, {"name", VARCHAR()}});
+  const auto older = makeRowVector(
+      {"id", "total", "name"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6}),
+       makeFlatVector<int64_t>({10, 20, 30, 40, 50, 60}),
+       makeFlatVector<std::string>(
+           {"a", "b", "a string longer than inline", "d", "e", "f"})});
+  const auto newer = makeRowVector(
+      {"id", "total", "name"},
+      {makeFlatVector<int64_t>({2, 3, 5}),
+       makeFlatVector<int64_t>({2, 3, 5}),
+       makeNullableFlatVector<std::string>(
+           {"B", std::nullopt, "another string longer than inline"})});
+  // 'name' takes the default 'last_non_null_value'.
+  const auto expected = makeRowVector(
+      {"id", "total", "name"},
+      {makeFlatVector<int64_t>({1, 2, 3, 4, 5, 6}),
+       makeFlatVector<int64_t>({10, 22, 33, 40, 55, 60}),
+       makeFlatVector<std::string>(
+           {"a",
+            "B",
+            "a string longer than inline",
+            "d",
+            "another string longer than inline",
+            "f"})});
+  const auto table = makePaimonTableHandle(
+      rowType,
+      /*subfieldFilters=*/{},
+      /*remainingFilter=*/nullptr,
+      /*partitionNames=*/{},
+      /*filterColumns=*/{},
+      {{"merge-engine", "aggregation"},
+       {"fields.total.aggregate-function", "sum"}},
+      PaimonTableType::kPrimaryKey,
+      /*primaryKeys=*/{"id"});
+  const auto columns = makePaimonColumnHandles(rowType);
+  const auto connector = ConnectorRegistry::tryGet(kPaimonConnectorId);
+  auto queryCtx = core::QueryCtx::create();
+  const auto config = std::make_shared<config::ConfigBase>(
+      std::unordered_map<std::string, std::string>{});
+  for (auto format : fileFormats()) {
+    const auto files = makeFilePaths(2);
+    const auto split = makePaimonSplit(
+        {writePrimaryKeyFile(
+             files[0]->getPath(), older, {1, 2, 3, 4, 5, 6}, format),
+         writePrimaryKeyFile(files[1]->getPath(), newer, {7, 8, 9}, format)},
+        PaimonTableType::kPrimaryKey,
+        /*rawConvertible=*/false);
+    for (const bool holdBatches : {true, false}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "format {}, holdBatches {}",
+              dwio::common::FileFormatName::toName(format),
+              holdBatches));
+      auto context = queryContextBuilder(queryCtx.get())
+                         .sessionProperties(config.get())
+                         .build();
+      auto source =
+          connector->createDataSource(rowType, table, columns, context.get());
+      source->addSplit(split);
+      auto future = ContinueFuture::makeEmpty();
+      auto merged = BaseVector::create<RowVector>(rowType, 0, pool());
+      std::vector<RowVectorPtr> batches;
+      for (;;) {
+        auto batch = source->next(2, future);
+        ASSERT_TRUE(batch.has_value());
+        if (*batch == nullptr) {
+          break;
+        }
+        if (holdBatches) {
+          batches.push_back(*batch);
+        } else {
+          merged->append(batch->get());
+        }
+      }
+      EXPECT_EQ(batches.size(), holdBatches ? 3 : 0);
+      for (const auto& batch : batches) {
+        merged->append(batch.get());
+      }
+      test::assertEqualVectors(expected, merged);
+    }
+  }
+}
+
 // Aggregation tables that look up keys in compaction aggregate the rows of a
 // key in level 0 with only the first row of the lowest level above 0, as Paimon
 // Java's LookupMergeFunction does. Rows a deletion vector deletes take no
