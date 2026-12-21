@@ -15,10 +15,10 @@
  */
 #include "velox/connectors/paimon/aggregate/PaimonValues.h"
 
-#include <cstring>
 #include <type_traits>
 
 #include "velox/functions/lib/HiveHash.h"
+#include "velox/functions/lib/Murmur3Hash32Base.h"
 #include "velox/functions/sparksql/JavaFloatingPoint.h"
 #include "velox/vector/ComplexVector.h"
 
@@ -27,18 +27,12 @@ namespace {
 
 using functions::sparksql::JavaFloatingPoint;
 
-// MurmurHash3 as Paimon Java's MurmurHashUtils implements it.
-uint32_t mixK1(uint32_t k1) {
-  k1 *= 0xcc9e2d51;
-  k1 = (k1 << 15) | (k1 >> 17);
-  return k1 * 0x1b873593;
-}
-
-uint32_t mixH1(uint32_t h1, uint32_t k1) {
-  h1 ^= k1;
-  h1 = (h1 << 13) | (h1 >> 19);
-  return h1 * 5 + 0xe6546b64;
-}
+// Exposes the byte hash of Murmur3Hash32Base, which keeps it protected.
+// Paimon Java's MurmurHashUtils.hashBytes is the same as Spark's
+// hashUnsafeBytes.
+struct Murmur3Hash : functions::Murmur3Hash32Base {
+  using Murmur3Hash32Base::hashBytes;
+};
 
 // Java's Long.hashCode, which xors the high and low words as Hive does.
 int32_t longHashCode(int64_t value) {
@@ -264,23 +258,8 @@ void writeMap(
 }
 
 int32_t hashBytes(std::string_view bytes) {
-  uint32_t h1{42};
-  const auto aligned = bytes.size() - bytes.size() % 4;
-  for (size_t i = 0; i < aligned; i += 4) {
-    uint32_t word;
-    std::memcpy(&word, bytes.data() + i, sizeof(word));
-    h1 = mixH1(h1, mixK1(word));
-  }
-  for (size_t i = aligned; i < bytes.size(); ++i) {
-    h1 = mixH1(h1, mixK1(static_cast<uint32_t>(static_cast<int8_t>(bytes[i]))));
-  }
-  h1 ^= static_cast<uint32_t>(bytes.size());
-  h1 ^= h1 >> 16;
-  h1 *= 0x85ebca6b;
-  h1 ^= h1 >> 13;
-  h1 *= 0xc2b2ae35;
-  h1 ^= h1 >> 16;
-  return static_cast<int32_t>(h1);
+  return static_cast<int32_t>(
+      Murmur3Hash::hashBytes(bytes.data(), bytes.size(), /*seed=*/42));
 }
 
 bool comparesByIdentity(const Type& type) {

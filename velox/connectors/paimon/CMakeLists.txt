@@ -122,6 +122,7 @@ velox_link_libraries(
   velox_paimon_split
   velox_paimon_table_handle
   velox_hive_hash
+  velox_murmur3_hash32_base
   velox_memory
   velox_vector
   Boost::headers
