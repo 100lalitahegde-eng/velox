@@ -14,6 +14,9 @@
  * limitations under the License.
  */
 
+#include <cstring>
+#include <string>
+
 #include <folly/Random.h>
 #include <glog/logging.h>
 #include <gtest/gtest.h>
@@ -54,6 +57,46 @@ class EntryQuickSortTest : public testing::Test,
     ASSERT_EQ(data1, data2);
   }
 
+  // Sorts 'numEntries' random entries of 'kEntrySize' bytes with the size
+  // known at compile time and at run time. Checks that both orders match
+  // std::sort.
+  template <uint32_t kEntrySize>
+  void testCompileTimeEntrySize(size_t numEntries) {
+    // Each word of an entry takes one of 4 values, so that entries often tie on
+    // their first words.
+    std::vector<char> entries(numEntries * kEntrySize);
+    for (size_t i = 0; i < entries.size(); i += sizeof(uint64_t)) {
+      const uint64_t word = folly::Random::rand32() % 4;
+      std::memcpy(entries.data() + i, &word, sizeof(word));
+    }
+    std::vector<std::string> expected;
+    expected.reserve(numEntries);
+    for (size_t i = 0; i < numEntries; ++i) {
+      expected.emplace_back(entries.data() + i * kEntrySize, kEntrySize);
+    }
+    std::sort(expected.begin(), expected.end());
+
+    // Sort a copy with each size and compare it with std::sort.
+    const auto swapBuffer = AlignedBuffer::allocate<char>(kEntrySize, pool());
+    const auto compare = [](char* left, char* right) {
+      return std::memcmp(left, right, kEntrySize);
+    };
+    auto fixed = entries;
+    BasicEntryQuickSort<kEntrySize>(kEntrySize, nullptr)
+        .quickSort(fixed.data(), fixed.data() + fixed.size(), compare);
+    auto runTime = entries;
+    EntryQuickSort(kEntrySize, swapBuffer->asMutable<char>())
+        .quickSort(runTime.data(), runTime.data() + runTime.size(), compare);
+    for (size_t i = 0; i < numEntries; ++i) {
+      ASSERT_EQ(
+          std::string(fixed.data() + i * kEntrySize, kEntrySize), expected[i])
+          << i;
+      ASSERT_EQ(
+          std::string(runTime.data() + i * kEntrySize, kEntrySize), expected[i])
+          << i;
+    }
+  }
+
  protected:
   static void SetUpTestCase() {
     memory::MemoryManager::testingSetInstance(memory::MemoryManager::Options{});
@@ -67,6 +110,18 @@ TEST_F(EntryQuickSortTest, quickSort) {
   testQuickSort(EntryQuickSort::kMediumSort);
   // Any number bigger than kMediumSort is sufficient for testing.
   testQuickSort(EntryQuickSort::kMediumSort + 1000);
+}
+
+TEST_F(EntryQuickSortTest, compileTimeEntrySize) {
+  for (const size_t numEntries :
+       {size_t{1},
+        size_t{EntryQuickSort::kSmallSort - 1},
+        size_t{EntryQuickSort::kMediumSort + 1000}}) {
+    SCOPED_TRACE(numEntries);
+    testCompileTimeEntrySize<16>(numEntries);
+    testCompileTimeEntrySize<40>(numEntries);
+    testCompileTimeEntrySize<64>(numEntries);
+  }
 }
 
 TEST_F(EntryQuickSortTest, testingMedian3) {

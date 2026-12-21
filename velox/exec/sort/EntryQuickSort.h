@@ -16,6 +16,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <memory>
 
@@ -38,6 +39,7 @@ namespace detail {
 /// not ValueSwappable.
 /// This is also the reason we can not use std::sort directly, and implement
 /// quickSort in EntryQuickSort.
+template <uint32_t kEntrySize = 0>
 class EntryIterator {
  public:
   EntryIterator(char* entry, const uint64_t entrySize)
@@ -49,41 +51,41 @@ class EntryIterator {
   }
 
   FOLLY_ALWAYS_INLINE EntryIterator& operator++() {
-    entry_ += entrySize_;
+    entry_ += entrySize();
     return *this;
   }
 
   FOLLY_ALWAYS_INLINE EntryIterator& operator--() {
-    entry_ -= entrySize_;
+    entry_ -= entrySize();
     return *this;
   }
 
   FOLLY_ALWAYS_INLINE EntryIterator operator++(int) {
     const auto tmp = *this;
-    entry_ += entrySize_;
+    entry_ += entrySize();
     return tmp;
   }
 
   FOLLY_ALWAYS_INLINE EntryIterator operator--(int) {
     const auto tmp = *this;
-    entry_ -= entrySize_;
+    entry_ -= entrySize();
     return tmp;
   }
 
   FOLLY_ALWAYS_INLINE EntryIterator operator+(const uint64_t i) const {
     auto result = *this;
-    result.entry_ += i * entrySize_;
+    result.entry_ += i * entrySize();
     return result;
   }
 
   FOLLY_ALWAYS_INLINE EntryIterator operator-(const uint64_t i) const {
     EntryIterator result = *this;
-    result.entry_ -= i * entrySize_;
+    result.entry_ -= i * entrySize();
     return result;
   }
 
   FOLLY_ALWAYS_INLINE uint64_t operator-(const EntryIterator& other) const {
-    return (entry_ - other.entry_) / other.entrySize_;
+    return (entry_ - other.entry_) / entrySize();
   }
 
   FOLLY_ALWAYS_INLINE bool operator==(const EntryIterator& other) const {
@@ -95,19 +97,41 @@ class EntryIterator {
   }
 
  private:
+  // Returns 'kEntrySize', or 'entrySize_' if 'kEntrySize' is 0.
+  FOLLY_ALWAYS_INLINE uint64_t entrySize() const {
+    if constexpr (kEntrySize != 0) {
+      return kEntrySize;
+    } else {
+      return entrySize_;
+    }
+  }
+
   uint64_t entrySize_;
   char* entry_;
 };
 } // namespace detail
 
 /// Sorts an array of fixed-size entries with quicksort, given a function that
-/// compares two entries. Swaps entries through a buffer of one entry.
-class EntryQuickSort {
+/// compares two entries.
+///
+/// 'kEntrySize' is the entry size known at compile time, or 0 for the
+/// 'entrySize' given at run time. A compile-time size lets the compiler unroll
+/// the moves of entries; the swaps then go through the stack instead of
+/// 'swapBuffer'.
+template <uint32_t kEntrySize = 0>
+class BasicEntryQuickSort {
+  using Iterator = detail::EntryIterator<kEntrySize>;
+
  public:
-  /// @param swapBuffer The buffer must be at least entrySize bytes long.
-  EntryQuickSort(uint64_t entrySize, char* swapBuffer)
+  /// @param swapBuffer At least 'entrySize' bytes, used only with the run-time
+  /// size. With a compile-time size it may be null.
+  BasicEntryQuickSort(uint64_t entrySize, char* swapBuffer)
       : entrySize_(entrySize), swapBuffer_(swapBuffer) {
-    VELOX_CHECK_NOT_NULL(swapBuffer_);
+    if constexpr (kEntrySize == 0) {
+      VELOX_CHECK_NOT_NULL(swapBuffer_);
+    } else {
+      VELOX_CHECK_EQ(entrySize_, kEntrySize);
+    }
   }
 
   // Within quickSort, when the input data length < kSmallSort, use insert-sort
@@ -126,10 +150,7 @@ class EntryQuickSort {
 
   template <typename TCompare>
   void quickSort(char* start, char* end, TCompare compare) const {
-    quickSort(
-        detail::EntryIterator(start, entrySize_),
-        detail::EntryIterator(end, entrySize_),
-        compare);
+    quickSort(Iterator(start, entrySize_), Iterator(end, entrySize_), compare);
   }
 
   /// For testing only.
@@ -141,24 +162,30 @@ class EntryQuickSort {
       const uint64_t entrySize,
       TCompare cmp) {
     return *median3(
-        detail::EntryIterator(a, entrySize),
-        detail::EntryIterator(b, entrySize),
-        detail::EntryIterator(c, entrySize),
+        Iterator(a, entrySize),
+        Iterator(b, entrySize),
+        Iterator(c, entrySize),
         cmp);
   }
 
  private:
-  FOLLY_ALWAYS_INLINE void swap(
-      const detail::EntryIterator& lhs,
-      const detail::EntryIterator& rhs) const {
-    simd::memcpy(swapBuffer_, *lhs, entrySize_);
-    simd::memcpy(*lhs, *rhs, entrySize_);
-    simd::memcpy(*rhs, swapBuffer_, entrySize_);
+  FOLLY_ALWAYS_INLINE void swap(const Iterator& lhs, const Iterator& rhs)
+      const {
+    if constexpr (kEntrySize != 0) {
+      char temp[kEntrySize];
+      std::memcpy(temp, *lhs, kEntrySize);
+      std::memcpy(*lhs, *rhs, kEntrySize);
+      std::memcpy(*rhs, temp, kEntrySize);
+    } else {
+      simd::memcpy(swapBuffer_, *lhs, entrySize_);
+      simd::memcpy(*lhs, *rhs, entrySize_);
+      simd::memcpy(*rhs, swapBuffer_, entrySize_);
+    }
   }
 
   FOLLY_ALWAYS_INLINE void rangeSwap(
-      const detail::EntryIterator& start1,
-      const detail::EntryIterator& start2,
+      const Iterator& start1,
+      const Iterator& start2,
       uint64_t length) const {
     for (uint64_t i = 0; i < length; i++) {
       swap(start1 + i, start2 + i);
@@ -184,10 +211,10 @@ class EntryQuickSort {
   // case b<=c<=a return c
   // case b<=a<=c return a
   template <typename TCompare>
-  FOLLY_ALWAYS_INLINE static detail::EntryIterator median3(
-      const detail::EntryIterator& a,
-      const detail::EntryIterator& b,
-      const detail::EntryIterator& c,
+  FOLLY_ALWAYS_INLINE static Iterator median3(
+      const Iterator& a,
+      const Iterator& b,
+      const Iterator& c,
       TCompare cmp) {
     return cmp(*a, *b) < 0 ? (cmp(*b, *c) < 0       ? b
                                   : cmp(*a, *c) < 0 ? c
@@ -199,8 +226,8 @@ class EntryQuickSort {
 
   template <typename TCompare>
   FOLLY_ALWAYS_INLINE void insertSort(
-      const detail::EntryIterator& start,
-      const detail::EntryIterator& end,
+      const Iterator& start,
+      const Iterator& end,
       TCompare compare) const {
     for (auto i = start; i < end; ++i) {
       for (auto j = i; j > start && (compare(*(j - 1), *j) > 0); --j) {
@@ -221,10 +248,8 @@ class EntryQuickSort {
   // file.
   // TCompare is a compare function : int compare(char*, char*).
   template <typename TCompare>
-  void quickSort(
-      const detail::EntryIterator& start,
-      const detail::EntryIterator& end,
-      TCompare compare) const {
+  void quickSort(const Iterator& start, const Iterator& end, TCompare compare)
+      const {
     VELOX_CHECK(end >= start, "Invalid sort range.");
     const uint64_t len = end - start;
 
@@ -323,4 +348,6 @@ class EntryQuickSort {
   uint64_t entrySize_;
   char* const swapBuffer_;
 };
+
+using EntryQuickSort = BasicEntryQuickSort<0>;
 } // namespace facebook::velox::exec

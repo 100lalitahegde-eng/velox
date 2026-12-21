@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 
 #include "velox/common/base/ConcurrentRuntimeStatWriter.h"
+#include "velox/exec/sort/NormalizedKeyBuffer.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/vector/DecodedVector.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
@@ -541,6 +542,35 @@ TEST_F(RowSorterTest, maxRequiredBytes) {
       makeSorter(std::nullopt, RowCompareAlgorithm::kTimSort, false)
           .maxRequiredBytes(),
       0);
+}
+
+TEST_F(RowSorterTest, maxRequiredBytesSwapBuffer) {
+  // Returns the bytes maxRequiredBytes() adds to the entries, sorting by
+  // 'numKeys' BIGINT keys without nulls: 8 bytes each, plus the row pointer.
+  const auto extraBytes = [&](size_t numKeys) {
+    std::vector<VectorPtr> columns;
+    columns.reserve(numKeys);
+    for (size_t i = 0; i < numKeys; ++i) {
+      columns.push_back(makeFlatVector<int64_t>({3, 1, 2}));
+    }
+    store(makeRowVector(columns), numKeys);
+    const RowSorter sorter(
+        data_.get(),
+        {
+            .compareFlags = std::vector<CompareFlags>(numKeys),
+            .prefixSortConfig = alwaysNormalize_,
+        },
+        pool());
+    const auto plan = sorter.makePlan();
+    EXPECT_EQ(plan.layout->entrySize, numKeys * 8 + 8);
+    return sorter.maxRequiredBytes() -
+        NormalizedKeyBuffer::requiredBytes(*plan.layout, rows_.size());
+  };
+
+  // Entries of up to 64 bytes swap on the stack, wider ones through a buffer.
+  EXPECT_EQ(extraBytes(1), 0);
+  EXPECT_EQ(extraBytes(7), 0);
+  EXPECT_GT(extraBytes(8), 0);
 }
 
 } // namespace
