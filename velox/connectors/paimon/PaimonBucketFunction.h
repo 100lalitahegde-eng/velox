@@ -22,8 +22,47 @@
 
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 #include "velox/core/PlanNode.h"
+#include "velox/vector/DecodedVector.h"
 
 namespace facebook::velox::connector::paimon {
+
+/// Paimon Java's MemorySegmentUtils.hashByWords, which BinaryRow.hashCode
+/// uses: Murmur3 with seed 42 over the 4-byte little-endian words of 'bytes',
+/// whose size is a multiple of 4.
+int32_t hashByWords(std::string_view bytes);
+
+/// A field of a BinaryRow that a PaimonBinaryRowWriter writes from a vector.
+struct PaimonRowField {
+  TypePtr type;
+  /// Precision of a TIMESTAMP field, as Paimon declares it.
+  int32_t timestampPrecision{6};
+  /// Length of a Paimon CHAR field, whose values Paimon pads with spaces, or 0
+  /// for other fields.
+  int32_t charLength{0};
+};
+
+/// Writes rows of decoded vectors as BinaryRows, for bucket keys, partitions
+/// and the minimum and maximum keys of files.
+class PaimonBinaryRowWriter {
+ public:
+  explicit PaimonBinaryRowWriter(std::vector<PaimonRowField> fields);
+
+  /// Returns the BinaryRow of row 'row' of 'values', one decoded vector per
+  /// field.
+  std::string write(
+      const std::vector<const DecodedVector*>& values,
+      vector_size_t row) const;
+
+  const std::vector<PaimonRowField>& fields() const {
+    return fields_;
+  }
+
+  /// Whether Paimon can write a field of 'type' to a BinaryRow key.
+  static bool isSupported(const Type& type);
+
+ private:
+  const std::vector<PaimonRowField> fields_;
+};
 
 /// Paimon's 'bucket-function.type' table option.
 enum class PaimonBucketFunctionType {

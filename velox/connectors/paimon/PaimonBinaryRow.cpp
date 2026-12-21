@@ -13,11 +13,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
-
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 
-#include <array>
+#include <folly/Portability.h>
+#include <cmath>
 #include <cstring>
+#include <limits>
 
 #include "velox/common/base/BitUtil.h"
 #include "velox/common/base/Exceptions.h"
@@ -26,255 +27,508 @@
 namespace facebook::velox::connector::paimon {
 namespace {
 
-constexpr int64_t kMillisPerSecond = 1'000;
-constexpr int64_t kNanosPerMilli = 1'000'000;
+static_assert(
+    folly::kIsLittleEndian,
+    "Paimon BinaryRows are read and written on little-endian hosts only.");
 
-uint32_t mixK1(uint32_t k1) {
-  k1 *= 0xcc9e2d51;
-  k1 = (k1 << 15) | (k1 >> 17);
-  return k1 * 0x1b873593;
+// Highest precision of a decimal that Paimon stores in a slot.
+constexpr int32_t kMaxCompactDecimalPrecision{18};
+// Highest precision of a timestamp that Paimon stores in a slot.
+constexpr int32_t kMaxCompactTimestampPrecision{3};
+// Size of the variable-length part of a decimal of higher precision.
+constexpr int32_t kDecimalSize{16};
+// Longest string or binary value that Paimon stores in a slot.
+constexpr int32_t kMaxInlineSize{7};
+// Mark in the highest bit of a slot that holds a string or binary value.
+constexpr uint64_t kInlineMark{1ULL << 63};
+// Number of bits of the header of a row, which holds the row kind.
+constexpr int32_t kRowHeaderBits{8};
+
+// Returns the size of the header and the null bits of a row of 'numFields'
+// fields: Java's BinaryRow.calculateBitSetWidthInBytes().
+int32_t rowNullBitsSize(int32_t numFields) {
+  return static_cast<int32_t>(
+      bits::nwords(kRowHeaderBits + static_cast<uint64_t>(numFields)) *
+      sizeof(uint64_t));
 }
 
-uint32_t mixH1(uint32_t h1, uint32_t k1) {
-  h1 ^= k1;
-  h1 = (h1 << 13) | (h1 >> 19);
-  return h1 * 5 + 0xe6546b64;
+// Returns the size of the number of elements and the null bits of an array of
+// 'numElements' elements: Java's BinaryArray.calculateHeaderInBytes().
+int32_t arrayHeaderSize(int32_t numElements) {
+  return static_cast<int32_t>(
+      sizeof(int32_t) +
+      bits::divRoundUp(static_cast<uint64_t>(numElements), 32) *
+          sizeof(int32_t));
 }
 
-// Number of UTF-8 code points of 'text'.
-size_t numCodePoints(std::string_view text) {
-  size_t count = 0;
-  for (const auto byte : text) {
-    if ((static_cast<uint8_t>(byte) & 0xC0) != 0x80) {
-      ++count;
-    }
-  }
-  return count;
+// Returns 'size', the size of a row or an array, as the int32_t of the offsets
+// in slots.
+int32_t checkedSize(int64_t size) {
+  VELOX_CHECK_LE(
+      size,
+      std::numeric_limits<int32_t>::max(),
+      "BinaryRow or BinaryArray is too large: {} bytes",
+      size);
+  return static_cast<int32_t>(size);
 }
 
 } // namespace
 
-PaimonBinaryRowBuilder::PaimonBinaryRowBuilder(size_t numFields)
-    : nullBitsSize_(nullBitsSize(numFields)),
-      bytes_(nullBitsSize_ + 8 * numFields, '\0') {}
-
-void PaimonBinaryRowBuilder::putLong(size_t offset, uint64_t value) {
-  std::memcpy(bytes_.data() + offset, &value, sizeof(value));
+PaimonBinaryWriter PaimonBinaryWriter::row(int32_t numFields) {
+  VELOX_CHECK_GE(numFields, 0);
+  // A row of n fields:
+  //
+  //   0      1           nullBitsSize                         fixedSize
+  //   +------+-----------+--------+--------+-----+------------+----------+
+  //   | kind | null bits | slot 0 | slot 1 | ... | slot n - 1 | variable |
+  //   +------+-----------+--------+--------+-----+------------+----------+
+  //
+  // Field i has null bit 8 + i, counting from byte 0, and its slot at
+  // nullBitsSize + 8 * i. The row kind and the null bits fill whole 8-byte
+  // words. The variable-length part holds the values that do not fit a slot.
+  const auto nullBitsSize = rowNullBitsSize(numFields);
+  return PaimonBinaryWriter(
+      /*isArray=*/false,
+      numFields,
+      /*nullBitsOffset=*/0,
+      /*firstNullBit=*/kRowHeaderBits,
+      /*slotsOffset=*/nullBitsSize,
+      /*slotSize=*/8,
+      /*fixedSize=*/checkedSize(nullBitsSize + int64_t{8} * numFields));
 }
 
-void PaimonBinaryRowBuilder::appendVariable(
-    size_t field,
-    std::string_view data,
-    size_t size) {
-  const auto offset = bytes_.size();
-  bytes_.resize(offset + size, '\0');
-  if (!data.empty()) {
-    std::memcpy(bytes_.data() + offset, data.data(), data.size());
-  }
-  putLong(slot(field), (static_cast<uint64_t>(offset) << 32) | data.size());
+PaimonBinaryWriter PaimonBinaryWriter::array(
+    int32_t numElements,
+    const Type& elementType) {
+  VELOX_CHECK_GE(numElements, 0);
+  // An array of n elements:
+  //
+  //   0      4           headerSize                            fixedSize
+  //   +------+-----------+--------+-----+------------+---------+----------+
+  //   | n    | null bits | slot 0 | ... | slot n - 1 | padding | variable |
+  //   +------+-----------+--------+-----+------------+---------+----------+
+  //
+  // n is a 4-byte int. Element i has null bit i, counting from byte 4, and
+  // its slot at headerSize + slotSize * i. The null bits fill whole 4-byte
+  // words, and the padding rounds the slots up to 8 bytes.
+  const auto headerSize = arrayHeaderSize(numElements);
+  const auto slotSize = elementSize(elementType);
+  const auto fixedSize = checkedSize(
+      bits::roundUp(headerSize + int64_t{slotSize} * numElements, 8));
+  return PaimonBinaryWriter(
+      /*isArray=*/true,
+      numElements,
+      /*nullBitsOffset=*/4,
+      /*firstNullBit=*/0,
+      /*slotsOffset=*/headerSize,
+      slotSize,
+      fixedSize);
 }
 
-void PaimonBinaryRowBuilder::setNull(size_t field, bool longDecimal) {
-  const auto bit = field + 8;
-  bytes_[bit / 8] = static_cast<char>(bytes_[bit / 8] | (1 << (bit % 8)));
-  if (longDecimal) {
-    appendVariable(field, {}, 16);
-  }
-}
-
-void PaimonBinaryRowBuilder::setBoolean(size_t field, bool value) {
-  bytes_[slot(field)] = value ? 1 : 0;
-}
-
-void PaimonBinaryRowBuilder::setByte(size_t field, int8_t value) {
-  bytes_[slot(field)] = static_cast<char>(value);
-}
-
-void PaimonBinaryRowBuilder::setShort(size_t field, int16_t value) {
-  std::memcpy(bytes_.data() + slot(field), &value, sizeof(value));
-}
-
-void PaimonBinaryRowBuilder::setInt(size_t field, int32_t value) {
-  std::memcpy(bytes_.data() + slot(field), &value, sizeof(value));
-}
-
-void PaimonBinaryRowBuilder::setLong(size_t field, int64_t value) {
-  putLong(slot(field), static_cast<uint64_t>(value));
-}
-
-void PaimonBinaryRowBuilder::setFloat(size_t field, float value) {
-  std::memcpy(bytes_.data() + slot(field), &value, sizeof(value));
-}
-
-void PaimonBinaryRowBuilder::setDouble(size_t field, double value) {
-  std::memcpy(bytes_.data() + slot(field), &value, sizeof(value));
-}
-
-void PaimonBinaryRowBuilder::setBytes(size_t field, std::string_view value) {
-  if (value.size() <= 7) {
-    // The bytes, then the length with the top bit set in the last byte.
-    if (!value.empty()) {
-      std::memcpy(bytes_.data() + slot(field), value.data(), value.size());
-    }
-    bytes_[slot(field) + 7] = static_cast<char>(0x80 | value.size());
-    return;
-  }
-  appendVariable(field, value, bits::roundUp(value.size(), 8));
-}
-
-void PaimonBinaryRowBuilder::setShortDecimal(size_t field, int64_t unscaled) {
-  setLong(field, unscaled);
-}
-
-void PaimonBinaryRowBuilder::setLongDecimal(size_t field, int128_t unscaled) {
-  std::array<char, sizeof(int128_t)> bytes{};
-  const auto size = DecimalUtil::toByteArray(unscaled, bytes.data());
-  appendVariable(field, std::string_view(bytes.data(), size), 16);
-}
-
-void PaimonBinaryRowBuilder::setTimestamp(
-    size_t field,
-    const Timestamp& value,
-    int32_t precision) {
-  const auto nanos = static_cast<int64_t>(value.getNanos());
-  const int64_t millis =
-      value.getSeconds() * kMillisPerSecond + nanos / kNanosPerMilli;
-  if (precision <= 3) {
-    setLong(field, millis);
-    return;
-  }
-  const auto offset = bytes_.size();
-  bytes_.resize(offset + 8, '\0');
-  putLong(offset, static_cast<uint64_t>(millis));
-  putLong(
-      slot(field),
-      (static_cast<uint64_t>(offset) << 32) |
-          static_cast<uint32_t>(nanos % kNanosPerMilli));
-}
-
-std::string PaimonBinaryRowBuilder::finish() && {
-  return std::move(bytes_);
-}
-
-int32_t hashByWords(std::string_view bytes) {
-  VELOX_CHECK_EQ(bytes.size() % 4, 0, "BinaryRow size must be whole words");
-  uint32_t h1{42};
-  for (size_t i = 0; i < bytes.size(); i += 4) {
-    uint32_t word;
-    std::memcpy(&word, bytes.data() + i, sizeof(word));
-    h1 = mixH1(h1, mixK1(word));
-  }
-  h1 ^= static_cast<uint32_t>(bytes.size());
-  h1 ^= h1 >> 16;
-  h1 *= 0x85ebca6b;
-  h1 ^= h1 >> 13;
-  h1 *= 0xc2b2ae35;
-  h1 ^= h1 >> 16;
-  return static_cast<int32_t>(h1);
-}
-
-PaimonBinaryRowWriter::PaimonBinaryRowWriter(std::vector<PaimonRowField> fields)
-    : fields_(std::move(fields)) {
-  for (const auto& field : fields_) {
-    VELOX_USER_CHECK(
-        isSupported(*field.type),
-        "Unsupported type of a Paimon key field: {}",
-        field.type->toString());
-  }
-}
-
-bool PaimonBinaryRowWriter::isSupported(const Type& type) {
-  if (type.isDecimal()) {
-    return true;
-  }
+int32_t PaimonBinaryWriter::elementSize(const Type& type) {
   switch (type.kind()) {
     case TypeKind::BOOLEAN:
     case TypeKind::TINYINT:
+      return 1;
     case TypeKind::SMALLINT:
+      return 2;
     case TypeKind::INTEGER:
-    case TypeKind::BIGINT:
     case TypeKind::REAL:
-    case TypeKind::DOUBLE:
-    case TypeKind::VARCHAR:
-    case TypeKind::VARBINARY:
-    case TypeKind::TIMESTAMP:
-      return true;
+      return 4;
     default:
-      return false;
+      return 8;
   }
 }
 
-std::string PaimonBinaryRowWriter::write(
-    const std::vector<const DecodedVector*>& values,
-    vector_size_t row) const {
-  VELOX_CHECK_EQ(values.size(), fields_.size());
-  PaimonBinaryRowBuilder builder(fields_.size());
-  for (size_t i = 0; i < fields_.size(); ++i) {
-    const auto& field = fields_[i];
-    const auto& type = *field.type;
-    const auto& decoded = *values[i];
-    if (decoded.isNullAt(row)) {
-      builder.setNull(i, type.isLongDecimal());
-      continue;
-    }
-    if (type.isShortDecimal()) {
-      builder.setShortDecimal(i, decoded.valueAt<int64_t>(row));
-      continue;
-    }
-    if (type.isLongDecimal()) {
-      builder.setLongDecimal(i, decoded.valueAt<int128_t>(row));
-      continue;
-    }
-    switch (type.kind()) {
-      case TypeKind::BOOLEAN:
-        builder.setBoolean(i, decoded.valueAt<bool>(row));
-        break;
-      case TypeKind::TINYINT:
-        builder.setByte(i, decoded.valueAt<int8_t>(row));
-        break;
-      case TypeKind::SMALLINT:
-        builder.setShort(i, decoded.valueAt<int16_t>(row));
-        break;
-      case TypeKind::INTEGER:
-        builder.setInt(i, decoded.valueAt<int32_t>(row));
-        break;
-      case TypeKind::BIGINT:
-        builder.setLong(i, decoded.valueAt<int64_t>(row));
-        break;
-      case TypeKind::REAL:
-        builder.setFloat(i, decoded.valueAt<float>(row));
-        break;
-      case TypeKind::DOUBLE:
-        builder.setDouble(i, decoded.valueAt<double>(row));
-        break;
-      case TypeKind::VARCHAR: {
-        const auto value = decoded.valueAt<StringView>(row);
-        const std::string_view text(value.data(), value.size());
-        const auto length = numCodePoints(text);
-        if (field.charLength > 0 &&
-            length < static_cast<size_t>(field.charLength)) {
-          std::string padded(text);
-          padded.append(field.charLength - length, ' ');
-          builder.setBytes(i, padded);
-        } else {
-          builder.setBytes(i, text);
-        }
-        break;
-      }
-      case TypeKind::VARBINARY: {
-        const auto value = decoded.valueAt<StringView>(row);
-        builder.setBytes(i, std::string_view(value.data(), value.size()));
-        break;
-      }
-      case TypeKind::TIMESTAMP:
-        builder.setTimestamp(
-            i, decoded.valueAt<Timestamp>(row), field.timestampPrecision);
-        break;
-      default:
-        VELOX_UNREACHABLE("Unsupported type: {}", type.toString());
-    }
+std::string PaimonBinaryWriter::map(
+    std::string_view keys,
+    std::string_view values) {
+  // A map:
+  //
+  //   0          4                4 + keysSize
+  //   +----------+----------------+----------------+
+  //   | keysSize | keys           | values         |
+  //   +----------+----------------+----------------+
+  //
+  // keysSize is a 4-byte int, the size of the BinaryArray of the keys. The
+  // BinaryArrays of the keys and the values follow unpadded. Each keeps its
+  // offsets from its own start, so both are copied as they are.
+  std::string map(4 + keys.size() + values.size(), '\0');
+  const auto keysSize = static_cast<int32_t>(keys.size());
+  std::memcpy(map.data(), &keysSize, sizeof(keysSize));
+  std::memcpy(map.data() + 4, keys.data(), keys.size());
+  std::memcpy(map.data() + 4 + keys.size(), values.data(), values.size());
+  return map;
+}
+
+PaimonBinaryWriter::PaimonBinaryWriter(
+    bool isArray,
+    int32_t size,
+    int32_t nullBitsOffset,
+    int32_t firstNullBit,
+    int32_t slotsOffset,
+    int32_t slotSize,
+    int32_t fixedSize)
+    : isArray_(isArray),
+      size_(size),
+      nullBitsOffset_(nullBitsOffset),
+      firstNullBit_(firstNullBit),
+      slotsOffset_(slotsOffset),
+      slotSize_(slotSize),
+      fixedSize_(fixedSize) {
+  reset();
+}
+
+void PaimonBinaryWriter::reset() {
+  buffer_.assign(fixedSize_, '\0');
+  if (isArray_) {
+    store<int32_t>(0, size_);
   }
-  return std::move(builder).finish();
+}
+
+void PaimonBinaryWriter::writeRowKind(PaimonRowKind kind) {
+  VELOX_CHECK(!isArray_, "Row kind must be written to a row, not an array.");
+  store<int8_t>(0, static_cast<int8_t>(kind));
+}
+
+void PaimonBinaryWriter::setNullAt(int32_t pos) {
+  setNullBit(pos);
+  std::memset(buffer_.data() + slotOffset(pos), 0, slotSize_);
+}
+
+void PaimonBinaryWriter::writeBoolean(int32_t pos, bool value) {
+  store<uint8_t>(slotOffset(pos), value ? 1 : 0);
+}
+
+void PaimonBinaryWriter::writeByte(int32_t pos, int8_t value) {
+  store(slotOffset(pos), value);
+}
+
+void PaimonBinaryWriter::writeShort(int32_t pos, int16_t value) {
+  store(slotOffset(pos), value);
+}
+
+void PaimonBinaryWriter::writeInt(int32_t pos, int32_t value) {
+  store(slotOffset(pos), value);
+}
+
+void PaimonBinaryWriter::writeLong(int32_t pos, int64_t value) {
+  store(slotOffset(pos), value);
+}
+
+void PaimonBinaryWriter::writeFloat(int32_t pos, float value) {
+  if (isArray_ && std::isnan(value)) {
+    value = std::numeric_limits<float>::quiet_NaN();
+  }
+  store(slotOffset(pos), value);
+}
+
+void PaimonBinaryWriter::writeDouble(int32_t pos, double value) {
+  if (isArray_ && std::isnan(value)) {
+    value = std::numeric_limits<double>::quiet_NaN();
+  }
+  store(slotOffset(pos), value);
+}
+
+void PaimonBinaryWriter::writeBinary(int32_t pos, std::string_view value) {
+  if (value.size() > kMaxInlineSize) {
+    writeVariableLength(pos, value);
+    return;
+  }
+  // The value fills the low bytes of the slot, and the mark and the size the
+  // highest byte.
+  uint64_t slot{0};
+  std::memcpy(&slot, value.data(), value.size());
+  slot |= kInlineMark | (static_cast<uint64_t>(value.size()) << 56);
+  store(slotOffset(pos), slot);
+}
+
+void PaimonBinaryWriter::writeDecimal(
+    int32_t pos,
+    const std::optional<int128_t>& unscaled,
+    int32_t precision) {
+  if (precision <= kMaxCompactDecimalPrecision) {
+    VELOX_CHECK(
+        unscaled.has_value(),
+        "A null decimal of precision 18 or less must be written with setNullAt(): precision {}",
+        precision);
+    writeLong(pos, static_cast<int64_t>(*unscaled));
+    return;
+  }
+  const auto offset = appendZeros(kDecimalSize);
+  if (!unscaled.has_value()) {
+    setNullBit(pos);
+    setOffsetAndSize(pos, offset, 0);
+    return;
+  }
+  char bytes[sizeof(int128_t)];
+  const auto size = DecimalUtil::toByteArray(*unscaled, bytes);
+  std::memcpy(buffer_.data() + offset, bytes, size);
+  setOffsetAndSize(pos, offset, size);
+}
+
+void PaimonBinaryWriter::writeTimestamp(
+    int32_t pos,
+    const std::optional<Timestamp>& value,
+    int32_t precision) {
+  if (precision <= kMaxCompactTimestampPrecision) {
+    VELOX_CHECK(
+        value.has_value(),
+        "A null timestamp of precision 3 or less must be written with setNullAt(): precision {}",
+        precision);
+    writeLong(pos, value->toMillis());
+    return;
+  }
+  const auto offset = appendZeros(sizeof(int64_t));
+  if (!value.has_value()) {
+    setNullBit(pos);
+    setOffsetAndSize(pos, offset, 0);
+    return;
+  }
+  store(offset, value->toMillis());
+  setOffsetAndSize(
+      pos,
+      offset,
+      static_cast<uint32_t>(
+          value->getNanos() % Timestamp::kNanosecondsInMillisecond));
+}
+
+void PaimonBinaryWriter::writeNested(int32_t pos, std::string_view bytes) {
+  writeVariableLength(pos, bytes);
+}
+
+int32_t PaimonBinaryWriter::slotOffset(int32_t pos) const {
+  VELOX_CHECK_GE(pos, 0);
+  VELOX_CHECK_LT(pos, size_);
+  return slotsOffset_ + slotSize_ * pos;
+}
+
+void PaimonBinaryWriter::setNullBit(int32_t pos) {
+  VELOX_CHECK_GE(pos, 0);
+  VELOX_CHECK_LT(pos, size_);
+  bits::setBit(
+      reinterpret_cast<uint8_t*>(buffer_.data()) + nullBitsOffset_,
+      firstNullBit_ + pos);
+}
+
+template <typename T>
+void PaimonBinaryWriter::store(int32_t offset, T value) {
+  std::memcpy(buffer_.data() + offset, &value, sizeof(T));
+}
+
+void PaimonBinaryWriter::setOffsetAndSize(
+    int32_t pos,
+    int32_t offset,
+    uint32_t size) {
+  store(slotOffset(pos), static_cast<uint64_t>(offset) << 32 | size);
+}
+
+int32_t PaimonBinaryWriter::appendZeros(int32_t size) {
+  const auto offset = static_cast<int32_t>(buffer_.size());
+  buffer_.resize(checkedSize(offset + bits::roundUp(int64_t{size}, 8)), '\0');
+  return offset;
+}
+
+void PaimonBinaryWriter::writeVariableLength(
+    int32_t pos,
+    std::string_view bytes) {
+  VELOX_CHECK_LE(bytes.size(), std::numeric_limits<int32_t>::max());
+  const auto size = static_cast<int32_t>(bytes.size());
+  const auto offset = appendZeros(size);
+  std::memcpy(buffer_.data() + offset, bytes.data(), size);
+  setOffsetAndSize(pos, offset, size);
+}
+
+PaimonBinaryReader PaimonBinaryReader::row(
+    std::string_view bytes,
+    int32_t numFields) {
+  VELOX_CHECK_GE(numFields, 0);
+  const auto nullBitsSize = rowNullBitsSize(numFields);
+  VELOX_CHECK_GE(
+      bytes.size(),
+      nullBitsSize + 8 * static_cast<uint64_t>(numFields),
+      "BinaryRow is too short for its fields: {}",
+      numFields);
+  return PaimonBinaryReader(
+      bytes,
+      /*isArray=*/false,
+      numFields,
+      /*nullBitsOffset=*/0,
+      /*firstNullBit=*/kRowHeaderBits,
+      /*slotsOffset=*/nullBitsSize);
+}
+
+PaimonBinaryReader PaimonBinaryReader::array(std::string_view bytes) {
+  VELOX_CHECK_GE(bytes.size(), 4, "BinaryArray is too short.");
+  int32_t numElements{0};
+  std::memcpy(&numElements, bytes.data(), sizeof(numElements));
+  VELOX_CHECK_GE(numElements, 0);
+  const auto headerSize = arrayHeaderSize(numElements);
+  // The slot of an element takes at least a byte.
+  VELOX_CHECK_GE(
+      bytes.size(),
+      headerSize + static_cast<uint64_t>(numElements),
+      "BinaryArray is too short for its elements: {}",
+      numElements);
+  return PaimonBinaryReader(
+      bytes,
+      /*isArray=*/true,
+      numElements,
+      /*nullBitsOffset=*/4,
+      /*firstNullBit=*/0,
+      /*slotsOffset=*/headerSize);
+}
+
+std::pair<PaimonBinaryReader, PaimonBinaryReader> PaimonBinaryReader::map(
+    std::string_view bytes) {
+  VELOX_CHECK_GE(bytes.size(), 4, "BinaryMap is too short.");
+  int32_t keysSize{0};
+  std::memcpy(&keysSize, bytes.data(), sizeof(keysSize));
+  VELOX_CHECK_GE(keysSize, 0);
+  VELOX_CHECK_LE(
+      static_cast<size_t>(keysSize),
+      bytes.size() - 4,
+      "BinaryMap is too short.");
+  auto keys = array(bytes.substr(4, keysSize));
+  auto values = array(bytes.substr(4 + keysSize));
+  VELOX_CHECK_EQ(
+      keys.size(),
+      values.size(),
+      "BinaryMap must have as many keys as values.");
+  return {keys, values};
+}
+
+PaimonBinaryReader::PaimonBinaryReader(
+    std::string_view bytes,
+    bool isArray,
+    int32_t size,
+    int32_t nullBitsOffset,
+    int32_t firstNullBit,
+    int32_t slotsOffset)
+    : bytes_(bytes),
+      isArray_(isArray),
+      size_(size),
+      nullBitsOffset_(nullBitsOffset),
+      firstNullBit_(firstNullBit),
+      slotsOffset_(slotsOffset) {}
+
+PaimonRowKind PaimonBinaryReader::rowKind() const {
+  VELOX_CHECK(!isArray_, "Row kind must be read from a row, not an array.");
+  return paimonRowKindFromValue(load<int8_t>(0));
+}
+
+bool PaimonBinaryReader::isNullAt(int32_t pos) const {
+  VELOX_CHECK_GE(pos, 0);
+  VELOX_CHECK_LT(pos, size_);
+  return bits::isBitSet(
+      reinterpret_cast<const uint8_t*>(bytes_.data()) + nullBitsOffset_,
+      firstNullBit_ + static_cast<uint64_t>(pos));
+}
+
+bool PaimonBinaryReader::getBoolean(int32_t pos) const {
+  return load<uint8_t>(slotOffset(pos, 1)) != 0;
+}
+
+int8_t PaimonBinaryReader::getByte(int32_t pos) const {
+  return load<int8_t>(slotOffset(pos, 1));
+}
+
+int16_t PaimonBinaryReader::getShort(int32_t pos) const {
+  return load<int16_t>(slotOffset(pos, 2));
+}
+
+int32_t PaimonBinaryReader::getInt(int32_t pos) const {
+  return load<int32_t>(slotOffset(pos, 4));
+}
+
+int64_t PaimonBinaryReader::getLong(int32_t pos) const {
+  return load<int64_t>(slotOffset(pos, 8));
+}
+
+float PaimonBinaryReader::getFloat(int32_t pos) const {
+  return load<float>(slotOffset(pos, 4));
+}
+
+double PaimonBinaryReader::getDouble(int32_t pos) const {
+  return load<double>(slotOffset(pos, 8));
+}
+
+std::string_view PaimonBinaryReader::getBinary(int32_t pos) const {
+  const auto offset = slotOffset(pos, 8);
+  const auto slot = load<uint64_t>(offset);
+  if ((slot & kInlineMark) == 0) {
+    return variableLength(slot >> 32, static_cast<uint32_t>(slot));
+  }
+  const auto size = (slot >> 56) & 0x7f;
+  VELOX_CHECK_LE(size, kMaxInlineSize, "Invalid inline size in BinaryRow.");
+  return bytes_.substr(offset, size);
+}
+
+int128_t PaimonBinaryReader::getDecimal(int32_t pos, int32_t precision) const {
+  if (precision <= kMaxCompactDecimalPrecision) {
+    return getLong(pos);
+  }
+  const auto slot = load<uint64_t>(slotOffset(pos, 8));
+  const auto bytes = variableLength(slot >> 32, static_cast<uint32_t>(slot));
+  VELOX_CHECK_GE(bytes.size(), 1, "Decimal in BinaryRow has no bytes.");
+  VELOX_CHECK_LE(
+      bytes.size(),
+      sizeof(int128_t),
+      "Decimal in BinaryRow has too many bytes.");
+  // Java's BigInteger.toByteArray(): big endian two's complement.
+  int128_t unscaled{static_cast<int8_t>(bytes[0]) < 0 ? -1 : 0};
+  for (const auto byte : bytes) {
+    unscaled = static_cast<int128_t>(
+        (static_cast<uint128_t>(unscaled) << 8) | static_cast<uint8_t>(byte));
+  }
+  return unscaled;
+}
+
+Timestamp PaimonBinaryReader::getTimestamp(int32_t pos, int32_t precision)
+    const {
+  if (precision <= kMaxCompactTimestampPrecision) {
+    return Timestamp::fromMillis(getLong(pos));
+  }
+  const auto slot = load<uint64_t>(slotOffset(pos, 8));
+  const auto nanosOfMilli = static_cast<uint32_t>(slot);
+  VELOX_CHECK_LT(nanosOfMilli, Timestamp::kNanosecondsInMillisecond);
+  const auto millis = variableLength(slot >> 32, sizeof(int64_t));
+  int64_t epochMillis{0};
+  std::memcpy(&epochMillis, millis.data(), sizeof(epochMillis));
+  const auto timestamp = Timestamp::fromMillis(epochMillis);
+  return Timestamp(timestamp.getSeconds(), timestamp.getNanos() + nanosOfMilli);
+}
+
+std::string_view PaimonBinaryReader::getNested(int32_t pos) const {
+  const auto slot = load<uint64_t>(slotOffset(pos, 8));
+  return variableLength(slot >> 32, static_cast<uint32_t>(slot));
+}
+
+uint64_t PaimonBinaryReader::slotOffset(int32_t pos, int32_t elementSize)
+    const {
+  VELOX_CHECK_GE(pos, 0);
+  VELOX_CHECK_LT(pos, size_);
+  return slotsOffset_ + static_cast<uint64_t>(isArray_ ? elementSize : 8) * pos;
+}
+
+template <typename T>
+T PaimonBinaryReader::load(uint64_t offset) const {
+  VELOX_CHECK_LE(offset + sizeof(T), bytes_.size(), "BinaryRow is too short.");
+  T value;
+  std::memcpy(&value, bytes_.data() + offset, sizeof(T));
+  return value;
+}
+
+std::string_view PaimonBinaryReader::variableLength(
+    uint64_t offset,
+    uint64_t size) const {
+  VELOX_CHECK_LE(
+      offset + size,
+      bytes_.size(),
+      "Value in BinaryRow is out of bounds: offset {}, size {}.",
+      offset,
+      size);
+  return bytes_.substr(offset, size);
 }
 
 } // namespace facebook::velox::connector::paimon
