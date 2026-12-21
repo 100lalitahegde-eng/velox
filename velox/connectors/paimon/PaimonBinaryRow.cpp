@@ -16,6 +16,7 @@
 #include "velox/connectors/paimon/PaimonBinaryRow.h"
 
 #include <folly/Portability.h>
+#include <folly/lang/Bits.h>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -529,6 +530,34 @@ std::string_view PaimonBinaryReader::variableLength(
       offset,
       size);
   return bytes_.substr(offset, size);
+}
+
+std::string PaimonBinaryRow::serialize(
+    int32_t numFields,
+    std::string_view row) {
+  VELOX_CHECK_GE(numFields, 0);
+  const auto header = folly::Endian::big(numFields);
+  std::string serialized;
+  serialized.reserve(sizeof(header) + row.size());
+  serialized.append(reinterpret_cast<const char*>(&header), sizeof(header));
+  serialized.append(row);
+  return serialized;
+}
+
+std::string_view PaimonBinaryRow::deserialize(
+    std::string_view serialized,
+    int32_t numFields) {
+  int32_t header;
+  VELOX_USER_CHECK_GE(
+      serialized.size(),
+      sizeof(header),
+      "Serialized BinaryRow is too short for its number of fields.");
+  std::memcpy(&header, serialized.data(), sizeof(header));
+  VELOX_USER_CHECK_EQ(
+      folly::Endian::big(header),
+      numFields,
+      "Serialized BinaryRow must have the expected number of fields.");
+  return serialized.substr(sizeof(header));
 }
 
 } // namespace facebook::velox::connector::paimon
