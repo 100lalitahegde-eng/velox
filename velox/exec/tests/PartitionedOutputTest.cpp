@@ -14,7 +14,9 @@
  * limitations under the License.
  */
 #include "velox/exec/PartitionedOutput.h"
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
+#include <optional>
 #include "velox/common/base/tests/GTestUtils.h"
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Task.h"
@@ -166,6 +168,131 @@ TEST_P(PartitionedOutputTest, flush) {
       static_cast<int64_t>(VectorSerde::kindByName(GetParam())));
 }
 
+TEST_P(PartitionedOutputTest, flushWhileBlocked) {
+  // With a 128 KiB target, neither partial page reaches its normal flush
+  // threshold, even at 70%. A 256 KiB row for the other destination fills
+  // the 192 KiB queue and forces the driver to consider an early flush.
+  for (const auto partialBytes : {59 << 10, 60 << 10}) {
+    SCOPED_TRACE(partialBytes);
+    const auto first = makeRowVector(
+        {makeFlatVector<int32_t>({0, 1}),
+         makeFlatVector<std::string>(
+             {std::string(partialBytes, 'a'), std::string(256 << 10, 'b')})});
+    const auto last = makeRowVector(
+        {makeFlatVector<int32_t>({0}), makeFlatVector<std::string>({"last"})});
+    const auto plan =
+        PlanBuilder()
+            .setShuffleOptions({.serdeKind = GetParam()})
+            .values({first, last})
+            .partitionedOutput({"c0"}, 2, std::vector<std::string>{"c1"})
+            .planNode();
+    const auto taskId = fmt::format("local://flush-{}", partialBytes);
+    auto task = Task::create(
+        taskId,
+        core::PlanFragment{plan},
+        0,
+        createQueryContext({
+            {core::QueryConfig::kMaxPartitionedOutputBufferSize,
+             std::to_string(256 << 10)},
+            {core::QueryConfig::kMaxOutputBufferSize,
+             std::to_string(192 << 10)},
+            {core::QueryConfig::kPartitionedOutputMinDestinationPageBytes,
+             "16384"},
+        }),
+        Task::ExecutionMode::kParallel);
+    task->start(1);
+    EXPECT_EQ(getAllData(taskId, 1).size(), 1);
+    // Despite the 16 KiB minimum, only the 60 KiB page flushes early. The
+    // 59 KiB page stays open and includes the last row.
+    EXPECT_EQ(getAllData(taskId, 0).size(), partialBytes < (60 << 10) ? 1 : 2);
+    constexpr auto kTimeout = std::chrono::seconds{10};
+    EXPECT_TRUE(
+        TaskMonitor::waitForCompletion(
+            *task,
+            std::chrono::duration_cast<std::chrono::microseconds>(kTimeout)
+                .count()));
+  }
+}
+
+TEST_P(PartitionedOutputTest, smallPages) {
+  // The busiest destination gets at least 4,096 keys (32 KiB before
+  // serialization). Even the smallest default target is 42 KiB, so the
+  // largest page must hold at least 32 KiB with any of the three serializers.
+  constexpr int32_t kNumDestinations = 128;
+  constexpr int32_t kBatchSize = 32'768;
+  constexpr int32_t kNumBatches = 16;
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>(kBatchSize, [](auto row) { return row; })});
+  const auto plan = PlanBuilder()
+                        .setShuffleOptions({.serdeKind = GetParam()})
+                        .values({input}, false, kNumBatches)
+                        .partitionedOutput({"c0"}, kNumDestinations)
+                        .planNode();
+  const auto run = [&](const std::string& taskId,
+                       std::optional<int32_t> minPageBytes,
+                       int32_t bytesPerDestination) {
+    SCOPED_TRACE(taskId);
+    std::unordered_map<std::string, std::string> config{
+        {core::QueryConfig::kMaxPartitionedOutputBufferSize,
+         std::to_string(kNumDestinations * bytesPerDestination)}};
+    if (minPageBytes.has_value()) {
+      config[core::QueryConfig::kPartitionedOutputMinDestinationPageBytes] =
+          std::to_string(*minPageBytes);
+    }
+    auto task = Task::create(
+        taskId,
+        core::PlanFragment{plan},
+        0,
+        createQueryContext(std::move(config)),
+        Task::ExecutionMode::kParallel);
+    task->start(1);
+
+    std::vector<int32_t> counts(kBatchSize);
+    size_t largestPageBytes{0};
+    for (int32_t destination = 0; destination < kNumDestinations;
+         ++destination) {
+      const auto pages = getAllData(taskId, destination);
+      for (const auto& page : pages) {
+        largestPageBytes =
+            std::max(largestPageBytes, page->computeChainDataLength());
+        const auto rows = IOBufToRowVector(
+            *page,
+            plan->outputType(),
+            *pool(),
+            getNamedVectorSerde(GetParam()));
+        const auto* keys = rows->childAt(0)->as<SimpleVector<int64_t>>();
+        for (vector_size_t row = 0; row < rows->size(); ++row) {
+          ++counts.at(keys->valueAt(row));
+        }
+      }
+    }
+    constexpr auto kTimeout = std::chrono::seconds{10};
+    EXPECT_TRUE(
+        TaskMonitor::waitForCompletion(
+            *task,
+            std::chrono::duration_cast<std::chrono::microseconds>(kTimeout)
+                .count()));
+    EXPECT_THAT(counts, testing::Each(kNumBatches));
+    return largestPageBytes;
+  };
+
+  constexpr auto kAverageKeyBytes =
+      kNumBatches * kBatchSize * sizeof(int64_t) / kNumDestinations;
+  EXPECT_GE(
+      run("local://wide-default", std::nullopt, 4 << 10), kAverageKeyBytes);
+  // With only 4 KiB per destination the minimum sets the target. Allow for
+  // target jitter (70 to 119%), the last row and page headers.
+  for (const auto minBytes : {8 << 10, 16 << 10}) {
+    const auto largest =
+        run(fmt::format("local://wide-{}", minBytes), minBytes, 4 << 10);
+    EXPECT_GE(largest, minBytes * 70 / 100);
+    EXPECT_LE(largest, minBytes * 119 / 100 + 1'024);
+  }
+
+  // A larger budget still allows larger pages.
+  EXPECT_GE(run("local://wide-large", 16 << 10, 64 << 10), kAverageKeyBytes);
+}
+
 TEST_P(PartitionedOutputTest, keyChannelNotAtBeginningWithNulls) {
   // This test verifies that PartitionedOutput can handle the case where a key
   // channel is not at the beginning of the input type when nulls are present
@@ -208,12 +335,8 @@ TEST_P(PartitionedOutputTest, keyChannelNotAtBeginningWithNulls) {
               .count()));
 }
 
-// This test verifies that the Destination properly handles multiple
-// flush-then-append cycles. After flush(), the VectorStreamGroup must be
-// properly reset so that subsequent advance() calls create a fresh serializer
-// with proper initialization via createStreamTree(). This test exercises
-// the fix for T254261397 where crashes occurred due to improper state after
-// flush when current_->clear() was called instead of current_.reset().
+// A flush releases the serializer's arena. Appending the next batch must
+// rebuild the stream tree rather than reuse pointers into the freed arena.
 TEST_P(PartitionedOutputTest, multipleFlushCycles) {
   // Create input data where each row is large enough to trigger a flush
   // (exceeds kMinDestinationSize), but we have many batches to ensure

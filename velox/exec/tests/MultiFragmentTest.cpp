@@ -1535,9 +1535,7 @@ TEST_P(MultiFragmentTest, earlyCompletion) {
 
   std::vector<std::shared_ptr<Task>> tasks;
 
-  // Set a very low limit for maximum amount of data to accumulate in the output
-  // buffers. PartitionedOutput operator has a hard-coded limit of 60 KB, hence,
-  // can't go lower than that.
+  // Use a page target at the default minimum, regardless of fan-out.
   configSettings_[core::QueryConfig::kMaxPartitionedOutputBufferSize] = "100";
 
   // Create leaf task.
@@ -1596,9 +1594,7 @@ TEST_P(MultiFragmentTest, earlyCompletionBroadcast) {
 
   std::vector<std::shared_ptr<Task>> tasks;
 
-  // Set a very low limit for maximum amount of data to accumulate in the output
-  // buffers. PartitionedOutput operator has a hard-coded limit of 60 KB, hence,
-  // can't go lower than that.
+  // Use a page target at the default minimum, regardless of fan-out.
   configSettings_[core::QueryConfig::kMaxPartitionedOutputBufferSize] = "100";
 
   // Create leaf task.
@@ -1660,9 +1656,7 @@ TEST_P(MultiFragmentTest, earlyCompletionMerge) {
 
   std::vector<std::shared_ptr<Task>> tasks;
 
-  // Set a very low limit for maximum amount of data to accumulate in the output
-  // buffers. PartitionedOutput operator has a hard-coded limit of 60 KB, hence,
-  // can't go lower than that.
+  // Use a page target at the default minimum, regardless of fan-out.
   configSettings_[core::QueryConfig::kMaxPartitionedOutputBufferSize] = "100";
 
   // Create leaf task.

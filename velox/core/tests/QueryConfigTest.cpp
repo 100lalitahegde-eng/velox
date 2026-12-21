@@ -34,6 +34,7 @@ TEST_F(QueryConfigTest, emptyConfig) {
 
   ASSERT_FALSE(config.isLegacyCast());
   EXPECT_EQ(config.maxNumSplitsListenedTo(), 0);
+  EXPECT_EQ(config.partitionedOutputMinDestinationPageBytes(), 60 << 10);
   EXPECT_FALSE(config.generateConstantMapsAsFlatMaps());
 }
 
@@ -92,6 +93,21 @@ TEST_F(QueryConfigTest, outOfRangeConfig) {
         fmt::format("Session property cannot exceed 2147483647: {}", key));
     EXPECT_NO_THROW(makeConfig(key, "2147483647"));
   }
+
+  constexpr auto kMinimum =
+      QueryConfig::kPartitionedOutputMinDestinationPageBytes;
+  EXPECT_EQ(
+      makeConfig(kMinimum, "4096").partitionedOutputMinDestinationPageBytes(),
+      4 << 10);
+  EXPECT_EQ(
+      makeConfig(kMinimum, "61440").partitionedOutputMinDestinationPageBytes(),
+      60 << 10);
+  VELOX_ASSERT_USER_THROW(
+      makeConfig(kMinimum, "4095"),
+      fmt::format("Session property must be at least 4096: {}", kMinimum));
+  VELOX_ASSERT_USER_THROW(
+      makeConfig(kMinimum, "61441"),
+      fmt::format("Session property cannot exceed 61440: {}", kMinimum));
 
   for (const auto* text : {"-1", "abc"}) {
     SCOPED_TRACE(text);

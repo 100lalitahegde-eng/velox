@@ -54,8 +54,8 @@ class Destination {
     }
   }
 
-  /// Serializes row from 'output' till either 'maxBytes' have been serialized
-  /// or
+  /// Appends rows until this batch ends or the page reaches its row or byte
+  /// target. Uses 'maxBytes' as the byte target before staggering flushes.
   BlockingReason advance(
       uint64_t maxBytes,
       const std::vector<vector_size_t>& sizes,
@@ -168,9 +168,10 @@ class Destination {
 /// dropping columns from its input.
 class PartitionedOutput : public Operator {
  public:
-  /// Minimum flush size for non-final flush. 60KB + overhead fits a
-  /// network MTU of 64K.
-  static constexpr uint64_t kMinDestinationSize = 60 * 1024;
+  /// Minimum size for flushing other destinations while blocked. This stays
+  /// independent of the page target because these flushes add to an already
+  /// full queue without waiting for space.
+  static constexpr uint64_t kMinDestinationSize = 60 * 1'024;
 
   PartitionedOutput(
       int32_t operatorId,
@@ -237,7 +238,9 @@ class PartitionedOutput : public Operator {
   const std::vector<column_index_t> outputChannels_;
   const std::weak_ptr<exec::DefaultOutputBufferManager> bufferManager_;
   const std::function<void()> bufferReleaseFn_;
-  const int64_t maxBufferedBytes_;
+  // Byte target before jitter. Each destination can hold a partial page,
+  // so their combined targets can exceed the driver's budget.
+  const uint64_t pageTargetBytes_;
   const bool eagerFlush_;
   VectorSerde* const serde_;
   const std::unique_ptr<VectorSerde::Options> serdeOptions_;

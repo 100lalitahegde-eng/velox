@@ -57,6 +57,12 @@ constexpr std::array kPropertyRanges = {
     PropertyRange{QueryConfig::kMaxLocalExchangeBufferSize, 1, kMaxBufferBytes},
     PropertyRange{QueryConfig::kMaxOutputBufferSize, 1, kMaxBufferBytes},
     PropertyRange{QueryConfig::kMaxExchangeBufferSize, 1, kMaxBufferBytes},
+    // Allow smaller targets for high fan-out, but avoid tiny pages and
+    // never force a larger working set than the default.
+    PropertyRange{
+        QueryConfig::kPartitionedOutputMinDestinationPageBytes,
+        4 << 10,
+        60 << 10},
 };
 
 } // namespace
@@ -138,6 +144,7 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
 
     // Partitioned output.
     VELOX_REGISTER_QUERY_CONFIG(kPartitionedOutputEagerFlush);
+    VELOX_REGISTER_QUERY_CONFIG(kPartitionedOutputMinDestinationPageBytes);
     VELOX_REGISTER_QUERY_CONFIG(kMaxPartitionedOutputBufferSize);
     VELOX_REGISTER_QUERY_CONFIG(kMaxOutputBufferSize);
 
