@@ -529,6 +529,17 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
     return options_;
   }
 
+  // A query context on cpuExecutor_ whose pool has a reclaimer, so that a
+  // driver that grows the pool is suspended in memory arbitration.
+  std::shared_ptr<core::QueryCtx> reclaimableQueryCtx() {
+    return core::QueryCtx::Builder()
+        .executor(cpuExecutor_.get())
+        .pool(
+            memory::memoryManager()->addRootPool(
+                "", memory::kMaxMemory, exec::MemoryReclaimer::create()))
+        .build();
+  }
+
   // A publishVerdict hook that drops the verdict.
   static auto noOpPublishVerdict() {
     return [](const FixedPointOptions::LoopAddress& /*workerZero*/,
@@ -735,16 +746,17 @@ class FixedPointTest : public exec::test::HiveConnectorTestBase,
   }
 
   // Creates the task 'node' runs as, named after 'label'.  'options' defaults
-  // to the in-process coordinator hooks, and 'executor', the query executor, to
-  // cpuExecutor_.
+  // to the in-process coordinator hooks, and 'queryCtx' to a new query context
+  // on cpuExecutor_.
   exec::TaskPtr makeTask(
       const core::PlanNodePtr& node,
       exec::Task::ExecutionMode mode,
       const std::string& label,
       const FixedPointOptions* options = nullptr,
-      folly::Executor* executor = nullptr) {
-    auto queryCtx = core::QueryCtx::create(
-        executor != nullptr ? executor : cpuExecutor_.get());
+      std::shared_ptr<core::QueryCtx> queryCtx = nullptr) {
+    if (queryCtx == nullptr) {
+      queryCtx = core::QueryCtx::create(cpuExecutor_.get());
+    }
     core::PlanFragment fragment{node};
     fragment.outputTransportOptions = outputTransportOptions(*node);
     return exec::Task::create(
@@ -5174,7 +5186,7 @@ DEBUG_ONLY_TEST_P(FixedPointTest, unstartedLoopIsAbandoned) {
         exec::Task::ExecutionMode::kParallel,
         "failed-enqueue",
         /*options=*/nullptr,
-        &executor);
+        core::QueryCtx::create(&executor));
     VELOX_ASSERT_THROW(
         task->start(/*maxDrivers=*/2), "Injected enqueue failure");
     EXPECT_TRUE(task->fixedPoint()->finishedFuture().isReady());
@@ -5396,13 +5408,7 @@ DEBUG_ONLY_TEST_P(FixedPointTest, stateOutlivesSubTask) {
 // not wait for it.  Each sub-task's StateSource enters arbitration on every
 // pool of the loop's task that exists while it reads.
 DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
-  auto queryCtx =
-      core::QueryCtx::Builder()
-          .executor(cpuExecutor_.get())
-          .pool(
-              memory::memoryManager()->addRootPool(
-                  "", memory::kMaxMemory, exec::MemoryReclaimer::create()))
-          .build();
+  auto queryCtx = reclaimableQueryCtx();
 
   // The pools entered, by name without the step: "fixedpoint.body.0" is
   // "fixedpoint.body".
@@ -5443,6 +5449,365 @@ DEBUG_ONLY_TEST_P(FixedPointTest, subTaskDriverSuspendsInArbitration) {
       *loopPools.rlock(),
       testing::ElementsAre(
           "fixedpoint.body", "fixedpoint.convergence", "fixedpoint.state"));
+}
+
+// A driver parked in memory arbitration while it hands a batch of the sub-task
+// that runs 'planId' to its consumer.  Shared with the test value callbacks: a
+// parked driver can still be in one when the test body ends.
+struct ParkedConsumer {
+  explicit ParkedConsumer(core::PlanNodeId planId)
+      : planId{std::move(planId)} {}
+
+  const core::PlanNodeId planId;
+  std::atomic_bool armed{false};
+  // The driver thread that parks when it next leaves arbitration.
+  std::atomic<std::thread::id> thread{};
+  folly::Baton<> parked;
+  std::atomic_bool resumed{false};
+  folly::Baton<> resume;
+};
+
+// Called before 'op' gets an input batch.  Arms 'consumer' for the thread of
+// the first driver that hands a batch to a CallbackSink of the sub-task that
+// runs 'consumer.planId'.
+void armConsumer(Operator* op, ParkedConsumer& consumer) {
+  if (op->operatorType() != OperatorType::kCallbackSink ||
+      op->operatorCtx()->task()->planFragment().planNode->id() !=
+          consumer.planId ||
+      consumer.armed.exchange(true)) {
+    return;
+  }
+  consumer.thread = std::this_thread::get_id();
+}
+
+// Called before a pool reserves more memory from the pools above it.  On the
+// armed thread, gives back the free capacity of 'queryPool', so that the
+// reservation grows the query's pool, which suspends the driver in arbitration.
+void shrinkForConsumer(
+    const ParkedConsumer& consumer,
+    memory::MemoryPool* queryPool) {
+  if (consumer.thread == std::this_thread::get_id()) {
+    memory::memoryManager()->arbitrator()->shrinkCapacity(queryPool, 0);
+  }
+}
+
+// Called as a driver leaves arbitration, before it is counted in its task's
+// running thread count again: while it is parked here, an abort of its task
+// does not wait for it.  Parks the armed driver until the test resumes it.
+void parkConsumer(ParkedConsumer& consumer) {
+  if (consumer.thread != std::this_thread::get_id()) {
+    return;
+  }
+  consumer.thread = std::thread::id{};
+  consumer.parked.post();
+  consumer.resume.wait();
+}
+
+// Resumes the parked driver of 'consumer', once.
+void resumeConsumer(ParkedConsumer& consumer) {
+  if (!consumer.resumed.exchange(true)) {
+    consumer.resume.post();
+  }
+}
+
+// Runs 'release' when the test body ends, however it ends: a failed assertion
+// must not leave a driver parked, or TearDown waits for its task in vain.
+class ReleaseOnExit {
+ public:
+  explicit ReleaseOnExit(std::function<void()> release)
+      : release_{std::move(release)} {}
+
+  ReleaseOnExit(const ReleaseOnExit&) = delete;
+  ReleaseOnExit& operator=(const ReleaseOnExit&) = delete;
+
+  ~ReleaseOnExit() {
+    release_();
+  }
+
+ private:
+  const std::function<void()> release_;
+};
+
+// A driver suspended in memory arbitration is excluded from its task's running
+// thread count, so when the loop's task aborts, the loop stops waiting for its
+// sub-tasks without waiting for that driver, and unwinds.  The driver can be
+// inside a consumer of the loop's: one that captures the output of an initial
+// plan, the body or the convergence, or fills a part of a hash table's build,
+// in a loop of its own or in one nested in it.  It resumes after the loop has
+// unwound, and what it writes into must still be there.  What it wrote goes
+// with the sub-task's drivers, before the loop's task reports its deletion.
+DEBUG_ONLY_TEST_P(FixedPointTest, consumerResumesAfterAbort) {
+  auto schema = ROW({"key", "val"}, BIGINT());
+  auto innerSchema = ROW({"ikey", "ival"}, BIGINT());
+  // Large enough that capturing it grows a pool past its free reservation.
+  const auto makeBatch = [&](const RowTypePtr& rowType) {
+    return makeRowVector(
+        rowType->names(),
+        {
+            makeFlatVector<int64_t>(1 << 17, [](auto row) { return row; }),
+            makeFlatVector<int64_t>(1 << 17, [](auto row) { return row; }),
+        });
+  };
+  auto batch = makeBatch(schema);
+  auto builder = planBuilder();
+  core::PlanNodeId lookupId;
+  core::PlanNodeId seedId;
+  core::PlanNodeId bodyId;
+  core::PlanNodeId verdictId;
+  auto node = builder.newPlan()
+                  .fixedPoint(
+                      std::vector<StateDeclarationPtr>{
+                          std::make_shared<HashTableStateDeclaration>(
+                              "lookup",
+                              schema,
+                              std::vector<std::string>{"key"},
+                              builder.newPlan()
+                                  .values({batch})
+                                  .capturePlanNodeId(lookupId)
+                                  .planNode()),
+                          std::make_shared<VectorStateDeclaration>(
+                              "values",
+                              schema,
+                              builder.newPlan()
+                                  .values({batch})
+                                  .capturePlanNodeId(seedId)
+                                  .planNode())},
+                      builder.newPlan()
+                          .stateSource("values", schema)
+                          .project({"key", "val + 1 AS val"})
+                          .capturePlanNodeId(bodyId),
+                      ConvergenceConfig::globalVerdict(
+                          {builder.newPlan()
+                               .stateSource("values", schema)
+                               .singleAggregation({}, {"count(*)"})
+                               .gather()
+                               .planNode()},
+                          builder.newPlan()
+                              .exchange(ROW("a0", BIGINT()))
+                              .singleAggregation({}, {"sum(a0) AS total"})
+                              .project({"total < 0"})
+                              .capturePlanNodeId(verdictId)
+                              .planNode(),
+                          /*maxIterations=*/1),
+                      /*outputStateEntry=*/"values")
+                  .planNode();
+  // A loop nested on the build side of the outer body's join.
+  core::PlanNodeId innerBodyId;
+  auto nestedNode =
+      builder.newPlan()
+          .fixedPoint(
+              std::make_shared<VectorStateDeclaration>(
+                  "outer",
+                  schema,
+                  builder.newPlan().values({batch}).planNode()),
+              builder.newPlan()
+                  .stateSource("outer", schema)
+                  .hashJoin(
+                      "key = ikey",
+                      builder.newPlan()
+                          .fixedPoint(
+                              std::make_shared<VectorStateDeclaration>(
+                                  "inner",
+                                  innerSchema,
+                                  builder.newPlan()
+                                      .values({makeBatch(innerSchema)})
+                                      .planNode()),
+                              builder.newPlan()
+                                  .stateSource("inner", innerSchema)
+                                  .project({"ikey", "ival + 1 AS ival"})
+                                  .capturePlanNodeId(innerBodyId),
+                              ConvergenceConfig::withMaxIterations(1),
+                              /*outputStateEntry=*/"inner")
+                          .planNode(),
+                      {"key", "val", "ival"})
+                  .project({"key", "val + ival AS val"}),
+              ConvergenceConfig::withMaxIterations(1),
+              /*outputStateEntry=*/"outer")
+          .planNode();
+
+  auto options = localOptions();
+  options.publishVerdict = noOpPublishVerdict();
+  options.awaitVerdict = alwaysTrueAwaitVerdict();
+
+  struct Consumer {
+    std::string label;
+    core::PlanNodePtr node;
+    core::PlanNodeId planId;
+    // The loop's task, and the sub-task that runs a nested loop.
+    size_t numLoopTasks;
+  };
+  const std::vector<Consumer> consumers{
+      {"An initial plan", node, seedId, 1},
+      {"A hash table's build", node, lookupId, 1},
+      {"The body", node, bodyId, 1},
+      {"The convergence", node, verdictId, 1},
+      {"A nested loop's body", nestedNode, innerBodyId, 2},
+  };
+  for (const auto& consumer : consumers) {
+    SCOPED_TRACE(consumer.label);
+    auto queryCtx = reclaimableQueryCtx();
+    auto parked = std::make_shared<ParkedConsumer>(consumer.planId);
+    // Each task that runs a loop, as it starts, before its loop does.
+    auto loopTasks = std::make_shared<
+        folly::Synchronized<std::vector<std::weak_ptr<exec::Task>>>>();
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::Task::createAndStartDrivers",
+        std::function<void(exec::Task*)>([loopTasks](exec::Task* task) {
+          if (task->fixedPoint() != nullptr) {
+            loopTasks->wlock()->push_back(task->weak_from_this());
+          }
+        }));
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::Driver::runInternal::addInput",
+        std::function<void(Operator*)>(
+            [parked](Operator* op) { armConsumer(op, *parked); }));
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::memory::MemoryPoolImpl::reserveThreadSafe",
+        std::function<void(memory::MemoryPool*)>(
+            [parked,
+             queryPool = queryCtx->pool()](memory::MemoryPool* /*pool*/) {
+              shrinkForConsumer(*parked, queryPool);
+            }));
+    SCOPED_TESTVALUE_SET(
+        "facebook::velox::exec::Task::leaveSuspended",
+        std::function<void(exec::Task*)>(
+            [parked](exec::Task* /*task*/) { parkConsumer(*parked); }));
+    const ReleaseOnExit releaseOnExit{[parked] { resumeConsumer(*parked); }};
+
+    auto task = makeTask(
+        consumer.node,
+        exec::Task::ExecutionMode::kParallel,
+        "consumer-after-abort",
+        &options,
+        queryCtx);
+    task->start(/*maxDrivers=*/1);
+    ASSERT_TRUE(parked->parked.try_wait_for(std::chrono::seconds(10)));
+    task->requestAbort().wait();
+    const auto started = loopTasks->copy();
+    ASSERT_EQ(started.size(), consumer.numLoopTasks);
+    for (const auto& weakTask : started) {
+      if (auto loopTask = weakTask.lock()) {
+        ASSERT_TRUE(loopTask->fixedPoint()->finishedFuture().wait(
+            std::chrono::seconds(10)));
+      }
+    }
+
+    // The captures go with the sub-tasks' drivers, so the query's pool holds
+    // nothing once the loop's task reports its deletion.  The check runs on
+    // the thread that reports it, as it does.
+    auto deleted = task->taskDeletionFuture().toUnsafeFuture().thenValue(
+        [queryPool = queryCtx->pool()](auto&&) {
+          EXPECT_EQ(queryPool->usedBytes(), 0);
+        });
+    task.reset();
+    resumeConsumer(*parked);
+    deleted.wait(std::chrono::seconds(10));
+    EXPECT_TRUE(deleted.isReady());
+    exec::test::TaskMonitor::waitForAllTasksDeleted();
+  }
+}
+
+// The same holds when a sibling sub-task of the iteration fails while the
+// driver is suspended in the body's consumer: the loop aborts the iteration's
+// other sub-tasks and unwinds without waiting for that driver.  The body's
+// producer fails on its second batch, once its first has reached the parked
+// consumer.
+DEBUG_ONLY_TEST_P(FixedPointTest, consumerResumesAfterSiblingFailure) {
+  if (!isStreamingShuffle()) {
+    GTEST_SKIP() << "A materialized consumer starts once its producer has "
+                    "committed, so no sibling of it is still running";
+  }
+  auto schema = ROW({"key", "val"}, BIGINT());
+  auto batch = makeRowVector(
+      schema->names(),
+      {
+          makeFlatVector<int64_t>(1 << 17, [](auto row) { return row; }),
+          makeFlatVector<int64_t>(1 << 17, [](auto row) { return row; }),
+      });
+  auto builder = planBuilder();
+  core::PlanNodeId producerId;
+  core::PlanNodeId bodyId;
+  auto node = builder.newPlan()
+                  .fixedPoint(
+                      {std::make_shared<VectorStateDeclaration>(
+                          "values",
+                          schema,
+                          builder.newPlan().values({batch, batch}).planNode())},
+                      {builder.newPlan()
+                           .stateSource("values", schema)
+                           .gather()
+                           .capturePlanNodeId(producerId)
+                           .planNode(),
+                       builder.newPlan()
+                           .exchange(schema)
+                           .capturePlanNodeId(bodyId)
+                           .planNode()},
+                      ConvergenceConfig::withMaxIterations(1),
+                      /*outputStateEntry=*/"values")
+                  .planNode();
+
+  auto queryCtx = reclaimableQueryCtx();
+  auto consumer = std::make_shared<ParkedConsumer>(bodyId);
+  auto numProducerBatches = std::make_shared<std::atomic_int32_t>(0);
+  // Posted once the consumer has parked, or when the test ends.
+  auto failProducer = std::make_shared<folly::Baton<>>();
+  auto producerReleased = std::make_shared<std::atomic_bool>(false);
+  const auto releaseProducer = [failProducer, producerReleased] {
+    if (!producerReleased->exchange(true)) {
+      failProducer->post();
+    }
+  };
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Driver::runInternal::addInput",
+      std::function<void(Operator*)>(
+          [consumer, numProducerBatches, failProducer, producerId](
+              Operator* op) {
+            armConsumer(op, *consumer);
+            if (op->operatorType() != OperatorType::kPartitionedOutput ||
+                op->operatorCtx()->task()->planFragment().planNode->id() !=
+                    producerId ||
+                ++*numProducerBatches < 2) {
+              return;
+            }
+            if (failProducer->try_wait_for(std::chrono::seconds(10))) {
+              VELOX_FAIL("Injected failure of the body's producer");
+            }
+          }));
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::memory::MemoryPoolImpl::reserveThreadSafe",
+      std::function<void(memory::MemoryPool*)>(
+          [consumer,
+           queryPool = queryCtx->pool()](memory::MemoryPool* /*pool*/) {
+            shrinkForConsumer(*consumer, queryPool);
+          }));
+  SCOPED_TESTVALUE_SET(
+      "facebook::velox::exec::Task::leaveSuspended",
+      std::function<void(exec::Task*)>(
+          [consumer](exec::Task* /*task*/) { parkConsumer(*consumer); }));
+  const ReleaseOnExit releaseOnExit{[releaseProducer, consumer] {
+    releaseProducer();
+    resumeConsumer(*consumer);
+  }};
+
+  auto task = makeTask(
+      node,
+      exec::Task::ExecutionMode::kParallel,
+      "consumer-after-sibling-failure",
+      /*options=*/nullptr,
+      queryCtx);
+  task->start(/*maxDrivers=*/1);
+  ASSERT_TRUE(consumer->parked.try_wait_for(std::chrono::seconds(10)));
+  releaseProducer();
+  ASSERT_TRUE(
+      task->fixedPoint()->finishedFuture().wait(std::chrono::seconds(10)));
+  EXPECT_FALSE(task->fixedPoint()->succeeded());
+  ASSERT_NE(task->error(), nullptr);
+  VELOX_ASSERT_THROW(
+      std::rethrow_exception(task->error()),
+      "Injected failure of the body's producer");
+  resumeConsumer(*consumer);
+  task.reset();
+  exec::test::TaskMonitor::waitForAllTasksDeleted();
 }
 
 // Aborting a task stops its loop, or abandons a loop that has not started, and

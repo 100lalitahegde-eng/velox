@@ -255,7 +255,7 @@ class FixedPointLoop {
   // the tables are merged at the end, in parallel on the query executor for a
   // large table.
   folly::coro::Task<void> buildHashTable(
-      const core::HashTableStateDeclaration& declaration);
+      std::shared_ptr<const core::HashTableStateDeclaration> declaration);
 
   // Runs, for 'iteration', a sub-task for each stage of 'plan' that this
   // worker runs -- a stage runs on the first numTasks() workers -- and wires
@@ -269,7 +269,7 @@ class FixedPointLoop {
   folly::coro::Task<std::vector<RowVectorPtr>> runParallelStages(
       const core::MultiStagePlan& plan,
       int32_t iteration,
-      memory::MemoryPool* pool,
+      std::shared_ptr<memory::MemoryPool> pool,
       bool producesVerdict);
 
   // Driver budget for the plans run after initialization; see
@@ -287,7 +287,7 @@ class FixedPointLoop {
   folly::coro::Task<std::vector<RowVectorPtr>> drainPlan(
       core::PlanNodePtr plan,
       int32_t iteration,
-      memory::MemoryPool* pool,
+      std::shared_ptr<memory::MemoryPool> pool,
       uint32_t maxDrivers);
 
   // Runs 'plan' as a sub-task in this worker's execution mode and feeds its

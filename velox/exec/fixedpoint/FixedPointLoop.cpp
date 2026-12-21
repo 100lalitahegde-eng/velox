@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <memory>
 #include <mutex>
 
 #include "velox/core/PlanFragment.h"
@@ -61,6 +62,62 @@ RowVectorPtr copyRowVector(
   return target;
 }
 
+// The batches that the consumers of a sub-task capture, copied into 'pool'.
+// Shared with each consumer because a driver suspended in memory arbitration
+// is excluded from its task's running thread count, so abortAndWait() can
+// return while that driver is still inside a consumer.  The driver then
+// resumes into a live capture, which the loop no longer reads.
+struct BatchCapture {
+  explicit BatchCapture(std::shared_ptr<memory::MemoryPool> pool)
+      : pool{std::move(pool)} {}
+
+  // Declared first, so destroyed last: the batches are allocated from it.
+  const std::shared_ptr<memory::MemoryPool> pool;
+  std::mutex mutex;
+  std::vector<RowVectorPtr> batches;
+};
+
+// Returns a consumer that drops its batches.
+exec::Consumer droppingConsumer() {
+  return
+      [](RowVectorPtr /*batch*/, bool /*drained*/, ContinueFuture* /*future*/) {
+        return exec::BlockingReason::kNotBlocked;
+      };
+}
+
+// Returns a supplier of consumers that copy each non-empty batch into
+// 'capture'.  The supplier holds 'capture' weakly and each consumer strongly,
+// because a task keeps its supplier until the task is destroyed, after it has
+// destroyed its drivers, released its pools and reported its deletion: a
+// strong reference there would keep the capture's buffers and pool that long.
+// The loop holds 'capture' while the sub-task can create drivers; should the
+// capture be gone, the supplier's consumers drop their batches.
+exec::ConsumerSupplier captureInto(
+    const std::shared_ptr<BatchCapture>& capture) {
+  return [weakCapture = std::weak_ptr<BatchCapture>(capture)]() {
+    auto capture = weakCapture.lock();
+    if (capture == nullptr) {
+      return droppingConsumer();
+    }
+    return exec::Consumer{
+        [capture = std::move(capture)](
+            RowVectorPtr batch, bool /*drained*/, ContinueFuture* /*future*/) {
+          if (batch != nullptr && batch->size() > 0) {
+            auto copy = copyRowVector(batch, capture->pool.get());
+            std::lock_guard<std::mutex> lock(capture->mutex);
+            capture->batches.push_back(std::move(copy));
+          }
+          return exec::BlockingReason::kNotBlocked;
+        }};
+  };
+}
+
+// Takes the batches out of 'capture' once its sub-task has finished.
+std::vector<RowVectorPtr> takeBatches(BatchCapture& capture) {
+  std::lock_guard<std::mutex> lock(capture.mutex);
+  return std::move(capture.batches);
+}
+
 // Adds a leaf named 'name' to the pool of 'task', for memory that drivers of
 // the loop's sub-tasks allocate.  When the task's pool has a reclaimer, so does
 // the leaf: one that suspends the allocating driver while it waits for memory
@@ -85,13 +142,16 @@ uint64_t countRows(const std::vector<RowVectorPtr>& batches) {
   return numRows;
 }
 
-// Aborts 'tasks' and waits until none of their drivers is on a thread. A failed
-// task resolves its completion future while drivers that are on thread keep
-// running, and those drivers can still call a consumer that writes into the
-// caller's frame.  For a task that runs a nested fixed point, this waits for
-// the drivers above it; its loop stops at its own next wait, and the task holds
-// the pool of the caller's state until it is destroyed.  Runs while an error
-// unwinds, so it logs a failure to abort instead of throwing.
+// Aborts 'tasks' and waits until each one's running thread count reaches zero.
+// A failed task resolves its completion future while the drivers it counts as
+// running keep running.  A driver suspended in memory arbitration is excluded
+// from that count, so this does not wait for it, and it can resume inside a
+// consumer after this returns; each consumer shares what it writes into (see
+// BatchCapture).  For a task that
+// runs a nested fixed point, this waits for the drivers above it; its loop
+// stops at its own next wait, and the task holds the pool of the caller's
+// state until it is destroyed.  Runs while an error unwinds, so it logs a
+// failure to abort instead of throwing.
 void abortAndWait(const std::vector<exec::TaskPtr>& tasks) {
   std::vector<ContinueFuture> futures;
   futures.reserve(tasks.size());
@@ -621,14 +681,16 @@ folly::coro::Task<void> FixedPointLoop::initializeState() {
       auto batches = co_await drainPlan(
           vector->initialPlan(),
           /*iteration=*/0,
-          state_->pool().get(),
+          state_->pool(),
           maxDrivers_);
       state_->setVector(vector->name(), batches);
       continue;
     }
 
-    if (const auto* hashTable = declaration->as<HashTableStateDeclaration>()) {
-      co_await buildHashTable(*hashTable);
+    if (auto hashTable =
+            std::dynamic_pointer_cast<const HashTableStateDeclaration>(
+                declaration)) {
+      co_await buildHashTable(std::move(hashTable));
       continue;
     }
 
@@ -706,39 +768,74 @@ void addToHashTable(const RowVector& batch, BaseHashTable& table) {
   });
 }
 
+// What the output drivers of a hash table's build need to fill one table each,
+// and the tables they fill, allocated from 'pool'.  Shared by the loop and the
+// build's consumers, as captureInto() shares a BatchCapture.
+struct HashTableParts {
+  HashTableParts(
+      std::shared_ptr<core::QueryCtx> queryCtx,
+      std::shared_ptr<const HashTableStateDeclaration> declaration,
+      std::shared_ptr<memory::MemoryPool> pool)
+      : queryCtx{std::move(queryCtx)},
+        declaration{std::move(declaration)},
+        pool{std::move(pool)} {}
+
+  // Declared before the tables, which are destroyed first: they are allocated
+  // from 'pool', a pool of the query's.
+  const std::shared_ptr<core::QueryCtx> queryCtx;
+  const std::shared_ptr<const HashTableStateDeclaration> declaration;
+  const std::shared_ptr<memory::MemoryPool> pool;
+  std::mutex mutex;
+  std::vector<std::unique_ptr<BaseHashTable>> tables;
+};
+
+// Returns a supplier of consumers that each fill a table of their own in
+// 'parts', held as captureInto() holds its capture.
+exec::ConsumerSupplier fillParts(const std::shared_ptr<HashTableParts>& parts) {
+  return [weakParts = std::weak_ptr<HashTableParts>(parts)]() {
+    auto parts = weakParts.lock();
+    if (parts == nullptr) {
+      return droppingConsumer();
+    }
+    auto table = createHashTable(
+        *parts->declaration, parts->queryCtx->queryConfig(), parts->pool.get());
+    auto* rawTable = table.get();
+    {
+      std::lock_guard<std::mutex> lock(parts->mutex);
+      parts->tables.push_back(std::move(table));
+    }
+    return exec::Consumer{
+        [parts = std::move(parts), rawTable](
+            RowVectorPtr batch, bool /*drained*/, ContinueFuture* /*future*/) {
+          if (batch != nullptr && batch->size() > 0) {
+            addToHashTable(*batch, *rawTable);
+          }
+          return exec::BlockingReason::kNotBlocked;
+        }};
+  };
+}
+
 } // namespace
 
 folly::coro::Task<void> FixedPointLoop::buildHashTable(
-    const HashTableStateDeclaration& declaration) {
+    std::shared_ptr<const HashTableStateDeclaration> declaration) {
   const auto& queryCtx = *owner_->queryCtx();
-  std::mutex partsMutex;
-  std::vector<std::unique_ptr<BaseHashTable>> parts;
+  auto shared = std::make_shared<HashTableParts>(
+      owner_->queryCtx(), declaration, state_->pool());
   // One table per output driver; HashTable merges at most 255 tables.
   const auto numDrivers =
       std::min<uint32_t>(maxDrivers_, std::numeric_limits<uint8_t>::max());
   co_await consumePlan(
-      declaration.initialPlan(),
+      declaration->initialPlan(),
       /*iteration=*/0,
       numDrivers,
-      [&]() -> exec::Consumer {
-        auto part = createHashTable(
-            declaration, queryCtx.queryConfig(), state_->pool().get());
-        auto* rawPart = part.get();
-        {
-          std::lock_guard<std::mutex> l(partsMutex);
-          parts.push_back(std::move(part));
-        }
-        return [rawPart](
-                   RowVectorPtr batch,
-                   bool /*drained*/,
-                   ContinueFuture* /*future*/) {
-          if (batch != nullptr && batch->size() > 0) {
-            addToHashTable(*batch, *rawPart);
-          }
-          return exec::BlockingReason::kNotBlocked;
-        };
-      });
+      fillParts(shared));
 
+  std::vector<std::unique_ptr<BaseHashTable>> parts;
+  {
+    std::lock_guard<std::mutex> lock(shared->mutex);
+    parts = std::move(shared->tables);
+  }
   VELOX_CHECK(!parts.empty());
   auto table = std::move(parts.front());
   std::vector<std::unique_ptr<BaseHashTable>> otherTables(
@@ -752,11 +849,11 @@ folly::coro::Task<void> FixedPointLoop::buildHashTable(
       queryCtx.executor());
 
   state_->setHashTable(
-      declaration.name(),
+      declaration->name(),
       HashTableEntry{
           std::shared_ptr<exec::BaseHashTable>(std::move(table)),
-          declaration.schema(),
-          static_cast<int32_t>(declaration.keyColumns().size()),
+          declaration->schema(),
+          static_cast<int32_t>(declaration->keyColumns().size()),
       });
 }
 
@@ -800,22 +897,11 @@ NestedFixedPoint FixedPointLoop::subTaskNesting(int32_t iteration) {
 folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::drainPlan(
     core::PlanNodePtr plan,
     int32_t iteration,
-    memory::MemoryPool* pool,
+    std::shared_ptr<memory::MemoryPool> pool,
     uint32_t maxDrivers) {
-  std::vector<RowVectorPtr> batches;
-  std::mutex mutex;
-  co_await consumePlan(plan, iteration, maxDrivers, [&]() -> exec::Consumer {
-    return
-        [&](RowVectorPtr batch, bool /*drained*/, ContinueFuture* /*future*/) {
-          if (batch != nullptr && batch->size() > 0) {
-            auto copy = copyRowVector(batch, pool);
-            std::lock_guard<std::mutex> l(mutex);
-            batches.push_back(std::move(copy));
-          }
-          return exec::BlockingReason::kNotBlocked;
-        };
-  });
-  co_return batches;
+  auto capture = std::make_shared<BatchCapture>(std::move(pool));
+  co_await consumePlan(plan, iteration, maxDrivers, captureInto(capture));
+  co_return takeBatches(*capture);
 }
 
 namespace {
@@ -958,7 +1044,7 @@ uint32_t FixedPointLoop::iterationDrivers() const {
 folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
     const core::MultiStagePlan& plan,
     int32_t iteration,
-    memory::MemoryPool* pool,
+    std::shared_ptr<memory::MemoryPool> pool,
     bool producesVerdict) {
   checkRunning(cancellation_.getToken(), owner_->taskId());
   const auto& stages = plan.stages();
@@ -989,10 +1075,9 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
   }
 
   // The root's output -- this iteration's rows for the output state entry,
-  // collected through a consumer (copied into 'pool', which outlives the
-  // sub-task) and returned for the caller to write back.
-  std::vector<RowVectorPtr> output;
-  std::mutex outputMutex;
+  // captured by the root's consumers and returned for the caller to write
+  // back.
+  auto output = std::make_shared<BatchCapture>(std::move(pool));
 
   // The producers this worker runs: every stage but the root, which writes the
   // output state entry.  The application names each one's task id and where it
@@ -1072,18 +1157,7 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
       // reader via PartitionedOutput and needs no consumer.
       exec::ConsumerSupplier consumerSupplier;
       if (p == root) {
-        consumerSupplier = [&]() -> exec::Consumer {
-          return [&](RowVectorPtr batch,
-                     bool /*drained*/,
-                     ContinueFuture* /*future*/) {
-            if (batch != nullptr && batch->size() > 0) {
-              auto copy = copyRowVector(batch, pool);
-              std::lock_guard<std::mutex> l(outputMutex);
-              output.push_back(std::move(copy));
-            }
-            return exec::BlockingReason::kNotBlocked;
-          };
-        };
+        consumerSupplier = captureInto(output);
       }
       tasks.push_back(createSubTask(
           *owner_,
@@ -1186,7 +1260,7 @@ folly::coro::Task<std::vector<RowVectorPtr>> FixedPointLoop::runParallelStages(
   // state it reads, which therefore outlives the sub-task's teardown, and the
   // deletion latch of the loop's task, which reports its deletion only after
   // the sub-task's.
-  co_return output;
+  co_return takeBatches(*output);
 }
 
 folly::coro::Task<void> FixedPointLoop::runIteration(int32_t iteration) {
@@ -1215,13 +1289,13 @@ folly::coro::Task<void> FixedPointLoop::runIteration(int32_t iteration) {
     output = co_await runParallelStages(
         node_->body(),
         iteration,
-        scratchPool.get(),
+        scratchPool,
         /*producesVerdict=*/false);
   } else {
     output = co_await drainPlan(
         node_->body().root().plan,
         iteration,
-        scratchPool.get(),
+        scratchPool,
         /*maxDrivers=*/1);
   }
   // An empty delta is the terminal state of a semi-naive recursion, and it is
@@ -1303,13 +1377,13 @@ folly::coro::Task<bool> FixedPointLoop::converged() {
     rows = co_await runParallelStages(
         *config.plan,
         iteration,
-        convergencePool.get(),
+        convergencePool,
         /*producesVerdict=*/true);
   } else {
     rows = co_await drainPlan(
         config.plan->root().plan,
         iteration,
-        convergencePool.get(),
+        convergencePool,
         /*maxDrivers=*/1);
   }
 
