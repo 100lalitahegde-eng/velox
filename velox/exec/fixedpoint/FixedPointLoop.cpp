@@ -908,6 +908,10 @@ void FixedPointLoop::feedInitSplits(
   // takes only its own: several sources in one initial plan, or several initial
   // plans that each scan a table, no longer share one list.
   for (const auto& [sourceId, _] : sources) {
+    // Nested loops receive the same splits from their parent.
+    if (nesting_.empty() && options_.prepareInitialSource) {
+      options_.prepareInitialSource(sourceId);
+    }
     routeSplits(task, sourceId);
   }
 }

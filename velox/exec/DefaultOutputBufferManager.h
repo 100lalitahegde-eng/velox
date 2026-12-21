@@ -15,7 +15,11 @@
  */
 #pragma once
 
+#include <functional>
+#include <optional>
+#include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "velox/exec/OutputBuffer.h"
 #include "velox/exec/OutputBufferManager.h"
@@ -55,6 +59,30 @@ class DefaultOutputBufferManager : public OutputBufferManager {
       const core::PartitionedOutputNode& output,
       int32_t numReaders);
 
+  /// Reserves 'taskId' before peers can read or delete its results. Supports
+  /// partitioned output and broadcasts with a reader count in transportOptions.
+  /// If the producer never starts, the caller must abort it and call
+  /// removeTask(): the task only knows its manager after startup.
+  ///
+  /// Install a per-query manager through OutputTransportRegistry on QueryCtx.
+  /// An aborted reservation rejects late readers until the manager goes away
+  /// or the ID is reserved or registered again. Reuse IDs only after all
+  /// readers of the previous producer have stopped.
+  void deferTask(const std::string& taskId);
+
+  /// After getData() misses, requests a notification to retry on registration
+  /// (true) or stop on abort (false). Returns false for an unknown task.
+  /// 'notify' runs outside the lock on the thread starting or removing the
+  /// producer, or inline if registration or abort already happened. It must
+  /// not block or throw and must tolerate expiry racing the notification.
+  /// 'activeCheck' must not throw or call back into the manager: it may run
+  /// under the manager lock to discard expired requests.
+  bool waitForDeferredTask(
+      const std::string& taskId,
+      int destination,
+      std::function<void(bool)> notify,
+      DataConsumerActiveCheckCallback activeCheck);
+
   /// 'transportOptions' is empty, or what transportOptions() returns.
   void initializeTask(
       std::shared_ptr<Task> task,
@@ -76,6 +104,8 @@ class DefaultOutputBufferManager : public OutputBufferManager {
   bool updateNumDrivers(const std::string& taskId, uint32_t newNumDrivers)
       override;
 
+  /// Removes a registered buffer or aborts a reservation, notifying waiting
+  /// readers that the producer will not start.
   void removeTask(const std::string& taskId) override;
 
   // Data plane.
@@ -100,6 +130,8 @@ class DefaultOutputBufferManager : public OutputBufferManager {
   void
   acknowledge(const std::string& taskId, int destination, int64_t sequence);
 
+  /// Releases the destination's results. For a deferred producer, remembers
+  /// the delete until registration. Ignores unknown task IDs.
   void deleteResults(const std::string& taskId, int destination);
 
   /// Adds up to 'maxBytes' bytes worth of data for 'destination' from 'taskId'.
@@ -179,8 +211,8 @@ class DefaultOutputBufferManager : public OutputBufferManager {
 
   std::string toString();
 
-  /// Returns a human-readable representation of the output buffer state for
-  /// the task identified by 'taskId', or an empty string if no buffer exists.
+  /// Returns diagnostic information about a buffer or deferred producer,
+  /// or an empty string if the task ID is unknown.
   std::string toString(const std::string& taskId) override;
 
   std::optional<double> getUtilization(const std::string& taskId) override;
@@ -200,6 +232,40 @@ class DefaultOutputBufferManager : public OutputBufferManager {
       std::unordered_map<std::string, std::shared_ptr<OutputBuffer>>,
       std::mutex>
       buffers_;
+
+  // Resumes or fails each request only while it is still waiting.
+  struct DeferredRead {
+    // Isolates a failed notification from the producer and other readers.
+    void notifyIfActive(bool started) const;
+
+    // Receives the outcome of the deferred start.
+    std::function<void(bool)> notify;
+    // Allows long polls to expire before the producer starts.
+    DataConsumerActiveCheckCallback activeCheck;
+  };
+
+  // Holds early deletes and long polls until registration or abort.
+  struct DeferredTask {
+    // Check early deletes before publishing the buffer. If registration
+    // fails, removeTask() still needs the reservation to wake readers.
+    void validate(
+        const std::string& taskId,
+        core::PartitionedOutputNode::Kind kind,
+        int numDestinations,
+        std::optional<int> numReaders) const;
+
+    // Call without holding the lock on buffers_: readers can retry inline.
+    void notifyWaiters(bool started);
+
+    // Consumers that will never ask for their pages.
+    std::unordered_set<int> deletedDestinations;
+    // Group by destination so renewing one read need not visit every peer.
+    std::unordered_map<int, std::vector<DeferredRead>> waiters;
+  };
+
+  // Guarded by buffers_ so neither a delete nor a wait can miss registration.
+  // A null entry marks a reservation removed before the producer started.
+  std::unordered_map<std::string, std::optional<DeferredTask>> deferredTasks_;
 
   // A getDataWhenCreated() request held until its buffer exists.
   struct HeldRequest {

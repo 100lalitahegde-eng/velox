@@ -293,6 +293,43 @@ TEST_P(PartitionedOutputTest, smallPages) {
   EXPECT_GE(run("local://wide-large", 16 << 10, 64 << 10), kAverageKeyBytes);
 }
 
+TEST_P(PartitionedOutputTest, deferredBroadcastWithNoReaders) {
+  // Force a flush before the end of input. Even one page would block this
+  // producer if the buffer waited for a reader to acknowledge it.
+  constexpr int32_t kRows = 32'768;
+  const auto input = makeRowVector(
+      {makeFlatVector<int64_t>(kRows, [](auto row) { return row; })});
+  auto fragment = PlanBuilder()
+                      .setShuffleOptions({.serdeKind = GetParam()})
+                      .values({input})
+                      .partitionedOutputBroadcast()
+                      .planFragment();
+  fragment.outputTransportOptions =
+      DefaultOutputBufferManager::transportOptions(
+          *fragment.planNode->as<core::PartitionedOutputNode>(),
+          /*numReaders=*/2);
+  const auto outputId = fragment.planNode->id();
+  const auto manager = DefaultOutputBufferManager::getInstanceRef();
+  const auto taskId = "local://test-deferred-broadcast-" + GetParam();
+  auto task = Task::create(
+      taskId,
+      std::move(fragment),
+      0,
+      createQueryContext({{core::QueryConfig::kMaxOutputBufferSize, "1"}}),
+      Task::ExecutionMode::kParallel);
+  manager->deferTask(taskId);
+  manager->deleteResults(taskId, 0);
+  manager->deleteResults(taskId, 1);
+  task->start(1);
+  if (!TaskMonitor::waitForCompletion(*task, 5'000'000)) {
+    const auto detail = manager->toString(taskId);
+    task->requestAbort().wait();
+    FAIL() << detail;
+  }
+  EXPECT_EQ(
+      PlanNodeStats::extract(task->taskStats(), outputId).outputRows, kRows);
+}
+
 TEST_P(PartitionedOutputTest, keyChannelNotAtBeginningWithNulls) {
   // This test verifies that PartitionedOutput can handle the case where a key
   // channel is not at the beginning of the input type when nulls are present

@@ -247,6 +247,17 @@ struct FixedPointOptions {
   /// produce a single verdict row.  The default of 1 runs all of them
   /// single-driver.
   uint32_t iterationMaxDrivers{1};
+
+  /// Called once per split source just before the outermost loop routes its
+  /// initial splits.  Includes sources of nested initial plans.  Sources in
+  /// one plan have no guaranteed order.  An application can start a source's
+  /// producers here to avoid buffering their output while earlier plans run.
+  ///
+  /// Runs on the orchestration executor after the initial sub-task starts in
+  /// parallel mode, or on the thread calling next() in serial mode.  Do not
+  /// wait for other work: the loop routes splits as soon as the call returns.
+  /// A call that throws fails the loop.  Optional.
+  std::function<void(const std::string& planNodeId)> prepareInitialSource;
 };
 
 } // namespace facebook::velox::exec

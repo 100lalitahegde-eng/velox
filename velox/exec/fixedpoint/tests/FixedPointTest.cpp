@@ -30,6 +30,7 @@
 #include <chrono>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <thread>
@@ -4273,6 +4274,36 @@ TEST_P(FixedPointTest, twoScannedInitialPlans) {
           /*upstreamPlan=*/nullptr,
           initSplitsFor)),
       testing::UnorderedElementsAreArray(expected));
+
+  // With preparation enabled, each source is requested when its own state
+  // loads, in declaration order, even if the splits arrived in reverse.
+  for (const bool serial : {true, false}) {
+    SCOPED_TRACE(serial ? "serial" : "parallel");
+    std::vector<core::PlanNodeId> prepared;
+    auto options = localOptions();
+    options.prepareInitialSource = [&](const auto& id) {
+      prepared.push_back(id);
+    };
+    AssertQueryBuilder(plan)
+        .serialExecution(serial)
+        .fixedPointOptions(&options)
+        .split(stepsScanId, hiveSplit(filePaths[1]))
+        .split(valuesScanId, hiveSplit(filePaths[0]))
+        .assertResults(makeKeyValueRow(0, 21));
+    EXPECT_THAT(prepared, testing::ElementsAre(valuesScanId, stepsScanId));
+
+    options.prepareInitialSource = [](const auto& id) {
+      VELOX_FAIL("Cannot prepare source: {}", id);
+    };
+    VELOX_ASSERT_THROW(
+        AssertQueryBuilder(plan)
+            .serialExecution(serial)
+            .fixedPointOptions(&options)
+            .split(valuesScanId, hiveSplit(filePaths[0]))
+            .split(stepsScanId, hiveSplit(filePaths[1]))
+            .copyResults(pool()),
+        fmt::format("Cannot prepare source: {}", valuesScanId));
+  }
 }
 
 // One initial state fed by Exchange, another by TableScan.  Splits are held
@@ -6125,12 +6156,22 @@ TEST_P(FixedPointTest, nestedInitialPlanTableScan) {
 
   for (const bool serial : {true, false}) {
     SCOPED_TRACE(serial ? "serial" : "parallel");
+    // Both scans belong to the outer initial plan. Routing the inner scan's
+    // splits a second time must not start another producer.
+    std::mutex mutex;
+    std::vector<core::PlanNodeId> prepared;
+    auto options = localOptions();
+    options.prepareInitialSource = [&](const auto& id) {
+      std::lock_guard<std::mutex> lock(mutex);
+      prepared.push_back(id);
+    };
     AssertQueryBuilder(plan)
         .serialExecution(serial)
-        .fixedPointOptions(&localOptions())
+        .fixedPointOptions(&options)
         .split(scanId, hiveSplit(filePaths[0]))
         .split(joinScanId, hiveSplit(filePaths[1]))
         .assertResults(expected);
+    EXPECT_THAT(prepared, testing::UnorderedElementsAre(scanId, joinScanId));
   }
 }
 

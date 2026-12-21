@@ -330,7 +330,8 @@ OutputBuffer::OutputBuffer(
     std::shared_ptr<Task> task,
     PartitionedOutputNode::Kind kind,
     int numDestinations,
-    uint32_t numDrivers)
+    uint32_t numDrivers,
+    bool dropPagesWithoutReaders)
     : task_(std::move(task)),
       kind_(kind),
       maxSize_(task_->queryCtx()->queryConfig().maxOutputBufferSize()),
@@ -342,6 +343,7 @@ OutputBuffer::OutputBuffer(
               1)),
       arbitraryBuffer_(
           isArbitrary() ? std::make_unique<ArbitraryBuffer>() : nullptr),
+      dropPagesWithoutReaders_(dropPagesWithoutReaders),
       numDrivers_(numDrivers) {
   VELOX_CHECK_GT(maxSize_, 0, "Output buffer size must be positive");
   buffers_.reserve(numDestinations);
@@ -504,6 +506,13 @@ void OutputBuffer::enqueueBroadcastOutputLocked(
   VELOX_DCHECK(isBroadcast());
   VELOX_CHECK_NULL(arbitraryBuffer_);
   VELOX_DCHECK(dataAvailableCbs.empty());
+
+  // Once the last reader has left and no new readers can join, nobody
+  // can acknowledge this page to release its charge against the queue.
+  if (dropPagesWithoutReaders_ && isFinishedLocked()) {
+    updateStatsWithFreedPagesLocked(1, static_cast<int64_t>(data->size()));
+    return;
+  }
 
   std::shared_ptr<SerializedPageBase> sharedData(data.release());
   for (auto& buffer : buffers_) {

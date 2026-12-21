@@ -192,11 +192,14 @@ class OutputBuffer {
   /// Deprecated source-compat alias; prefer OutputBufferStats.
   using Stats = OutputBufferStats;
 
+  /// Set 'dropPagesWithoutReaders' for a deferred broadcast whose readers
+  /// can all delete their results before the first page arrives.
   OutputBuffer(
       std::shared_ptr<Task> task,
       core::PartitionedOutputNode::Kind kind,
       int numDestinations,
-      uint32_t numDrivers);
+      uint32_t numDrivers,
+      bool dropPagesWithoutReaders = false);
 
   core::PartitionedOutputNode::Kind kind() const {
     return kind_;
@@ -324,6 +327,9 @@ class OutputBuffer {
   // resumed. At least 1, so an empty buffer resumes them.
   const uint64_t continueSize_;
   const std::unique_ptr<ArbitraryBuffer> arbitraryBuffer_;
+
+  // Deferred producers can replay deletes before any driver has run.
+  const bool dropPagesWithoutReaders_;
 
   // Total number of drivers expected to produce results. This number will
   // decrease in the end of grouped execution, when we understand the real
