@@ -94,9 +94,12 @@ HashIndexWriter::buildBloomFilter(
   if (accumulator.options.bloomFilter == nullptr) {
     return 0;
   }
-  const auto& config = *accumulator.options.bloomFilter;
-  auto bloomFilter =
-      createBloomFilterBuilder(config, accumulator.entries.size(), pool_);
+  // The configured bloom filter was set up before any keys existed. The entry
+  // count is exact for this file, so size the bloom filter up front rather than
+  // having the builder keep a hash per key until finish().
+  auto config = *accumulator.options.bloomFilter;
+  config.numKeys = accumulator.entries.size();
+  auto bloomFilter = createBloomFilterBuilder(config, pool_);
   for (const auto& entry : accumulator.entries) {
     bloomFilter->insert(entry.key);
   }

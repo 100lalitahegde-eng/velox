@@ -20,9 +20,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
-#include <type_traits>
 
-#include "velox/common/Casts.h"
 #include "velox/common/memory/Memory.h"
 
 namespace facebook::nimble::index {
@@ -47,14 +45,13 @@ enum class BloomFilterType : uint8_t {
 /// Parameters controlling how a bloom filter is built. Readers ignore these
 /// and follow whatever the filter itself records.
 ///
-/// Implementations needing their own knobs derive from this and are reached
-/// through checkedBloomFilterConfig. Bits per key stays in the base because
-/// every layout has to trade space against false positives somehow.
+/// A plain value, which a writer copies to fill in numKeys for its own file.
+/// Implementations needing their own knobs add them here, since the copy drops
+/// the fields of a derived type. Every layout uses bitsPerKey, because each has
+/// to trade space against false positives somehow.
 struct BloomFilterConfig {
   BloomFilterConfig(BloomFilterType type, float bitsPerKey)
       : type{type}, bitsPerKey{bitsPerKey} {}
-
-  virtual ~BloomFilterConfig() = default;
 
   /// Selects the registered factory that builds the filter.
   BloomFilterType type;
@@ -62,14 +59,15 @@ struct BloomFilterConfig {
   /// Filter size per distinct key. Larger values trade memory for a lower
   /// false positive rate; 10 bits per key gives roughly 1%.
   float bitsPerKey;
-};
 
-/// Casts 'config' to the concrete type a factory expects, checking the cast.
-template <typename T>
-const T& checkedBloomFilterConfig(const BloomFilterConfig& config) {
-  static_assert(std::is_base_of_v<BloomFilterConfig, T>);
-  return *velox::checkedPointerCast<const T>(&config);
-}
+  /// Distinct keys the bloom filter will hold, when the caller knows the count
+  /// before the first insert. When set, the builder sizes the bloom filter up
+  /// front. When unset, it sizes the bloom filter in finish() from the keys it
+  /// received, holding state for each key until then (8 bytes per key for the
+  /// blocked layout). Leave unset in a config shared across files, since each
+  /// file holds a different number of keys.
+  std::optional<uint64_t> numKeys;
+};
 
 /// Accumulates keys and serializes them into a self-describing filter. Not
 /// safe for concurrent use.
@@ -142,11 +140,11 @@ class BloomFilterFactory {
   /// Layout this factory handles, as recorded in the filter trailer.
   virtual BloomFilterType type() const = 0;
 
-  /// Creates a builder sized for 'numKeys' expected distinct keys. 'config'
-  /// must be the concrete type this factory expects.
+  /// Creates a builder for 'config', whose type must be the one this factory
+  /// handles. The builder sizes the bloom filter from config.numKeys when it is
+  /// set, and otherwise from the keys it receives, when finish() is called.
   virtual std::unique_ptr<BloomFilterBuilder> createBuilder(
       const BloomFilterConfig& config,
-      uint64_t numKeys,
       velox::memory::MemoryPool* pool) const = 0;
 
   /// Creates a reader over 'payload', the filter body with the trailer already
@@ -167,14 +165,14 @@ void registerBloomFilterFactory(
 /// registration is permanent.
 const BloomFilterFactory* bloomFilterFactory(BloomFilterType type);
 
-/// Creates a builder for 'config', sized for 'numKeys' expected distinct keys.
-/// The count is a sizing hint: inserting more keys raises the false positive
-/// rate but stays correct. Throws if no factory is registered for the
-/// configured type, because a writer that cannot honor its own config should
-/// not silently produce a filter of some other shape.
+/// Creates a builder for 'config'. When config.numKeys is set it is a sizing
+/// hint: inserting more keys raises the false positive rate but stays correct.
+/// When it is unset, the builder sizes the bloom filter from the keys it
+/// receives. Throws if no factory is registered for the configured type,
+/// because a writer that cannot honor its own config should not silently
+/// produce a bloom filter of some other shape.
 std::unique_ptr<BloomFilterBuilder> createBloomFilterBuilder(
     const BloomFilterConfig& config,
-    uint64_t numKeys,
     velox::memory::MemoryPool* pool);
 
 /// Creates a reader over 'serialized', which must come from
