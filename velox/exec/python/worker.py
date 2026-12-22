@@ -537,9 +537,9 @@ def _struct_values(array: pa.StructArray, zone: datetime.tzinfo) -> list[Any]:
     # Built by position, so empty and repeated field names work.
     make_row = row_class(*(struct_field.name for struct_field in struct_type))
     fields = [_values(array.field(i), zone) for i in range(struct_type.num_fields)]
-    valid = cast(pa.BooleanArray, array.is_valid()).to_pylist()
+    nulls = array.is_null().to_pylist()
     return [
-        make_row(*(values[row] for values in fields)) if valid[row] else None
+        None if nulls[row] else make_row(*(values[row] for values in fields))
         for row in range(len(array))
     ]
 
