@@ -311,6 +311,116 @@ void FlatVector<T>::copyValuesAndNulls(
   }
 }
 
+namespace detail {
+
+// Copies 'ranges' of a source whose values are 'baseValues' at the rows
+// 'toBaseIndex(row)', and whose nulls are 'sourceNulls', to 'rawValues' and
+// 'rawNulls'.
+template <typename T, typename ToBaseIndex>
+void copyBaseValues(
+    const folly::Range<const BaseVector::CopyRange*>& ranges,
+    const T* baseValues,
+    const uint64_t* sourceNulls,
+    ToBaseIndex toBaseIndex,
+    T* rawValues,
+    uint64_t* rawNulls) {
+  if (sourceNulls == nullptr) {
+    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+      rawValues[targetIndex] = baseValues[toBaseIndex(sourceIndex)];
+    });
+    if (rawNulls != nullptr) {
+      BaseVector::setNulls(rawNulls, ranges, false);
+    }
+    return;
+  }
+  applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+    if (bits::isBitNull(sourceNulls, sourceIndex)) {
+      bits::setNull(rawNulls, targetIndex);
+      return;
+    }
+    rawValues[targetIndex] = baseValues[toBaseIndex(sourceIndex)];
+    bits::clearNull(rawNulls, targetIndex);
+  });
+}
+
+// Copies 'ranges' of 'source', which is neither flat nor constant, to
+// 'rawValues' and 'rawNulls'.
+template <typename T>
+void copyDecodedRanges(
+    const BaseVector& source,
+    const folly::Range<const BaseVector::CopyRange*>& ranges,
+    T* rawValues,
+    uint64_t* rawNulls) {
+  if constexpr (std::is_same_v<T, bool>) {
+    DecodedVector decoded(source);
+    const auto* sourceNulls = decoded.nulls(nullptr);
+    auto* rawBoolValues = reinterpret_cast<uint64_t*>(rawValues);
+    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+      if (sourceNulls != nullptr && bits::isBitNull(sourceNulls, sourceIndex)) {
+        bits::setNull(rawNulls, targetIndex);
+        return;
+      }
+      bits::setBit(
+          rawBoolValues, targetIndex, decoded.valueAt<bool>(sourceIndex));
+      if (rawNulls != nullptr) {
+        bits::clearNull(rawNulls, targetIndex);
+      }
+    });
+  } else {
+    if (source.encoding() == VectorEncoding::Simple::DICTIONARY) {
+      // A dictionary over flat values without nulls, as RowVector::copyRanges()
+      // makes of the children of a dictionary, needs no DecodedVector.
+      const auto* base = source.valueVector().get();
+      if (base->isFlatEncoding() && !base->mayHaveNulls()) {
+        const auto* indices = source.wrapInfo()->as<vector_size_t>();
+        copyBaseValues(
+            ranges,
+            base->asUnchecked<FlatVector<T>>()->rawValues(),
+            source.rawNulls(),
+            [indices](auto row) { return indices[row]; },
+            rawValues,
+            rawNulls);
+        return;
+      }
+    }
+
+    // Reads the base values directly, to check the kind of mapping once
+    // rather than in DecodedVector::valueAt() for every row.
+    DecodedVector decoded(source);
+    const auto* sourceNulls = decoded.nulls(nullptr);
+    const auto* baseValues = decoded.data<T>();
+    if (decoded.isIdentityMapping()) {
+      copyBaseValues(
+          ranges,
+          baseValues,
+          sourceNulls,
+          [](auto row) { return row; },
+          rawValues,
+          rawNulls);
+    } else if (decoded.isConstantMapping()) {
+      const auto index = decoded.index(0);
+      copyBaseValues(
+          ranges,
+          baseValues,
+          sourceNulls,
+          [index](auto /*row*/) { return index; },
+          rawValues,
+          rawNulls);
+    } else {
+      const auto* indices = decoded.indices();
+      copyBaseValues(
+          ranges,
+          baseValues,
+          sourceNulls,
+          [indices](auto row) { return indices[row]; },
+          rawValues,
+          rawNulls);
+    }
+  }
+}
+
+} // namespace detail
+
 template <typename T>
 void FlatVector<T>::copyRanges(
     const BaseVector* source,
@@ -418,26 +528,7 @@ void FlatVector<T>::copyRanges(
       BaseVector::setNulls(rawNulls, ranges, false);
     }
   } else {
-    auto* sourceVector = source->asUnchecked<SimpleVector<T>>();
-    uint64_t* rawBoolValues = nullptr;
-    if constexpr (std::is_same_v<T, bool>) {
-      rawBoolValues = reinterpret_cast<uint64_t*>(rawValues_);
-    }
-    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
-      if (!source->isNullAt(sourceIndex)) {
-        auto sourceValue = sourceVector->valueAt(sourceIndex);
-        if constexpr (std::is_same_v<T, bool>) {
-          bits::setBit(rawBoolValues, targetIndex, sourceValue);
-        } else {
-          rawValues_[targetIndex] = sourceValue;
-        }
-        if (rawNulls) {
-          bits::clearNull(rawNulls, targetIndex);
-        }
-      } else {
-        bits::setNull(rawNulls, targetIndex);
-      }
-    });
+    detail::copyDecodedRanges(*source, ranges, rawValues_, rawNulls);
   }
 }
 

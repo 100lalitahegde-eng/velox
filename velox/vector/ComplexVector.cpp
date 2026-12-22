@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 
+#include <bit>
 #include <optional>
 #include <sstream>
 
@@ -123,33 +124,6 @@ void RowVector::appendToChildren(
     auto& child = children_[i];
     child->copy(source->childAt(i)->loadedVector(), index, sourceIndex, count);
   }
-}
-
-void RowVector::copy(
-    const BaseVector* source,
-    vector_size_t targetIndex,
-    vector_size_t sourceIndex,
-    vector_size_t count) {
-  if (count == 0) {
-    return;
-  }
-  SelectivityVector rows(targetIndex + count);
-  rows.setValidRange(0, targetIndex, false);
-  rows.updateBounds();
-
-  BufferPtr indices;
-  vector_size_t* toSourceRow = nullptr;
-  if (sourceIndex != targetIndex) {
-    indices =
-        AlignedBuffer::allocate<vector_size_t>(targetIndex + count, pool_);
-    toSourceRow = indices->asMutable<vector_size_t>();
-    std::iota(
-        toSourceRow + targetIndex,
-        toSourceRow + targetIndex + count,
-        sourceIndex);
-  }
-
-  copy(source, rows, toSourceRow);
 }
 
 void RowVector::copy(
@@ -280,6 +254,50 @@ bool isAllNullVector(const BaseVector& vector) {
 
 } // namespace detail
 
+void RowVector::copyChildRanges(
+    const std::vector<VectorPtr>& sourceChildren,
+    const folly::Range<const CopyRange*>& targetRanges,
+    const folly::Range<const CopyRange*>& ranges) {
+  vector_size_t maxTargetIndex{0};
+  applyToEachRange(
+      targetRanges, [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
+        maxTargetIndex = std::max(maxTargetIndex, targetIndex + count);
+      });
+
+  std::optional<SelectivityVector> rows;
+  for (auto i = 0; i < childrenSize_; ++i) {
+    const auto& sourceChild = sourceChildren[i];
+    auto& child = children_[i];
+    if (sourceChild == nullptr) {
+      // Readers such as the selective struct reader make rows with null
+      // children. A source without the child leaves the target without it
+      // too, as copy() of selected rows does.
+      child.reset();
+      continue;
+    }
+
+    if (child != nullptr && child->size() >= maxTargetIndex &&
+        BaseVector::isVectorWritable(child)) {
+      // A child that is already writable needs no rows sized by the target.
+      child->resetDataDependentFlags(nullptr);
+    } else {
+      if (!rows.has_value()) {
+        rows.emplace(maxTargetIndex, false);
+        applyToEachRange(
+            targetRanges,
+            [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
+              rows->setValidRange(targetIndex, targetIndex + count, true);
+            });
+        rows->updateBounds();
+      }
+      BaseVector::ensureWritable(
+          *rows, type()->asRow().childAt(i), pool(), child);
+    }
+
+    child->copyRanges(sourceChild->loadedVector(), ranges);
+  }
+}
+
 void RowVector::copyRanges(
     const BaseVector* source,
     const folly::Range<const CopyRange*>& ranges) {
@@ -292,60 +310,127 @@ void RowVector::copyRanges(
     return;
   }
 
-  auto maxTargetIndex = std::numeric_limits<vector_size_t>::min();
-  applyToEachRange(
-      ranges, [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
-        maxTargetIndex = std::max(maxTargetIndex, targetIndex + count);
-      });
-  SelectivityVector rows(maxTargetIndex, false);
-  applyToEachRange(
-      ranges, [&](auto targetIndex, auto /*sourceIndex*/, auto count) {
-        rows.setValidRange(targetIndex, targetIndex + count, true);
-      });
-  rows.updateBounds();
-  for (auto i = 0; i < children_.size(); ++i) {
-    BaseVector::ensureWritable(
-        rows, type()->asRow().childAt(i), pool(), children_[i]);
-  }
-
-  DecodedVector decoded(*source);
-  if (decoded.isIdentityMapping() && !decoded.mayHaveNulls()) {
-    if (rawNulls_) {
-      setNulls(mutableRawNulls(), ranges, false);
-    }
-    auto* rowSource = source->loadedVector()->as<RowVector>();
-    for (int i = 0; i < children_.size(); ++i) {
-      children_[i]->copyRanges(rowSource->childAt(i)->loadedVector(), ranges);
-    }
-  } else {
-    std::vector<BaseVector::CopyRange> baseRanges;
-    baseRanges.reserve(ranges.size());
-    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
-      bool isNull = decoded.isNullAt(sourceIndex);
-      setNull(targetIndex, isNull);
-      if (isNull) {
-        return;
+  const auto* loadedSource = source->loadedVector();
+  if (loadedSource->encoding() == VectorEncoding::Simple::ROW) {
+    const auto& sourceChildren =
+        loadedSource->asUnchecked<RowVector>()->children();
+    const auto* sourceNulls = loadedSource->rawNulls();
+    if (sourceNulls == nullptr) {
+      if (rawNulls_ != nullptr) {
+        setNulls(mutableRawNulls(), ranges, false);
       }
-      auto baseIndex = decoded.index(sourceIndex);
-      if (!baseRanges.empty() &&
-          baseRanges.back().sourceIndex + 1 == baseIndex &&
-          baseRanges.back().targetIndex + 1 == targetIndex) {
-        ++baseRanges.back().count;
-      } else {
-        baseRanges.push_back({
-            .sourceIndex = baseIndex,
-            .targetIndex = targetIndex,
-            .count = 1,
+      copyChildRanges(sourceChildren, ranges, ranges);
+      return;
+    }
+
+    // Children may be shorter than their parent at null rows, so copy only
+    // the runs of rows that are not null.
+    copyNulls(mutableRawNulls(), sourceNulls, ranges);
+    std::vector<CopyRange> nonNullRanges;
+    applyToEachRange(
+        ranges, [&](auto targetIndex, auto sourceIndex, auto count) {
+          const auto addRun = [&](vector_size_t row, vector_size_t length) {
+            const vector_size_t target = targetIndex + row - sourceIndex;
+            if (!nonNullRanges.empty() &&
+                nonNullRanges.back().sourceIndex + nonNullRanges.back().count ==
+                    row &&
+                nonNullRanges.back().targetIndex + nonNullRanges.back().count ==
+                    target) {
+              nonNullRanges.back().count += length;
+            } else {
+              nonNullRanges.push_back(
+                  {.sourceIndex = row, .targetIndex = target, .count = length});
+            }
+          };
+          // Adds the runs of set bits in 'word', whose first bit is row
+          // 'firstRow'.
+          const auto addRuns = [&](uint64_t word, vector_size_t firstRow) {
+            while (word != 0) {
+              const auto start = std::countr_zero(word);
+              const auto length = std::countr_one(word >> start);
+              addRun(firstRow + start, length);
+              if (start + length == 64) {
+                break;
+              }
+              word &= ~bits::lowMask(start + length);
+            }
+          };
+          bits::forEachWord(
+              sourceIndex,
+              sourceIndex + count,
+              [&](int32_t index, uint64_t mask) {
+                addRuns(sourceNulls[index] & mask, index * 64);
+              },
+              [&](int32_t index) { addRuns(sourceNulls[index], index * 64); });
         });
-      }
-    });
+    copyChildRanges(sourceChildren, ranges, nonNullRanges);
+    return;
+  }
 
-    auto* rowSource = decoded.base()->as<RowVector>();
-    for (int i = 0; i < children_.size(); ++i) {
-      children_[i]->copyRanges(
-          rowSource->childAt(i)->loadedVector(), baseRanges);
+  if (loadedSource->encoding() == VectorEncoding::Simple::DICTIONARY &&
+      ranges.size() == 1 && ranges[0].sourceIndex == ranges[0].targetIndex &&
+      ranges[0].count >= ranges[0].targetIndex) {
+    // The range covers at least half of the rows up to its end, so a row set
+    // that long costs no more than the copy, and the children copy through
+    // the indices of 'source' without a dictionary over each of them.
+    const auto& range = ranges[0];
+    SelectivityVector rows(range.targetIndex + range.count, false);
+    rows.setValidRange(
+        range.targetIndex, range.targetIndex + range.count, true);
+    rows.updateBounds();
+    copy(loadedSource, rows, nullptr);
+    return;
+  }
+
+  DecodedVector decoded(*loadedSource);
+  if (decoded.mayHaveNulls()) {
+    auto* rawNulls = mutableRawNulls();
+    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+      bits::setNull(rawNulls, targetIndex, decoded.isNullAt(sourceIndex));
+    });
+  } else if (rawNulls_ != nullptr) {
+    setNulls(mutableRawNulls(), ranges, false);
+  }
+
+  // Wraps each child of the base in the encoding of 'source', so that each
+  // child copies 'ranges' in one pass, skipping the rows where 'source' is
+  // null.
+  const auto* base = decoded.base()->asUnchecked<RowVector>();
+  const auto size = loadedSource->size();
+  std::vector<VectorPtr> sourceChildren(childrenSize_);
+  if (decoded.isConstantMapping()) {
+    const auto index = decoded.index(0);
+    for (auto i = 0; i < childrenSize_; ++i) {
+      if (const auto& baseChild = base->childAt(i)) {
+        sourceChildren[i] = BaseVector::wrapInConstant(
+            size, index, BaseVector::loadedVectorShared(baseChild));
+      }
+    }
+    copyChildRanges(sourceChildren, ranges, ranges);
+    return;
+  }
+
+  BufferPtr indices;
+  BufferPtr nulls;
+  if (loadedSource->encoding() == VectorEncoding::Simple::DICTIONARY &&
+      loadedSource->valueVector().get() == base && !base->mayHaveNulls()) {
+    indices = loadedSource->wrapInfo();
+    nulls = loadedSource->nulls();
+  } else {
+    indices = AlignedBuffer::allocate<vector_size_t>(size, pool_);
+    std::copy_n(decoded.indices(), size, indices->asMutable<vector_size_t>());
+    if (decoded.mayHaveNulls()) {
+      nulls = AlignedBuffer::allocate<bool>(size, pool_);
+      bits::copyBits(decoded.nulls(), 0, nulls->asMutable<uint64_t>(), 0, size);
     }
   }
+  for (auto i = 0; i < childrenSize_; ++i) {
+    if (const auto& baseChild = base->childAt(i)) {
+      sourceChildren[i] = BaseVector::wrapInDictionary(
+          nulls, indices, size, BaseVector::loadedVectorShared(baseChild));
+    }
+  }
+  copyChildRanges(sourceChildren, ranges, ranges);
 }
 
 uint64_t RowVector::hashValueAt(vector_size_t index) const {
@@ -598,18 +683,22 @@ void ArrayVectorBase::copyRangesImpl(
     // stays register-resident in the hot loop; do not simplify back to
     // '.back()'.
     CopyRange run{};
-    applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
-      if (source->isNullAt(sourceIndex)) {
-        setNull(targetIndex, true);
-      } else {
+    // Copies the offsets and sizes of the rows of 'source'. 'isNullAt(row)'
+    // and 'toWrappedIndex(row)' read a row of 'source'.
+    const auto copyRows = [&](auto isNullAt, auto toWrappedIndex) {
+      applyToEachRow(ranges, [&](auto targetIndex, auto sourceIndex) {
+        if (isNullAt(sourceIndex)) {
+          setNull(targetIndex, true);
+          return;
+        }
         if (setNotNulls) {
           setNull(targetIndex, false);
         }
-        auto wrappedIndex = source->wrappedIndex(sourceIndex);
-        auto copySize = sourceArray->sizeAt(wrappedIndex);
+        const auto wrappedIndex = toWrappedIndex(sourceIndex);
+        const auto copySize = sourceArray->sizeAt(wrappedIndex);
 
         if (copySize > 0) {
-          auto copyOffset = sourceArray->offsetAt(wrappedIndex);
+          const auto copyOffset = sourceArray->offsetAt(wrappedIndex);
 
           // If we're copying two adjacent ranges, merge them.  This only
           // works if they're consecutive.
@@ -626,8 +715,21 @@ void ArrayVectorBase::copyRangesImpl(
         mutableOffsets[targetIndex] = childSize;
         mutableSizes[targetIndex] = copySize;
         childSize = checkedPlus<vector_size_t>(childSize, copySize);
-      }
-    });
+      });
+    };
+    if (source == leafSource) {
+      // A flat source needs no virtual call per row.
+      const auto* sourceNulls = source->rawNulls();
+      copyRows(
+          [sourceNulls](auto row) {
+            return sourceNulls != nullptr && bits::isBitNull(sourceNulls, row);
+          },
+          [](auto row) { return row; });
+    } else {
+      copyRows(
+          [source](auto row) { return source->isNullAt(row); },
+          [source](auto row) { return source->wrappedIndex(row); });
+    }
 
     if (run.count != 0) {
       outRanges.push_back(run);

@@ -284,6 +284,35 @@ TEST_F(PaimonFieldAggregatorTest, lazyInputs) {
   }
 }
 
+// The selective struct reader leaves the children of a ROW that a query does
+// not project null. Merged values leave those children null too.
+TEST_F(PaimonFieldAggregatorTest, unprojectedRowChildren) {
+  const auto rows = std::make_shared<RowVector>(
+      pool(),
+      ROW({"a", "b"}, BIGINT()),
+      nullptr,
+      3,
+      std::vector<VectorPtr>{makeFlatVector<int64_t>({1, 2, 3}), nullptr});
+  {
+    SCOPED_TRACE("last_value");
+    const auto result = aggregate("last_value", rows, {add(0), add(1)});
+    const auto* row = result->asChecked<RowVector>();
+    ASSERT_FALSE(row->isNullAt(0));
+    test::assertEqualVectors(makeFlatVector<int64_t>({2}), row->childAt(0));
+    EXPECT_EQ(row->childAt(1), nullptr);
+  }
+  {
+    SCOPED_TRACE("collect");
+    const auto arrays = makeArrayVector({0, 2}, rows);
+    const auto result = aggregate("collect", arrays, {add(0), add(1)});
+    const auto* elements =
+        result->asChecked<ArrayVector>()->elements()->asChecked<RowVector>();
+    test::assertEqualVectors(
+        makeFlatVector<int64_t>({1, 2, 3}), elements->childAt(0));
+    EXPECT_EQ(elements->childAt(1), nullptr);
+  }
+}
+
 // Paimon Java's FieldAggregator.aggReversed merges a value older than the
 // accumulator, from a sequence group of a partial-update table, as agg does
 // with the two swapped: functions of the last value keep the accumulator, and
