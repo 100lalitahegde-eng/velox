@@ -59,6 +59,7 @@ bool registerAggregationFunctionForStep(
     core::AggregationNode::Step step,
     const std::vector<exec::FunctionSignaturePtr>& signatures,
     bool overwrite) {
+  VELOX_CHECK(!name.empty(), "Cannot register a function with an empty name.");
   if (!overwrite && registry.find(name) != registry.end() &&
       registry[name].find(step) != registry[name].end()) {
     return false;

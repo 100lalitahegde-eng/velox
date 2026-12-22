@@ -561,6 +561,7 @@ struct AggregateFunctionMetadata {
 /// scalar functions with it. When functions with `name` already exist, if
 /// overwrite is true, existing registration will be replaced. Otherwise, return
 /// false without overwriting the registry.
+/// Throws if the function name is empty.
 AggregateRegistrationResult registerAggregateFunction(
     const std::string& name,
     const std::vector<std::shared_ptr<AggregateFunctionSignature>>& signatures,

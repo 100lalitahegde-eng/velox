@@ -44,6 +44,7 @@ bool AsyncRPCFunctionRegistry::registerFunction(
     Factory factory,
     Signatures signatures,
     Metadata metadata) {
+  VELOX_CHECK(!name.empty(), "Cannot register a function with an empty name.");
   VELOX_CHECK(
       !signatures.empty(),
       "RPC function must be registered with at least one signature: {}",

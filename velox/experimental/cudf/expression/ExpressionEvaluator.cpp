@@ -2923,6 +2923,7 @@ bool registerCudfFunction(
     bool overwrite,
     CudfCanEvaluate canEvaluate,
     CudfFailsOnInvalidRow failsOnInvalidRow) {
+  VELOX_CHECK(!name.empty(), "Cannot register a function with an empty name.");
   auto& registry = getCudfFunctionRegistry();
   if (!overwrite && !registry[name].empty()) {
     return false;

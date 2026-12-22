@@ -665,6 +665,54 @@ TEST_F(FunctionRegistryTest, registerFunctionTwice) {
   ASSERT_EQ(signatures.size(), 1);
 }
 
+TEST_F(FunctionRegistryTest, registerFunctionWithEmptyName) {
+  const std::string errorMessage =
+      "Cannot register a function with an empty name.";
+
+  VELOX_ASSERT_THROW(
+      (registerFunction<FuncOne, Varchar, Varchar>({""})), errorMessage);
+  // An empty alias is rejected even when other aliases are provided.
+  VELOX_ASSERT_THROW(
+      (registerFunction<FuncOne, Varchar, Varchar>({"empty_alias_func", ""})),
+      errorMessage);
+
+  VELOX_ASSERT_THROW(
+      exec::registerVectorFunction(
+          "", VectorFuncOne::signatures(), std::make_unique<VectorFuncOne>()),
+      errorMessage);
+  VELOX_ASSERT_THROW(
+      exec::registerVectorFunction(
+          std::vector<std::string>{"empty_name_vector_func", ""},
+          VectorFuncOne::signatures(),
+          std::make_unique<VectorFuncOne>()),
+      errorMessage);
+
+  VELOX_ASSERT_THROW(
+      exec::registerStatefulVectorFunction(
+          "",
+          VectorFuncOne::signatures(),
+          [](const std::string&,
+             const std::vector<exec::VectorFunctionArg>&,
+             const core::QueryConfig&)
+              -> std::shared_ptr<exec::VectorFunction> {
+            return std::make_shared<VectorFuncOne>();
+          }),
+      errorMessage);
+  VELOX_ASSERT_THROW(
+      exec::registerStatefulVectorFunction(
+          std::vector<std::string>{""},
+          VectorFuncOne::signatures(),
+          [](const std::string&,
+             const std::vector<exec::VectorFunctionArg>&,
+             const core::QueryConfig&)
+              -> std::shared_ptr<exec::VectorFunction> {
+            return std::make_shared<VectorFuncOne>();
+          }),
+      errorMessage);
+
+  EXPECT_FALSE(exec::getVectorFunctionSignatures("").has_value());
+}
+
 TEST_F(FunctionRegistryTest, functionNameInMixedCase) {
   auto result = resolveFunction("funC_onE", {VARCHAR()});
   ASSERT_EQ(*result, *VARCHAR());

@@ -169,6 +169,7 @@ using WindowFunctionFactory = std::function<std::unique_ptr<WindowFunction>(
 /// Register a window function with the specified name and signatures.
 /// Registering a function with the same name a second time overrides the first
 /// registration.
+/// Throws if the function name is empty.
 bool registerWindowFunction(
     const std::string& name,
     std::vector<FunctionSignaturePtr> signatures,

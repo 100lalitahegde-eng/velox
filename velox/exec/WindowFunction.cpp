@@ -43,6 +43,7 @@ bool registerWindowFunction(
     std::vector<FunctionSignaturePtr> signatures,
     WindowFunction::Metadata metadata,
     WindowFunctionFactory factory) {
+  VELOX_CHECK(!name.empty(), "Cannot register a function with an empty name.");
   auto sanitizedName = sanitizeName(name);
   windowFunctions()[sanitizedName] = {
       std::move(signatures), std::move(factory), std::move(metadata)};

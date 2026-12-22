@@ -141,6 +141,12 @@ TEST_F(WindowFunctionRegistryTest, wrongSignature) {
       "window_func", {BIGINT(), BIGINT(), BIGINT()}, nullptr);
 }
 
+TEST_F(WindowFunctionRegistryTest, registerWithEmptyName) {
+  VELOX_ASSERT_THROW(
+      registerWindowFunction(""),
+      "Cannot register a function with an empty name.");
+}
+
 TEST_F(WindowFunctionRegistryTest, mixedCaseName) {
   testResolveWindowFunction("window_FUNC", {BIGINT(), DOUBLE()}, BIGINT());
   testResolveWindowFunction(

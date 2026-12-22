@@ -42,6 +42,7 @@ bool SimpleFunctionRegistry::registerFunctionInternal(
     const FunctionFactory& factory,
     bool overwrite,
     std::string_view defaultOwner) {
+  VELOX_CHECK(!name.empty(), "Cannot register a function with an empty name.");
   const auto sanitizedName = sanitizeName(name);
   const auto resolvedOwner =
       metadata->owner().empty() ? defaultOwner : metadata->owner();

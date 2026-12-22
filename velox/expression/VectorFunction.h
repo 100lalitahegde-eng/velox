@@ -252,6 +252,7 @@ void checkConstantArguments(
 /// 'defaultOwner' is recorded only when 'metadata' does not already name an
 /// owner. It is held as a non-owning view, so it must outlive the function
 /// registry.
+/// Throws if the function name is empty.
 /// Returns true iff an new function is inserted
 bool registerVectorFunction(
     std::string_view name,
@@ -264,6 +265,7 @@ bool registerVectorFunction(
 /// Registers one stateless VectorFunction under several names, such as a
 /// function and its aliases. All names share the same instance.
 /// Returns, for each name, true iff a new function is inserted.
+/// Throws if any name is empty.
 std::vector<bool> registerVectorFunction(
     const std::vector<std::string>& names,
     std::vector<FunctionSignaturePtr> signatures,
@@ -316,6 +318,7 @@ VectorFunctionFactory makeVectorFunctionFactory() {
 // expression using input types and optionally constant values for some inputs.
 // When overwrite is true, any previously registered VectorFunction with the
 // name is replaced.
+// Throws if the function name is empty.
 // Returns true iff the function was inserted
 bool registerStatefulVectorFunction(
     std::string_view name,
@@ -328,6 +331,7 @@ bool registerStatefulVectorFunction(
 // Registers one stateful VectorFunction under several names, such as a
 // function and its aliases.
 // Returns, for each name, true iff the function was inserted.
+// Throws if any name is empty.
 std::vector<bool> registerStatefulVectorFunction(
     const std::vector<std::string>& names,
     std::vector<FunctionSignaturePtr> signatures,

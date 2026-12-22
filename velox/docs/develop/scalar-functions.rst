@@ -437,7 +437,8 @@ Use registerFunction template to register simple functions.
 The first template parameter is the class name, the next template parameter is
 the return type, the remaining template parameters are argument types. Aliases
 parameter allows developers to specify multiple names for the same function,
-but each function registration needs to provide at least one name. The "ceil"
+but each function registration needs to provide at least one name, and none of
+the names can be empty. The "ceil"
 function defined above can be registered using the following function call:
 
 .. code-block:: c++
@@ -920,7 +921,8 @@ exec::registerVectorFunction takes a name, a list of supported signatures
 and unique_ptr to an instance of the function. It takes an optional 'metadata'
 parameter that specifies whether a function is deterministic, has default null
 behavior, owner, and other properties. A helper VectorFunctionMetadataBuilder class
-allows to easily construct 'metadata'. For example,
+allows to easily construct 'metadata'. The function name cannot be empty or
+Velox will throw an exception. For example,
 
 .. code-block:: c++
 

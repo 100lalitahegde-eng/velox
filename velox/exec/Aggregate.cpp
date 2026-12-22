@@ -65,6 +65,7 @@ AggregateRegistrationResult registerAggregateFunction(
     const AggregateFunctionMetadata& metadata,
     bool registerCompanionFunctions,
     bool overwrite) {
+  VELOX_CHECK(!name.empty(), "Cannot register a function with an empty name.");
   auto sanitizedName = sanitizeName(name);
   AggregateRegistrationResult registered;
 

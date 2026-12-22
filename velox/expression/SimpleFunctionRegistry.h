@@ -79,6 +79,7 @@ class SimpleFunctionRegistry {
   /// returns false if any alias in 'aliases' already exists in the registry and
   /// is not overwritten. 'defaultOwner' is used only when the UDF does not
   /// declare an owner of its own.
+  /// Throws if the function name (or any alias) is empty.
   template <typename UDF>
   bool registerFunction(
       const std::vector<std::string>& aliases,

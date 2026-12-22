@@ -223,6 +223,25 @@ TEST_F(AggregateFunctionRegistryTest, windowFunction) {
   ASSERT_EQ(functionSignatures.count("(T,T) -> array(T) -> T"), 1);
 }
 
+TEST_F(AggregateFunctionRegistryTest, registerWithEmptyName) {
+  const std::string errorMessage =
+      "Cannot register a function with an empty name.";
+  VELOX_ASSERT_THROW(registerAggregateFunc(""), errorMessage);
+  VELOX_ASSERT_THROW(
+      registerAggregateFunction(
+          std::vector<std::string>{"empty_name_aggregate_func", ""},
+          AggregateFunc::signatures(),
+          [](core::AggregationNode::Step,
+             const std::vector<TypePtr>&,
+             const TypePtr&,
+             const core::QueryConfig&) -> std::unique_ptr<exec::Aggregate> {
+            return nullptr;
+          },
+          /*registerCompanionFunctions*/ true,
+          /*overwrite*/ false),
+      errorMessage);
+}
+
 TEST_F(AggregateFunctionRegistryTest, duplicateRegistration) {
   EXPECT_FALSE(registerAggregateFunc("aggregate_func"));
   EXPECT_TRUE(registerAggregateFunc("aggregate_func", true));

@@ -85,6 +85,12 @@ TEST_F(AsyncRPCFunctionRegistryTest, registerWithoutSignatures) {
   EXPECT_FALSE(AsyncRPCFunctionRegistry::find("bare").has_value());
 }
 
+TEST_F(AsyncRPCFunctionRegistryTest, registerWithEmptyName) {
+  VELOX_ASSERT_THROW(
+      AsyncRPCFunctionRegistry::registerFunction("", factory(), signatures()),
+      "Cannot register a function with an empty name.");
+}
+
 TEST_F(AsyncRPCFunctionRegistryTest, functions) {
   AsyncRPCFunctionRegistry::registerFunction("echo", factory(), signatures());
   AsyncRPCFunctionRegistry::registerFunction(

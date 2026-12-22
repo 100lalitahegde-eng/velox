@@ -260,6 +260,7 @@ bool registerStatefulVectorFunction(
     VectorFunctionMetadata metadata,
     bool overwrite,
     std::string_view defaultOwner) {
+  VELOX_CHECK(!name.empty(), "Cannot register a function with an empty name.");
   auto sanitizedName = sanitizeName(name);
 
   if (metadata.owner.empty()) {
