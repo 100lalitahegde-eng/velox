@@ -1219,18 +1219,21 @@ class NestedPartialUpdateAggregator final : public PaimonFieldAggregator {
     auto* array = output.asUnchecked<ArrayVector>();
     auto* elements = array->elements()->asUnchecked<RowVector>();
     const auto offset = elements->size();
-    const auto numRows = static_cast<vector_size_t>(rows_->size());
+    const auto& rows = *rows_;
+    const auto numRows = static_cast<vector_size_t>(rows.size());
     elements->resize(offset + numRows);
     for (vector_size_t i = 0; i < numRows; ++i) {
-      const auto& nestedRow = (*rows_)[i];
-      if (!nestedRow.has_value()) {
-        elements->setNull(offset + i, true);
-        continue;
-      }
-      elements->setNull(offset + i, false);
-      for (column_index_t field = 0; field < nestedRow->size(); ++field) {
-        copyValue((*nestedRow)[field], offset + i, *elements->childAt(field));
-      }
+      elements->setNull(offset + i, !rows[i].has_value());
+    }
+    // Copies each field of the rows. The fields of a null row are null.
+    for (column_index_t field = 0; field < elements->childrenSize(); ++field) {
+      copyValues(
+          numRows,
+          [&](vector_size_t i) -> ValueRef {
+            return rows[i].has_value() ? (*rows[i])[field] : ValueRef{};
+          },
+          offset,
+          *elements->childAt(field));
     }
     array->setOffsetAndSize(row, offset, numRows);
     array->setNull(row, false);
