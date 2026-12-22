@@ -19,6 +19,7 @@
 #include <optional>
 #include <span>
 
+#include "velox/buffer/Buffer.h"
 #include "velox/common/base/SimdUtil.h"
 #include "velox/exec/sort/NormalizedKeyLayout.h"
 #include "velox/type/Timestamp.h"
@@ -27,14 +28,12 @@
 namespace facebook::velox::exec {
 
 class RowContainer;
+class RowColumn;
 
 /// Normalizes sort keys: encodes each key value into bytes that, compared as
 /// unsigned bytes in order, compare the same as the values. Writes the keys of
-/// a row into an entry laid out by a NormalizedKeyLayout.
-///
-/// Reading a key value is separate from encoding it: encodeKey() takes the
-/// value, so any source of values can fill an entry. normalizeRows() reads the
-/// values from the rows of a RowContainer.
+/// a row into an entry laid out by a NormalizedKeyLayout (either fixed-slot or
+/// packed).
 class KeyNormalizer {
  public:
   /// 'layout' must outlive the normalizer.
@@ -47,35 +46,6 @@ class KeyNormalizer {
       const RowContainer& container,
       std::span<char* const> rows,
       char* entries) const;
-
-  /// Encodes 'value' as normalized key 'index' of 'entry'. std::nullopt is a
-  /// null. A string must be in one piece of memory, as in a vector.
-  template <typename T>
-  FOLLY_ALWAYS_INLINE void
-  encodeKey(uint32_t index, std::optional<T> value, char* entry) const {
-    encode(
-        value,
-        entry + layout_.keyOffsets[index],
-        layout_.encodeSizes[index],
-        layout_.normalizedKeyHasNullByte[index],
-        layout_.compareFlags[index]);
-  }
-
-  /// Zeroes the padding after the normalized keys of 'entry', then swaps the
-  /// bytes of each 8-byte word so that entries compare word by word as
-  /// unsigned integers. Call after encoding all normalized keys of 'entry'.
-  FOLLY_ALWAYS_INLINE void finishEntry(char* entry) const {
-    simd::memset(
-        entry + layout_.normalizedBufferSize - layout_.numPaddingBytes,
-        0,
-        layout_.numPaddingBytes);
-    auto* word = reinterpret_cast<uint64_t*>(entry);
-    for (int32_t bytes = layout_.normalizedBufferSize; bytes != 0;
-         bytes -= NormalizedKeyLayout::kAlignment) {
-      *word = __builtin_bswap64(*word);
-      ++word;
-    }
-  }
 
   /// Encodes a value of a primitive type (int16_t, int32_t, int64_t, int128_t,
   /// their unsigned versions, float, double, Timestamp, StringView) into
@@ -141,6 +111,63 @@ class KeyNormalizer {
   }
 
  private:
+  // Fixed-slot helpers (valid only when '!layout_.packed'). Kept private so
+  // callers cannot invoke slot-indexed encoding on a packed layout.
+  template <typename T>
+  FOLLY_ALWAYS_INLINE void
+  encodeKey(uint32_t index, std::optional<T> value, char* entry) const {
+    VELOX_DCHECK(!layout_.packed, "encodeKey requires a fixed-slot layout");
+    encode(
+        value,
+        entry + layout_.keyOffsets[index],
+        layout_.encodeSizes[index],
+        layout_.normalizedKeyHasNullByte[index],
+        layout_.compareFlags[index]);
+  }
+
+  FOLLY_ALWAYS_INLINE void finishEntry(char* entry) const {
+    VELOX_DCHECK(!layout_.packed, "finishEntry requires a fixed-slot layout");
+    simd::memset(
+        entry + layout_.normalizedBufferSize - layout_.numPaddingBytes,
+        0,
+        layout_.numPaddingBytes);
+    auto* word = reinterpret_cast<uint64_t*>(entry);
+    for (uint32_t bytes = layout_.normalizedBufferSize; bytes != 0;
+         bytes -= static_cast<uint32_t>(NormalizedKeyLayout::kAlignment)) {
+      *word = __builtin_bswap64(*word);
+      ++word;
+    }
+  }
+
+  template <typename T>
+  FOLLY_ALWAYS_INLINE void normalizeFixedKey(
+      uint32_t index,
+      const RowColumn& rowColumn,
+      char* row,
+      char* entry) const;
+
+  FOLLY_ALWAYS_INLINE void normalizeStringKey(
+      const RowContainer& container,
+      uint32_t index,
+      const RowColumn& rowColumn,
+      char* row,
+      char* entry,
+      BufferPtr& stringStorage) const;
+
+  FOLLY_ALWAYS_INLINE void normalizeRowKey(
+      const RowContainer& container,
+      TypeKind typeKind,
+      uint32_t index,
+      const RowColumn& rowColumn,
+      char* row,
+      char* entry,
+      BufferPtr& stringStorage) const;
+
+  void normalizeFixedRows(
+      const RowContainer& container,
+      std::span<char* const> rows,
+      char* entries) const;
+
   // Converts a double to a uint64_t that compares the same.
   FOLLY_ALWAYS_INLINE static uint64_t encodeDouble(double value);
 

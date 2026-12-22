@@ -17,6 +17,7 @@
 #include <glog/logging.h>
 #include <gtest/gtest.h>
 
+#include "velox/common/base/tests/GTestUtils.h"
 #include "velox/common/memory/ByteStream.h"
 #include "velox/common/memory/HashStringAllocator.h"
 #include "velox/exec/RowContainer.h"
@@ -484,6 +485,115 @@ TEST_F(KeyNormalizerTest, encodeStringOutOfLine) {
       std::string_view(value.data(), kEncodeSize));
 }
 
+// Fragments 'container' stringAllocator so 'text' spans multiple chunks (< 64B
+// first chunk) and stores it at 'columnIndex' of 'row'.
+void storeStringInPieces(
+    RowContainer& container,
+    char* row,
+    column_index_t columnIndex,
+    std::string_view text) {
+  auto& allocator = container.stringAllocator();
+  std::vector<HashStringAllocator::Header*> blocks;
+  blocks.reserve(16);
+  for (int i{0}; i < 16; ++i) {
+    blocks.push_back(allocator.allocate(56));
+  }
+  for (size_t i{0}; i < blocks.size(); i += 2) {
+    allocator.free(blocks[i]);
+  }
+  ByteOutputStream stream(&allocator);
+  const auto position = allocator.newWrite(stream);
+  stream.appendStringView(StringView(text.data(), text.size()));
+  allocator.finishWrite(stream, 0);
+  const StringView inPieces(
+      reinterpret_cast<char*>(position.position),
+      static_cast<int32_t>(text.size()));
+  ASSERT_LT(HashStringAllocator::headerOf(inPieces.data())->size(), 64);
+  *reinterpret_cast<StringView*>(
+      row + container.columnAt(columnIndex).offset()) = inPieces;
+}
+
+std::vector<char*> storeRows(
+    RowContainer& container,
+    const RowVectorPtr& input) {
+  std::vector<char*> rows(input->size());
+  for (auto& row : rows) {
+    row = container.newRow();
+  }
+  const SelectivityVector allRows(input->size());
+  for (column_index_t col{0}; col < input->childrenSize(); ++col) {
+    DecodedVector decoded(*input->childAt(col), allRows);
+    container.store(decoded, folly::Range(rows.data(), rows.size()), col);
+  }
+  return rows;
+}
+
+bool packedPayloadEqual(const char* left, const char* right, uint32_t bytes) {
+  const auto* leftWords = reinterpret_cast<const uint64_t*>(left);
+  const auto* rightWords = reinterpret_cast<const uint64_t*>(right);
+  const uint32_t numWords = bytes / NormalizedKeyLayout::kAlignment;
+  for (uint32_t i{0}; i + 1 < numWords; ++i) {
+    if (leftWords[i] != rightWords[i]) {
+      return false;
+    }
+  }
+  return (leftWords[numWords - 1] & ~uint64_t{0xFF}) ==
+      (rightWords[numWords - 1] & ~uint64_t{0xFF});
+}
+
+int compareEntryWords(const char* left, const char* right, uint32_t bytes) {
+  const auto* leftWords = reinterpret_cast<const uint64_t*>(left);
+  const auto* rightWords = reinterpret_cast<const uint64_t*>(right);
+  for (uint32_t i{0}; i < bytes / NormalizedKeyLayout::kAlignment; ++i) {
+    if (leftWords[i] != rightWords[i]) {
+      return leftWords[i] < rightWords[i] ? -1 : 1;
+    }
+  }
+  return 0;
+}
+
+void assertPackedEntriesOrder(
+    const RowContainer& container,
+    const std::vector<char*>& rows,
+    const NormalizedKeyLayout& layout,
+    const char* entries) {
+  for (size_t i{0}; i < rows.size(); ++i) {
+    const char* entryI = entries + i * layout.entrySize;
+    EXPECT_EQ(
+        *reinterpret_cast<char* const*>(entryI + layout.normalizedBufferSize),
+        rows[i]);
+    for (size_t j{0}; j < rows.size(); ++j) {
+      const char* entryJ = entries + j * layout.entrySize;
+      const int expected =
+          container.compareRows(rows[i], rows[j], layout.compareFlags);
+      if (layout.hasCompleteKeysFooter &&
+          packedPayloadEqual(entryI, entryJ, layout.normalizedBufferSize)) {
+        EXPECT_EQ(layout.completeKeysAt(entryI), layout.completeKeysAt(entryJ));
+      }
+      const int wordCmp =
+          compareEntryWords(entryI, entryJ, layout.normalizedBufferSize);
+      if (wordCmp != 0) {
+        EXPECT_EQ(wordCmp < 0, expected < 0);
+        EXPECT_NE(expected, 0);
+      } else {
+        const uint32_t firstKey = layout.hasCompleteKeysFooter
+            ? layout.completeKeysAt(entryI)
+            : layout.firstTieBreakKey;
+        int tieCmp{0};
+        for (uint32_t k{firstKey}; k < layout.numKeys; ++k) {
+          tieCmp =
+              container.compare(rows[i], rows[j], k, layout.compareFlags[k]);
+          if (tieCmp != 0) {
+            break;
+          }
+        }
+        EXPECT_EQ(tieCmp < 0, expected < 0);
+        EXPECT_EQ(tieCmp == 0, expected == 0);
+      }
+    }
+  }
+}
+
 TEST_F(KeyNormalizerTest, normalizeRowsStringInPieces) {
   // A string longer than the first piece of a write to the container's
   // allocator, and a layout whose key holds more than that piece.
@@ -495,33 +605,10 @@ TEST_F(KeyNormalizerTest, normalizeRowsStringInPieces) {
   const auto layout = NormalizedKeyLayout::generate(
       {VARCHAR()}, {false}, {CompareFlags{}}, 1'024, 64, {text.size()});
 
-  // Two rows with the string: one stores it in one piece, the other in
-  // pieces.
-  const auto input = makeFlatVector<std::string>({text});
-  const DecodedVector decoded(*input);
-  const std::vector<char*> rows{container.newRow(), container.newRow()};
-  for (auto* row : rows) {
-    container.store(decoded, 0, row, 0);
-  }
-  // Leave the allocator only small free blocks, so that the write takes several
-  // of them.
-  auto& allocator = container.stringAllocator();
-  std::vector<HashStringAllocator::Header*> blocks;
-  for (auto i = 0; i < 16; ++i) {
-    blocks.push_back(allocator.allocate(56));
-  }
-  for (auto i = 0; i < blocks.size(); i += 2) {
-    allocator.free(blocks[i]);
-  }
-  ByteOutputStream stream(&allocator);
-  const auto position = allocator.newWrite(stream);
-  stream.appendStringView(StringView(text));
-  allocator.finishWrite(stream, 0);
-  const StringView inPieces(
-      reinterpret_cast<char*>(position.position), text.size());
-  ASSERT_LT(HashStringAllocator::headerOf(inPieces.data())->size(), 64);
-  *reinterpret_cast<StringView*>(rows[1] + container.columnAt(0).offset()) =
-      inPieces;
+  // Two rows with the string: one stores it in one piece, the other in pieces.
+  const auto rows = storeRows(
+      container, makeRowVector({makeFlatVector<std::string>({text, text})}));
+  storeStringInPieces(container, rows[1], 0, text);
 
   // Both rows normalize to the same key.
   std::vector<char> entries(2 * layout.entrySize);
@@ -656,6 +743,229 @@ TEST_F(KeyNormalizerTest, fuzzyStringView) {
 
 TEST_F(KeyNormalizerTest, fuzzyBinary) {
   testFuzz<TypeKind::VARBINARY>();
+}
+
+TEST_F(KeyNormalizerTest, packedCompositeKeys) {
+  // Composite keys with embedded NUL/0x01/0xFF bytes, shared prefixes, nulls,
+  // long strings (> 4 KiB), and mixed ascending/descending sort orders.
+  const std::string longA(5'000, 'a');
+  const std::string longB = longA + "b";
+  const std::string prefix14(14, 'k');
+  const auto input = makeRowVector({
+      makeNullableFlatVector<int64_t>(
+          {std::nullopt, 1, 1, 1, 1, 1, 1, 1, 2, 2}),
+      makeNullableFlatVector<std::string>({
+          std::string("z"),
+          std::nullopt,
+          std::string(""),
+          prefix14,
+          prefix14 + std::string("\0", 1),
+          prefix14 + std::string("\x01", 1),
+          prefix14 + std::string("\xFF", 1),
+          longA,
+          longA,
+          longB,
+      }),
+      makeNullableFlatVector<int64_t>(
+          {10, 20, std::nullopt, 5, 4, 3, 2, 1, 9, 8}),
+  });
+
+  const auto& rowType = input->type()->asRow();
+  RowContainer container(rowType.children(), {}, pool_.get());
+  const auto rows = storeRows(container, input);
+
+  std::vector<bool> hasNulls;
+  std::vector<std::optional<uint32_t>> maxLens;
+  for (column_index_t col{0}; col < rowType.size(); ++col) {
+    hasNulls.push_back(container.columnHasNulls(col));
+    if (is_string_kind(rowType.childAt(col)->kind())) {
+      maxLens.emplace_back(container.columnStats(col).maxBytes());
+    } else {
+      maxLens.emplace_back(std::nullopt);
+    }
+  }
+
+  for (const uint32_t maxKeyBytes : {16u, 56u, 128u}) {
+    for (const bool ascending : {true, false}) {
+      for (const bool nullsFirst : {true, false}) {
+        const CompareFlags firstFlags{
+            nullsFirst,
+            ascending,
+            false,
+            CompareFlags::NullHandlingMode::kNullAsValue};
+        const CompareFlags middleFlags{
+            !nullsFirst,
+            !ascending,
+            false,
+            CompareFlags::NullHandlingMode::kNullAsValue};
+        for (const auto& compareFlags : std::vector<std::vector<CompareFlags>>{
+                 {firstFlags, firstFlags, firstFlags},
+                 {firstFlags, middleFlags, firstFlags}}) {
+          const auto layout = NormalizedKeyLayout::generate(
+              rowType.children(),
+              hasNulls,
+              compareFlags,
+              maxKeyBytes,
+              /*maxStringPrefixLength=*/16,
+              maxLens,
+              /*packed=*/true);
+          ASSERT_TRUE(layout.packed);
+          ASSERT_TRUE(layout.hasCompleteKeysFooter);
+
+          std::vector<uint64_t> entryWords(
+              rows.size() * layout.entrySize / sizeof(uint64_t), 0);
+          auto* entries = reinterpret_cast<char*>(entryWords.data());
+          KeyNormalizer(layout).normalizeRows(container, rows, entries);
+          assertPackedEntriesOrder(container, rows, layout, entries);
+        }
+      }
+    }
+  }
+}
+
+TEST_F(KeyNormalizerTest, packedFixedWidthKeys) {
+  // Fixed-width packed layout without footer (BOOLEAN + TINYINT + BIGINT),
+  // exercising mixed ascending and descending orders.
+  const auto fixedInput = makeRowVector({
+      makeFlatVector<bool>({true, false, false, true}),
+      makeFlatVector<int8_t>({-128, 127, -1, 0}),
+      makeFlatVector<int64_t>({100, -5, 42, 42}),
+  });
+  const auto& fixedType = fixedInput->type()->asRow();
+  RowContainer fixedContainer(fixedType.children(), {}, pool_.get());
+  const auto fixedRows = storeRows(fixedContainer, fixedInput);
+
+  const CompareFlags ascFlags{
+      true, true, false, CompareFlags::NullHandlingMode::kNullAsValue};
+  const CompareFlags descFlags{
+      false, false, false, CompareFlags::NullHandlingMode::kNullAsValue};
+  const std::vector<CompareFlags> flags{ascFlags, descFlags, ascFlags};
+  const auto layout = NormalizedKeyLayout::generate(
+      fixedType.children(),
+      {false, false, false},
+      flags,
+      16,
+      16,
+      {std::nullopt, std::nullopt, std::nullopt},
+      /*packed=*/true);
+  ASSERT_TRUE(layout.packed);
+  ASSERT_FALSE(layout.hasCompleteKeysFooter);
+  ASSERT_FALSE(layout.hasNonNormalizedKey);
+
+  std::vector<uint64_t> entryWords(
+      fixedRows.size() * layout.entrySize / sizeof(uint64_t), 0);
+  auto* entries = reinterpret_cast<char*>(entryWords.data());
+  KeyNormalizer(layout).normalizeRows(fixedContainer, fixedRows, entries);
+  assertPackedEntriesOrder(fixedContainer, fixedRows, layout, entries);
+}
+
+TEST_F(KeyNormalizerTest, packedNullableStringBoundary) {
+  // Nullable VARCHAR with exact 1 payload byte left (maxInputBytes == 0):
+  // col0 ("xxxxxxxxxxxxx") uses 14B in a 16B slot (payloadBytes = 15), leaving
+  // 1 byte for col1's null marker. Non-null strings must still write the
+  // non-null marker so they never collide with NULL under unmasked comparison.
+  const std::string key13(13, 'x');
+  const auto boundaryInput = makeRowVector({
+      makeFlatVector<std::string>({key13, key13, key13}),
+      makeNullableFlatVector<std::string>(
+          {std::nullopt, std::string(""), std::string("hi")}),
+  });
+  const auto& boundaryType = boundaryInput->type()->asRow();
+  RowContainer boundaryContainer(boundaryType.children(), {}, pool_.get());
+  const auto boundaryRows = storeRows(boundaryContainer, boundaryInput);
+
+  for (const bool ascending : {true, false}) {
+    for (const bool nullsFirst : {true, false}) {
+      const CompareFlags flags{
+          nullsFirst,
+          ascending,
+          false,
+          CompareFlags::NullHandlingMode::kNullAsValue};
+      const std::vector<CompareFlags> compareFlags{flags, flags};
+      const auto layout = NormalizedKeyLayout::generate(
+          boundaryType.children(),
+          {false, true},
+          compareFlags,
+          16,
+          16,
+          {13, 2},
+          /*packed=*/true);
+      ASSERT_TRUE(layout.packed);
+      ASSERT_TRUE(layout.hasCompleteKeysFooter);
+      ASSERT_EQ(layout.normalizedBufferSize, 16);
+
+      std::vector<uint64_t> entryWords(
+          boundaryRows.size() * layout.entrySize / sizeof(uint64_t), 0);
+      auto* entries = reinterpret_cast<char*>(entryWords.data());
+      KeyNormalizer(layout).normalizeRows(
+          boundaryContainer, boundaryRows, entries);
+
+      const char* nullEntry = entries;
+      const char* emptyEntry = entries + layout.entrySize;
+      const char* nonEmptyEntry = entries + 2 * layout.entrySize;
+      EXPECT_EQ(layout.completeKeysAt(nullEntry), 2);
+      EXPECT_EQ(layout.completeKeysAt(emptyEntry), 1);
+      EXPECT_EQ(layout.completeKeysAt(nonEmptyEntry), 1);
+
+      // NULL must differ from non-nulls in the payload bytes (before footer).
+      EXPECT_FALSE(packedPayloadEqual(
+          nullEntry, emptyEntry, layout.normalizedBufferSize));
+      EXPECT_FALSE(packedPayloadEqual(
+          nullEntry, nonEmptyEntry, layout.normalizedBufferSize));
+      assertPackedEntriesOrder(
+          boundaryContainer, boundaryRows, layout, entries);
+    }
+  }
+}
+
+TEST_F(KeyNormalizerTest, packedMultiPieceEscapeBoundary) {
+  // Truncated multi-piece strings (> 64B across multiple HashStringAllocator
+  // chunks) with 0x00 / 0x01 escape bytes straddling the 63-byte payload
+  // boundary of a 64B packed slot.
+  const std::string base62(62, 'p');
+  const std::vector<std::string> texts = {
+      base62 + std::string("\0", 1) + std::string(140, 'a'),
+      base62 + std::string("\x01", 1) + std::string(140, 'a'),
+      base62 + std::string("\x02", 1) + std::string(140, 'a'),
+      base62 + std::string(141, 'a'),
+  };
+  const auto input = makeRowVector({
+      makeFlatVector<std::string>(texts),
+      makeFlatVector<int64_t>({40, 30, 20, 10}),
+  });
+  const auto& rowType = input->type()->asRow();
+  RowContainer container(rowType.children(), {}, pool_.get());
+  const auto rows = storeRows(container, input);
+  for (size_t i{0}; i < texts.size(); ++i) {
+    storeStringInPieces(container, rows[i], 0, texts[i]);
+  }
+
+  for (const bool ascending : {true, false}) {
+    const CompareFlags strFlags{
+        true, ascending, false, CompareFlags::NullHandlingMode::kNullAsValue};
+    const CompareFlags intFlags{
+        false, !ascending, false, CompareFlags::NullHandlingMode::kNullAsValue};
+    const auto layout = NormalizedKeyLayout::generate(
+        rowType.children(),
+        {false, false},
+        {strFlags, intFlags},
+        /*maxNormalizedKeySize=*/64,
+        /*maxStringPrefixLength=*/16,
+        {203, std::nullopt},
+        /*packed=*/true);
+    ASSERT_TRUE(layout.packed);
+    ASSERT_TRUE(layout.hasCompleteKeysFooter);
+    ASSERT_EQ(layout.normalizedBufferSize, 64);
+
+    std::vector<uint64_t> entryWords(
+        rows.size() * layout.entrySize / sizeof(uint64_t), 0);
+    auto* entries = reinterpret_cast<char*>(entryWords.data());
+    KeyNormalizer(layout).normalizeRows(container, rows, entries);
+    for (size_t i{0}; i < rows.size(); ++i) {
+      EXPECT_EQ(layout.completeKeysAt(entries + i * layout.entrySize), 0);
+    }
+    assertPackedEntriesOrder(container, rows, layout, entries);
+  }
 }
 
 } // namespace facebook::velox::exec::test
