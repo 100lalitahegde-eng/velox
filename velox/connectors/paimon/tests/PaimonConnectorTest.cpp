@@ -3294,8 +3294,9 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadCompositeKeys) {
   }
 }
 
-// DWRF and Parquet readers can read file column names as lowercase, and the
-// merge still finds the sequence number and row kind columns.
+// File readers can read file column names as lowercase, and the merge still
+// finds the sequence number and row kind columns, also in a split whose files
+// differ in format.
 TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadLowerCaseColumnNames) {
   const auto rowType = ROW({"id", "value"}, BIGINT());
   const auto older = makeRowVector(
@@ -3308,22 +3309,28 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadLowerCaseColumnNames) {
   const auto expected = makeRowVector(
       {"id", "value"},
       {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 200})});
-  for (auto format : fileFormats()) {
-    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
-    const auto files = makeFilePaths(2);
-    const std::vector<PaimonDataFile> dataFiles{
-        writePrimaryKeyFile(files[0]->getPath(), older, {1, 2}, format),
-        writePrimaryKeyFile(files[1]->getPath(), newer, {3}, format)};
-    exec::test::AssertQueryBuilder(plan)
-        .connectorSessionProperty(
-            kPaimonConnectorId,
-            connector::FileConfig::kFileColumnNamesReadAsLowerCaseSession,
-            "true")
-        .split(makePaimonSplit(
-            dataFiles,
-            PaimonTableType::kPrimaryKey,
-            /*rawConvertible=*/false))
-        .assertResults({expected});
+  for (auto olderFormat : fileFormats()) {
+    for (auto newerFormat : fileFormats()) {
+      SCOPED_TRACE(
+          fmt::format(
+              "older {}, newer {}",
+              dwio::common::FileFormatName::toName(olderFormat),
+              dwio::common::FileFormatName::toName(newerFormat)));
+      const auto files = makeFilePaths(2);
+      const std::vector<PaimonDataFile> dataFiles{
+          writePrimaryKeyFile(files[0]->getPath(), older, {1, 2}, olderFormat),
+          writePrimaryKeyFile(files[1]->getPath(), newer, {3}, newerFormat)};
+      exec::test::AssertQueryBuilder(plan)
+          .connectorSessionProperty(
+              kPaimonConnectorId,
+              connector::FileConfig::kFileColumnNamesReadAsLowerCaseSession,
+              "true")
+          .split(makePaimonSplit(
+              dataFiles,
+              PaimonTableType::kPrimaryKey,
+              /*rawConvertible=*/false))
+          .assertResults({expected});
+    }
   }
 }
 

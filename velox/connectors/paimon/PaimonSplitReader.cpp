@@ -219,12 +219,9 @@ PaimonSplitReader::openMergeStreams(
     uint64_t batchSize) {
   VELOX_CHECK_GT(batchSize, 0);
   const auto& dataFiles = paimonSplit_->dataFiles();
-  // DWRF, ORC and Parquet readers read file column names as lowercase when the
-  // session asks for it, while Nimble readers keep the names as written.
   const bool lowerCaseSystemColumns =
       fileConfig_->isFileColumnNamesReadAsLowerCase(
-          connectorQueryCtx_->sessionProperties()) &&
-      dataFiles.front().fileFormat != dwio::common::FileFormat::NIMBLE;
+          connectorQueryCtx_->sessionProperties());
   const auto layout =
       std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
           tableHandle, valueColumns, lowerCaseSystemColumns));
