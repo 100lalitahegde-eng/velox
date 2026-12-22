@@ -339,10 +339,7 @@ WriterOptions fixtureOptions(
           fixedBitWidthCreator(compression, /*dictionaryForIntegers=*/true);
       options.experimentalSharedDictionaryEncoding =
           SharedDictionaryEncodingConfig::builder()
-              .addColumnDictionary(
-                  "lowcard",
-                  SharedDictionaryConfig{
-                      .scope = SharedDictionaryScope::Stripe})
+              .addColumn("lowcard", SharedDictionaryScope::Stripe)
               .build();
       break;
     case FixturePath::kPinnedEncodings:
