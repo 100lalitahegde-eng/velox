@@ -5606,5 +5606,346 @@ TEST_P(SelectiveNimbleReaderTest, prunedSharedDictionaryRandomized) {
   run(seed);
 }
 
+// Serves IOBuf reads as chains of 'segmentSize'-byte segments over its own
+// buffers, as Warm Storage does, and counts both kinds of reads.
+class SegmentedIOBufReadFile : public InMemoryReadFile {
+ public:
+  SegmentedIOBufReadFile(std::string content, uint64_t segmentSize)
+      : InMemoryReadFile(content),
+        content_(std::move(content)),
+        segmentSize_(segmentSize) {}
+
+  bool hasZeroCopyIOBufReads() const override {
+    return true;
+  }
+
+  std::string_view pread(
+      uint64_t offset,
+      uint64_t length,
+      void* buf,
+      const FileIoContext& context = {}) const override {
+    ++numCopyReads_;
+    return InMemoryReadFile::pread(offset, length, buf, context);
+  }
+
+  uint64_t preadv(
+      folly::Range<const common::Region*> regions,
+      folly::Range<folly::IOBuf*> iobufs,
+      const FileIoContext& /*context*/ = {}) const override {
+    ++numIOBufReads_;
+    uint64_t length{0};
+    for (size_t i = 0; i < regions.size(); ++i) {
+      const auto& region = regions[i];
+      folly::IOBuf chain;
+      for (uint64_t pos = 0; pos < region.length; pos += segmentSize_) {
+        auto segment = folly::IOBuf::copyBuffer(
+            content_.data() + region.offset + pos,
+            std::min(segmentSize_, region.length - pos));
+        if (pos == 0) {
+          chain = std::move(*segment);
+        } else {
+          chain.prependChain(std::move(segment));
+        }
+      }
+      iobufs[i] = std::move(chain);
+      length += region.length;
+    }
+    return length;
+  }
+
+  using InMemoryReadFile::pread;
+  using InMemoryReadFile::preadv;
+
+  uint64_t numCopyReads() const {
+    return numCopyReads_;
+  }
+
+  uint64_t numIOBufReads() const {
+    return numIOBufReads_;
+  }
+
+ private:
+  const std::string content_;
+  const uint64_t segmentSize_;
+  mutable std::atomic_uint64_t numCopyReads_{0};
+  mutable std::atomic_uint64_t numIOBufReads_{0};
+};
+
+// A DirectBufferedInput with zero-copy IOBuf reads preloads a small file as the
+// file's own IOBufs. The footer, metadata and column data are all served from
+// them, in one read and without copy reads.
+TEST_F(SmallFilePreloadTest, zeroCopyPreloadKeepsIOBufs) {
+  auto input = makeRowVector({
+      makeFlatIdentityVector<int64_t>(5'000),
+      makeFlatVector<std::string>(
+          5'000, [](auto i) { return fmt::format("value_{}", i * 7); }),
+  });
+  const auto nimbleFile = test::createNimbleFile(*rootPool_, input);
+  ASSERT_LE(nimbleFile.size(), 8 << 20);
+
+  // Segments smaller than the file put chunks and metadata across segments.
+  auto readFile = std::make_shared<SegmentedIOBufReadFile>(nimbleFile, 1'000);
+  ASSERT_GT(nimbleFile.size(), 4'000);
+  auto dataStats = std::make_shared<io::IoStatistics>();
+  auto metadataStats = std::make_shared<io::IoStatistics>();
+  io::ReaderOptions ioOptions(pool());
+  ioOptions.setDataIoStats(dataStats);
+  ioOptions.setMetadataIoStats(metadataStats);
+  ioOptions.setZeroCopyIOBufReads(true);
+  auto& ids = fileIds();
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      StringIdLease(ids, "zeroCopyPreloadFile"),
+      std::make_shared<cache::ScanTracker>(
+          "zeroCopyPreload", nullptr, 256 << 10),
+      StringIdLease(ids, "zeroCopyPreloadGroup"),
+      dataStats,
+      nullptr,
+      /*executor=*/nullptr,
+      ioOptions,
+      FileIoContext{.pool = pool()});
+  ASSERT_TRUE(bufferedInput->zeroCopyIOBufReads());
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
+  options.setFilePreloadThreshold(nimbleFile.size() + 1);
+
+  auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+                    ->createReader(std::move(bufferedInput), options);
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setRequestedType(asRowType(input->type()));
+  auto rowReader = reader->createRowReader(rowOptions);
+  VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
+  ASSERT_EQ(rowReader->next(10'000, result), 5'000);
+  velox::test::assertEqualVectors(input, result);
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataStats->rawBytesRead(), nimbleFile.size());
+}
+
+// A filtered read loads the column without a filter lazily, through a clone
+// of the preloaded input. The lazy column reads the preloaded IOBufs, so the
+// file is still read from storage exactly once, with no copy reads.
+TEST_F(SmallFilePreloadTest, zeroCopyPreloadServesLazyColumns) {
+  auto input = makeRowVector({
+      makeFlatIdentityVector<int64_t>(5'000),
+      makeFlatVector<std::string>(
+          5'000, [](auto i) { return fmt::format("value_{}", i * 7); }),
+  });
+  const auto nimbleFile = test::createNimbleFile(*rootPool_, input);
+  ASSERT_LE(nimbleFile.size(), 8 << 20);
+
+  // Segments smaller than the file put chunks and metadata across segments.
+  auto readFile = std::make_shared<SegmentedIOBufReadFile>(nimbleFile, 1'000);
+  ASSERT_GT(nimbleFile.size(), 4'000);
+  auto dataStats = std::make_shared<io::IoStatistics>();
+  auto metadataStats = std::make_shared<io::IoStatistics>();
+  io::ReaderOptions ioOptions(pool());
+  ioOptions.setDataIoStats(dataStats);
+  ioOptions.setMetadataIoStats(metadataStats);
+  ioOptions.setZeroCopyIOBufReads(true);
+  auto& ids = fileIds();
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      StringIdLease(ids, "zeroCopyLazyPreloadFile"),
+      std::make_shared<cache::ScanTracker>(
+          "zeroCopyLazyPreload", nullptr, 256 << 10),
+      StringIdLease(ids, "zeroCopyLazyPreloadGroup"),
+      dataStats,
+      nullptr,
+      /*executor=*/nullptr,
+      ioOptions,
+      FileIoContext{.pool = pool()});
+  ASSERT_TRUE(bufferedInput->zeroCopyIOBufReads());
+
+  // Filters c0, so c1 has no filter and loads lazily.
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintRange>(1'000, 2'000, false));
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
+  options.setFilePreloadThreshold(nimbleFile.size() + 1);
+
+  auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+                    ->createReader(std::move(bufferedInput), options);
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setRequestedType(asRowType(input->type()));
+  rowOptions.setLazyColumnIo(true);
+  auto rowReader = reader->createRowReader(rowOptions);
+
+  std::vector<int64_t> selectedRows;
+  for (int64_t row = 1'000; row <= 2'000; ++row) {
+    selectedRows.push_back(row);
+  }
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(
+          selectedRows.size(), [&](auto i) { return selectedRows[i]; }),
+      makeFlatVector<std::string>(
+          selectedRows.size(),
+          [&](auto i) { return fmt::format("value_{}", selectedRows[i] * 7); }),
+  });
+  VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
+  // next() reports scanned rows; the filter leaves 1'001 in result.
+  ASSERT_EQ(rowReader->next(10'000, result), 5'000);
+  ASSERT_EQ(result->size(), selectedRows.size());
+  velox::test::assertEqualVectors(expected, result);
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataStats->rawBytesRead(), nimbleFile.size());
+}
+
+// A tiny file preloads as IOBufs too, shared with the lazy clone the same
+// way. The whole read is one storage IO with no copy reads. Dropping the
+// readers frees every pool byte the read charged.
+TEST_F(SmallFilePreloadTest, tinyFilePreloadServesLazyColumns) {
+  auto input = makeRowVector({
+      makeFlatIdentityVector<int64_t>(50),
+      makeFlatVector<std::string>(
+          50, [](auto i) { return fmt::format("value_{}", i); }),
+  });
+  const auto nimbleFile = test::createNimbleFile(*rootPool_, input);
+  ASSERT_LT(
+      nimbleFile.size(),
+      static_cast<size_t>(dwio::common::DirectBufferedInput::kTinySize));
+
+  auto readFile = std::make_shared<SegmentedIOBufReadFile>(nimbleFile, 500);
+  auto dataStats = std::make_shared<io::IoStatistics>();
+  auto metadataStats = std::make_shared<io::IoStatistics>();
+  io::ReaderOptions ioOptions(pool());
+  ioOptions.setDataIoStats(dataStats);
+  ioOptions.setMetadataIoStats(metadataStats);
+  ioOptions.setZeroCopyIOBufReads(true);
+  auto& ids = fileIds();
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      StringIdLease(ids, "tinyLazyPreloadFile"),
+      std::make_shared<cache::ScanTracker>(
+          "tinyLazyPreload", nullptr, 256 << 10),
+      StringIdLease(ids, "tinyLazyPreloadGroup"),
+      dataStats,
+      nullptr,
+      /*executor=*/nullptr,
+      ioOptions,
+      FileIoContext{.pool = pool()});
+  ASSERT_TRUE(bufferedInput->zeroCopyIOBufReads());
+
+  // Filters c0, so c1 has no filter and loads lazily.
+  std::vector<int64_t> selectedRows;
+  for (int64_t row = 0; row < 50; ++row) {
+    if (row % 5 == 1) {
+      selectedRows.push_back(row);
+    }
+  }
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  scanSpec->childByName("c0")->setFilter(
+      std::make_unique<common::BigintValuesUsingBitmask>(
+          0, 49, selectedRows, /*nullAllowed=*/false));
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
+  options.setFilePreloadThreshold(nimbleFile.size() + 1);
+
+  auto expected = makeRowVector({
+      makeFlatVector<int64_t>(
+          selectedRows.size(), [&](auto i) { return selectedRows[i]; }),
+      makeFlatVector<std::string>(
+          selectedRows.size(),
+          [&](auto i) { return fmt::format("value_{}", selectedRows[i]); }),
+  });
+  VectorPtr result;
+  {
+    auto reader =
+        dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+            ->createReader(std::move(bufferedInput), options);
+    dwio::common::RowReaderOptions rowOptions;
+    rowOptions.setRequestedType(asRowType(input->type()));
+    rowOptions.setLazyColumnIo(true);
+    auto rowReader = reader->createRowReader(rowOptions);
+    result = BaseVector::create(asRowType(input->type()), 0, pool());
+    // next() reports scanned rows; the filter leaves 10 in result.
+    ASSERT_EQ(rowReader->next(10'000, result), 50);
+    ASSERT_EQ(result->size(), selectedRows.size());
+    velox::test::assertEqualVectors(expected, result);
+  }
+  result.reset();
+  expected.reset();
+  input.reset();
+  EXPECT_EQ(pool()->usedBytes(), 0);
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataStats->rawBytesRead(), nimbleFile.size());
+}
+
+// A caller may hand reader creation an already-preloaded DirectBufferedInput.
+// Reader creation keeps it instead of preloading twice, which would hit the
+// preload-once check.
+TEST_F(SmallFilePreloadTest, alreadyPreloadedInputSkipsPreload) {
+  auto input = makeRowVector({
+      makeFlatIdentityVector<int64_t>(5'000),
+      makeFlatVector<std::string>(
+          5'000, [](auto i) { return fmt::format("value_{}", i * 7); }),
+  });
+  const auto nimbleFile = test::createNimbleFile(*rootPool_, input);
+  ASSERT_LE(nimbleFile.size(), 8 << 20);
+
+  // Segments smaller than the file put chunks and metadata across segments.
+  auto readFile = std::make_shared<SegmentedIOBufReadFile>(nimbleFile, 1'000);
+  ASSERT_GT(nimbleFile.size(), 4'000);
+  auto dataStats = std::make_shared<io::IoStatistics>();
+  auto metadataStats = std::make_shared<io::IoStatistics>();
+  io::ReaderOptions ioOptions(pool());
+  ioOptions.setDataIoStats(dataStats);
+  ioOptions.setMetadataIoStats(metadataStats);
+  ioOptions.setZeroCopyIOBufReads(true);
+  auto& ids = fileIds();
+  auto bufferedInput = std::make_unique<dwio::common::DirectBufferedInput>(
+      readFile,
+      dwio::common::MetricsLog::voidLog(),
+      StringIdLease(ids, "alreadyPreloadedFile"),
+      std::make_shared<cache::ScanTracker>(
+          "alreadyPreloaded", nullptr, 256 << 10),
+      StringIdLease(ids, "alreadyPreloadedGroup"),
+      dataStats,
+      nullptr,
+      /*executor=*/nullptr,
+      ioOptions,
+      FileIoContext{.pool = pool()});
+  ASSERT_TRUE(bufferedInput->zeroCopyIOBufReads());
+  bufferedInput->preload();
+  ASSERT_TRUE(bufferedInput->preloaded());
+
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*input->type());
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setDataIoStats(dataStats);
+  options.setMetadataIoStats(metadataStats);
+  options.setFilePreloadThreshold(nimbleFile.size() + 1);
+
+  auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+                    ->createReader(std::move(bufferedInput), options);
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setRequestedType(asRowType(input->type()));
+  auto rowReader = reader->createRowReader(rowOptions);
+  VectorPtr result = BaseVector::create(asRowType(input->type()), 0, pool());
+  ASSERT_EQ(rowReader->next(10'000, result), 5'000);
+  velox::test::assertEqualVectors(input, result);
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataStats->rawBytesRead(), nimbleFile.size());
+}
+
 } // namespace
 } // namespace facebook::nimble

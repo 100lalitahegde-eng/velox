@@ -25,6 +25,7 @@
 
 #include "velox/buffer/Buffer.h"
 #include "velox/common/file/File.h"
+#include "velox/dwio/common/DirectBufferedInput.h"
 #include "velox/dwio/common/InputStream.h"
 #include "velox/dwio/common/Reader.h"
 #include "velox/dwio/nimble/common/SchemaSerialization.h"
@@ -232,16 +233,25 @@ TypePtr getFileSchema(
 }
 
 // Reads a small file fully in one storage round trip and returns a
-// BufferedInput backed by an owning in-memory ReadFile, so footer and stripe
-// reads are served from memory. Returns the original input unchanged when the
-// file is empty, over the threshold, or an AsyncDataCache is present.
+// BufferedInput that serves footer and stripe reads from memory. Returns the
+// original input unchanged when the file is empty, over the threshold,
+// already preloaded, or an AsyncDataCache is present.
+//
+// A DirectBufferedInput with zero-copy IOBuf reads preloads itself and keeps
+// the file's IOBufs. Other inputs are replaced by an owning in-memory ReadFile.
 std::unique_ptr<velox::dwio::common::BufferedInput> maybePreloadInput(
     std::unique_ptr<velox::dwio::common::BufferedInput> input,
     const velox::dwio::common::ReaderOptions& options) {
   const auto readFile = input->getReadFile();
   const auto fileSize = readFile->size();
   if (fileSize == 0 || fileSize > options.filePreloadThreshold() ||
-      options.cache() != nullptr) {
+      options.cache() != nullptr || input->preloaded()) {
+    return input;
+  }
+  if (auto* direct =
+          dynamic_cast<velox::dwio::common::DirectBufferedInput*>(input.get());
+      direct != nullptr && direct->zeroCopyIOBufReads()) {
+    direct->preload();
     return input;
   }
   auto buffer = velox::AlignedBuffer::allocateExact<char>(
@@ -264,6 +274,20 @@ std::unique_ptr<velox::dwio::common::BufferedInput> maybePreloadInput(
       std::make_shared<velox::InMemoryReadFile>(std::move(buffer)),
       velox::FileIoContext{.pool = &options.memoryPool()});
 }
+
+// Returns the file the tablet reads its metadata from: the preloaded bytes when
+// 'input' kept them, else the input's file.
+std::shared_ptr<ReadFile> tabletReadFile(
+    const velox::dwio::common::BufferedInput& input) {
+  if (const auto* direct =
+          dynamic_cast<const velox::dwio::common::DirectBufferedInput*>(
+              &input)) {
+    if (auto preloaded = direct->preloadedReadFile()) {
+      return preloaded;
+    }
+  }
+  return input.getReadFile();
+}
 } // namespace
 
 std::shared_ptr<ReaderBase> ReaderBase::create(
@@ -277,7 +301,7 @@ std::shared_ptr<ReaderBase> ReaderBase::create(
   tabletOptions.fileIoContext = input->getInputStream()->fileIoContext();
 
   auto tablet = TabletReader::create(
-      input->getReadFile(), &options.memoryPool(), tabletOptions);
+      tabletReadFile(*input), &options.memoryPool(), tabletOptions);
 
   auto* pool = &options.memoryPool();
   const auto& randomSkip = options.randomSkip();
