@@ -84,6 +84,53 @@ std::vector<ChargedIOBuf> readChargedIOBufs(
     IoStatistics& ioStats,
     uint64_t& readUs);
 
+/// A whole file held as the IOBufs the file returned, read without copying them
+/// again. Serves contiguous ranges that stay within one IOBuf segment, and
+/// ReadFile reads that copy across segments.
+class IOBufReadFile : public ReadFile {
+ public:
+  IOBufReadFile(ChargedIOBuf data, std::string name);
+
+  /// Returns the bytes at 'offset', up to 'length', that are contiguous in
+  /// memory. 'offset' must be less than size().
+  folly::Range<const char*> contiguousData(uint64_t offset, uint64_t length)
+      const;
+
+  std::string_view pread(
+      uint64_t offset,
+      uint64_t length,
+      void* buf,
+      const FileIoContext& context = {}) const override;
+
+  bool shouldCoalesce() const override {
+    return false;
+  }
+
+  uint64_t size() const override {
+    return size_;
+  }
+
+  uint64_t memoryUsage() const override {
+    return size_;
+  }
+
+  std::string getName() const override {
+    return name_;
+  }
+
+  uint64_t getNaturalReadSize() const override {
+    return size_;
+  }
+
+ private:
+  const ChargedIOBuf data_;
+  const std::string name_;
+  // Non-empty segments of 'data_' and the file offset each starts at.
+  std::vector<folly::ByteRange> segments_;
+  std::vector<uint64_t> segmentOffsets_;
+  uint64_t size_{0};
+};
+
 /// Loaded bytes for one region.
 struct LoadedBuffer {
   /// Read-only slice of the load's shared allocation. The consumer keeps the
@@ -284,7 +331,7 @@ class DirectBufferedInput : public BufferedInput {
   }
 
   virtual std::unique_ptr<BufferedInput> clone() const override {
-    return std::unique_ptr<DirectBufferedInput>(new DirectBufferedInput(
+    auto cloned = std::unique_ptr<DirectBufferedInput>(new DirectBufferedInput(
         input_,
         fileNum_,
         tracker_,
@@ -293,6 +340,16 @@ class DirectBufferedInput : public BufferedInput {
         ioStats_,
         executor_,
         options_));
+    if (preloadData_.has_value() && preloadData_->iobufFile != nullptr) {
+      // Shares the preloaded IOBufs with the clone, so a lazy input made after
+      // preload() serves its streams from them instead of reading the file
+      // again. Only the shared IOBuf file can be shared; pooled and tiny
+      // preloads stay with this input.
+      cloned->preloadData_.emplace();
+      cloned->preloadData_->size = preloadData_->size;
+      cloned->preloadData_->iobufFile = preloadData_->iobufFile;
+    }
+    return cloned;
   }
 
   memory::MemoryPool* pool() const {
@@ -310,6 +367,17 @@ class DirectBufferedInput : public BufferedInput {
   /// 'offset' < file size.
   folly::Range<const char*> preloadedData(uint64_t offset, uint64_t length)
       const;
+
+  /// Returns the preloaded file when preload() kept the file's IOBufs, else
+  /// nullptr. Lets readers that take a ReadFile, such as a footer reader, use
+  /// the preloaded bytes instead of reading the file again. The file holds
+  /// charges against pool(), so it must not outlive the pool.
+  std::shared_ptr<ReadFile> preloadedReadFile() const {
+    if (!preloadData_.has_value()) {
+      return nullptr;
+    }
+    return preloadData_->iobufFile;
+  }
 
   /// Returns the CoalescedLoad that contains the correlated loads for
   /// 'stream' or nullptr if none. Returns nullptr on all but first
@@ -404,11 +472,13 @@ class DirectBufferedInput : public BufferedInput {
       streamToCoalescedLoad_;
 
   // Preloaded file data read in a single IO by preload(). Exactly one of
-  // 'tinyData' or 'data' is populated: 'tinyData' when the file size <=
+  // 'tinyData', 'iobufFile' or 'data' is populated: 'iobufFile' when the file
+  // is read with zero-copy IOBuf reads, 'tinyData' for other files of size <=
   // kTinySize, 'data' (non-contiguous allocation) otherwise.
   struct PreloadData {
     memory::Allocation data;
     std::string tinyData;
+    std::shared_ptr<IOBufReadFile> iobufFile;
     uint64_t size;
   };
   std::optional<PreloadData> preloadData_;

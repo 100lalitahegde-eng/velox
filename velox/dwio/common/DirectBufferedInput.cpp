@@ -16,6 +16,8 @@
 
 #include "velox/dwio/common/DirectBufferedInput.h"
 
+#include <algorithm>
+#include <cstring>
 #include <optional>
 
 #include <folly/container/F14Map.h>
@@ -130,6 +132,49 @@ std::vector<ChargedIOBuf> readChargedIOBufs(
     result[i].data = std::move(iobufs[i]);
   }
   return result;
+}
+
+IOBufReadFile::IOBufReadFile(ChargedIOBuf data, std::string name)
+    : data_(std::move(data)), name_(std::move(name)) {
+  for (const auto segment : data_.data) {
+    if (segment.empty()) {
+      continue;
+    }
+    segments_.push_back(segment);
+    segmentOffsets_.push_back(size_);
+    size_ += segment.size();
+  }
+}
+
+folly::Range<const char*> IOBufReadFile::contiguousData(
+    uint64_t offset,
+    uint64_t length) const {
+  VELOX_CHECK_LT(offset, size_, "Offset exceeds preloaded size");
+  const auto index =
+      std::upper_bound(segmentOffsets_.begin(), segmentOffsets_.end(), offset) -
+      segmentOffsets_.begin() - 1;
+  const auto& segment = segments_[index];
+  const auto offsetInSegment = offset - segmentOffsets_[index];
+  return {
+      reinterpret_cast<const char*>(segment.data()) + offsetInSegment,
+      std::min<uint64_t>(length, segment.size() - offsetInSegment)};
+}
+
+std::string_view IOBufReadFile::pread(
+    uint64_t offset,
+    uint64_t length,
+    void* buf,
+    const FileIoContext& /*context*/) const {
+  VELOX_CHECK_LE(offset + length, size_, "Read past the end of {}", name_);
+  bytesRead_ += length;
+  auto* out = static_cast<char*>(buf);
+  uint64_t copied{0};
+  while (copied < length) {
+    const auto range = contiguousData(offset + copied, length - copied);
+    std::memcpy(out + copied, range.data(), range.size());
+    copied += range.size();
+  }
+  return {out, length};
 }
 
 std::unique_ptr<SeekableInputStream> DirectBufferedInput::enqueue(
@@ -471,27 +516,47 @@ void fillFromSource(
 void DirectBufferedInput::preload() {
   VELOX_CHECK(!preloadData_.has_value(), "preload() called more than once");
   VELOX_CHECK(requests_.empty(), "preload() must be called before enqueue()");
-  preloadData_.emplace();
-  preloadData_->size = fileSize_;
+  // Zero-copy reads keep the file's buffers without allocating pool pages, so
+  // they also cover tiny files: otherwise a footer reader would read a tiny
+  // file from the file again.
+  const bool zeroCopy = fileSize_ > 0 && zeroCopyIOBufReads();
   uint64_t storageReadUs{0};
-  {
+  // Build the data locally and publish it only after the read succeeds, so a
+  // throwing read leaves preloaded() false instead of reporting empty buffers.
+  PreloadData data;
+  data.size = fileSize_;
+  if (zeroCopy) {
+    const Region region{0, fileSize_};
+    auto iobufs = readChargedIOBufs(
+        *input_,
+        folly::Range<const Region*>(&region, 1),
+        pool_,
+        *ioStatistics_,
+        storageReadUs);
+    data.iobufFile = std::make_shared<IOBufReadFile>(
+        std::move(iobufs.front()), input_->getName());
+  } else {
     MicrosecondWallTimer timer(&storageReadUs);
     if (fileSize_ <= kTinySize) {
-      preloadData_->tinyData.resize(fileSize_);
-      input_->read(preloadData_->tinyData.data(), fileSize_, 0, LogType::FILE);
+      data.tinyData.resize(fileSize_);
+      input_->read(data.tinyData.data(), fileSize_, 0, LogType::FILE);
     } else {
       const auto numPages = memory::AllocationTraits::numPages(fileSize_);
-      pool_->allocateNonContiguous(numPages, preloadData_->data);
+      pool_->allocateNonContiguous(numPages, data.data);
       std::vector<folly::Range<char*>> buffers;
-      appendRanges(preloadData_->data, fileSize_, buffers);
+      appendRanges(data.data, fileSize_, buffers);
       input_->read(buffers, 0, LogType::FILE);
     }
   }
+  preloadData_.emplace(std::move(data));
   ioStatistics_->read().increment(fileSize_);
-  ioStatistics_->incRawBytesRead(fileSize_);
+  // vread() counts the raw bytes and the scan time itself.
+  if (!zeroCopy) {
+    ioStatistics_->incRawBytesRead(fileSize_);
+    ioStatistics_->incTotalScanTimeNs(storageReadUs * 1'000);
+  }
   ioStatistics_->queryThreadIoLatencyUs().increment(storageReadUs);
   ioStatistics_->storageReadLatencyUs().increment(storageReadUs);
-  ioStatistics_->incTotalScanTimeNs(storageReadUs * 1'000);
 }
 
 folly::Range<const char*> DirectBufferedInput::preloadedData(
@@ -502,6 +567,9 @@ folly::Range<const char*> DirectBufferedInput::preloadedData(
   VELOX_CHECK_LT(offset, preloadData_->size, "Offset exceeds preloaded size");
   const auto available =
       std::min<uint64_t>(length, preloadData_->size - offset);
+  if (preloadData_->iobufFile != nullptr) {
+    return preloadData_->iobufFile->contiguousData(offset, available);
+  }
   if (preloadData_->data.numPages() == 0) {
     return {preloadData_->tinyData.data() + offset, available};
   }

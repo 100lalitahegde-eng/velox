@@ -1711,4 +1711,141 @@ TEST_F(DirectBufferedInputTest, zeroCopyIOBufReadsExceedPoolCapacity) {
   EXPECT_EQ(pool->usedBytes(), 0);
 }
 
+// preload() keeps the file's IOBufs: streams and the preloaded file serve bytes
+// from them, and the pool is charged for the buffers until the input goes away.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreload) {
+  constexpr uint64_t kFileSize = 100'000;
+  constexpr uint64_t kSegmentSize = 1'000;
+  const auto content = makeContent(kFileSize);
+  auto readFile =
+      std::make_shared<ChainedIOBufReadFile>(content, kSegmentSize, true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  input->preload();
+  ASSERT_TRUE(input->preloaded());
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+  EXPECT_EQ(dataIoStats_->rawBytesRead(), kFileSize);
+  EXPECT_EQ(dataIoStats_->zeroCopySegmentBytes().sum(), kFileSize);
+  EXPECT_GE(pool_->usedBytes(), kFileSize);
+
+  // A stream gets one segment per Next().
+  constexpr uint64_t kOffset = 2'500;
+  constexpr uint64_t kLength = 3'000;
+  auto stream = input->enqueue({kOffset, kLength}, nullptr);
+  std::string streamed;
+  while (auto next = getNext(*stream)) {
+    EXPECT_LE(next->size(), kSegmentSize);
+    streamed += *next;
+  }
+  EXPECT_EQ(streamed, content.substr(kOffset, kLength));
+
+  // The preloaded file copies across segments.
+  const auto file = input->preloadedReadFile();
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->size(), kFileSize);
+  EXPECT_EQ(
+      file->pread(kFileSize - 1'500, 1'500), content.substr(kFileSize - 1'500));
+  VELOX_ASSERT_THROW(file->pread(kFileSize - 10, 11), "Read past the end");
+
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+
+  // The preloaded file shares the buffers, so they stay charged while it lives.
+  stream.reset();
+  input.reset();
+  EXPECT_GE(pool_->usedBytes(), kFileSize);
+  EXPECT_EQ(file->pread(0, 10), content.substr(0, 10));
+}
+
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreloadReleasesCharge) {
+  const auto content = makeContent(100'000);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/false);
+  {
+    auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+    input->preload();
+    EXPECT_EQ(pool_->usedBytes(), readFile->lastBufferBytes());
+  }
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// A throwing preload() leaves the input not preloaded and nothing charged.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreloadFailure) {
+  const auto content = makeContent(100'000);
+  auto readFile =
+      std::make_shared<SharedBufferIOBufReadFile>(content, /*failReads=*/true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  VELOX_ASSERT_THROW(input->preload(), "Injected read failure");
+  EXPECT_FALSE(input->preloaded());
+  EXPECT_EQ(input->preloadedReadFile(), nullptr);
+  EXPECT_EQ(pool_->usedBytes(), 0);
+}
+
+// A tiny file read with zero-copy IOBuf reads also keeps the file's IOBufs,
+// so a footer reader uses the preloaded file instead of reading it again.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreloadTinyFile) {
+  const auto content = makeContent(1'000);
+  auto readFile = std::make_shared<ChainedIOBufReadFile>(
+      content, /*segmentSize=*/1'000, /*zeroCopy=*/true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  input->preload();
+  ASSERT_TRUE(input->preloaded());
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+
+  const auto file = input->preloadedReadFile();
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->size(), content.size());
+  EXPECT_EQ(file->pread(0, content.size()), content);
+
+  auto stream = input->enqueue({100, 200}, nullptr);
+  EXPECT_EQ(getNext(*stream), content.substr(100, 200));
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+}
+
+// A clone made after preload() shares the preloaded IOBufs: its streams read
+// them without touching the file, even after the original goes away.
+TEST_F(DirectBufferedInputTest, zeroCopyIOBufPreloadCloneSharesFile) {
+  constexpr uint64_t kFileSize = 100'000;
+  const auto content = makeContent(kFileSize);
+  auto readFile = std::make_shared<ChainedIOBufReadFile>(
+      content, /*segmentSize=*/1'000, /*zeroCopy=*/true);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  input->preload();
+
+  auto clonedBase = input->clone();
+  auto* cloned = static_cast<DirectBufferedInput*>(clonedBase.get());
+  ASSERT_TRUE(cloned->preloaded());
+  const auto file = cloned->preloadedReadFile();
+  ASSERT_NE(file, nullptr);
+  EXPECT_EQ(file->pread(0, 10), content.substr(0, 10));
+
+  auto stream = cloned->enqueue({2'500, 3'000}, nullptr);
+  std::string streamed;
+  while (auto next = getNext(*stream)) {
+    streamed += *next;
+  }
+  EXPECT_EQ(streamed, content.substr(2'500, 3'000));
+  EXPECT_EQ(readFile->numIOBufReads(), 1);
+  EXPECT_EQ(readFile->numCopyReads(), 0);
+
+  input.reset();
+  auto afterReset = cloned->enqueue({0, 100}, nullptr);
+  EXPECT_EQ(getNext(*afterReset), content.substr(0, 100));
+}
+
+// Without zero-copy reads, preload() copies into pool memory and has no
+// preloaded file.
+TEST_F(DirectBufferedInputTest, preloadWithoutZeroCopyHasNoReadFile) {
+  const auto content = makeContent(100'000);
+  auto readFile = std::make_shared<InMemoryReadFile>(content);
+  auto input = makeZeroCopyInput(readFile, pool_.get(), 1 << 20);
+  ASSERT_FALSE(input->zeroCopyIOBufReads());
+  input->preload();
+  EXPECT_EQ(input->preloadedReadFile(), nullptr);
+  auto stream = input->enqueue({10, 100}, nullptr);
+  EXPECT_EQ(getNext(*stream), content.substr(10, 100));
+}
+
 } // namespace
