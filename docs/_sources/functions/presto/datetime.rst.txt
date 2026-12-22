@@ -152,11 +152,12 @@ setting and any session time zone::
     SELECT hour(TIMESTAMP '2027-03-14 02:30 UTC', 'UTC');           -- 2
     SELECT hour(TIMESTAMP '2027-03-14 02:30 UTC', 'Asia/Kolkata');  -- 8
 
-``zone`` is a constant zone name or offset such as ``+05:30``. A NULL
-``zone`` makes the result NULL. An unknown ``zone`` is an error once the
-function reads a value in it or labels its result with it. ``date_add`` and
-``date_trunc`` label their result with ``zone``, so they fail on an unknown
-``zone`` for every unit.
+``zone`` is a zone name or offset such as ``+05:30``. It may be any VARCHAR
+expression, such as a column, so each row is read in its own zone. A NULL
+``zone`` makes the result NULL for that row. An unknown ``zone`` is an error
+for each row that reads a value in it or labels its result with it. ``TRY``
+turns those rows into NULL. ``date_add`` and ``date_trunc`` label their result
+with ``zone``, so they fail on an unknown ``zone`` for every unit.
 
 .. function:: at_timezone(value, zone)
 
