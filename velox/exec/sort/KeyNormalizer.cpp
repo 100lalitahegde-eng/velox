@@ -15,119 +15,222 @@
  */
 #include "velox/exec/sort/KeyNormalizer.h"
 
-#include <string>
+#include <cstring>
+#include <vector>
 
-#include "velox/common/memory/HashStringAllocator.h"
 #include "velox/exec/RowContainer.h"
+#include "velox/serializers/KeyEncoder.h"
 
 namespace facebook::velox::exec {
 
 namespace {
 
-// Reads key 'index' of 'row' and encodes it into 'entry'.
-template <typename T>
-FOLLY_ALWAYS_INLINE void normalizeRowKey(
-    const KeyNormalizer& normalizer,
+struct PackedKey {
+  TypeKind kind;
+  RowColumn column;
+  bool hasNullByte;
+  CompareFlags compareFlags;
+};
+
+// Encodes 'key' of 'row' into 'out[offset .. payloadBytes)' and advances
+// 'offset'. Returns true if the entire key (including null marker and string
+// terminator) fit in 'payloadBytes'; returns false if the key was truncated or
+// did not fit.
+FOLLY_ALWAYS_INLINE bool encodePackedRowCell(
+    const RowContainer& container,
+    const PackedKey& key,
+    const char* row,
+    bool isNull,
+    uint8_t* out,
+    uint32_t payloadBytes,
+    uint32_t& offset,
+    BufferPtr& stringStorage) {
+  if (!isNull && is_string_kind(key.kind)) {
+    const uint32_t nullBytes = key.hasNullByte ? 1u : 0u;
+    const uint32_t maxInputBytes = (payloadBytes > offset + nullBytes)
+        ? (payloadBytes - offset - nullBytes)
+        : 0u;
+    bool truncated{false};
+    // Even when maxInputBytes == 0 (only 1 byte left for the non-null marker),
+    // still call KeyEncoder::encode with an empty view so it writes the
+    // non-null marker before returning false; otherwise zero-padding could
+    // collide with a NULL cell (0x00) at the same offset.
+    const StringView value = maxInputBytes > 0
+        ? container.extractStringView(
+              row, key.column, stringStorage, truncated, maxInputBytes)
+        : StringView{};
+    const bool fullEncoded = serializer::KeyEncoder::encode(
+        key.kind,
+        &value,
+        /*isNull=*/false,
+        key.hasNullByte,
+        key.compareFlags.ascending,
+        key.compareFlags.nullsFirst,
+        out,
+        offset,
+        payloadBytes);
+    VELOX_DCHECK(!truncated || !fullEncoded);
+    return fullEncoded && !truncated;
+  }
+  return serializer::KeyEncoder::encode(
+      key.kind,
+      row + key.column.offset(),
+      isNull,
+      key.hasNullByte,
+      key.compareFlags.ascending,
+      key.compareFlags.nullsFirst,
+      out,
+      offset,
+      payloadBytes);
+}
+
+FOLLY_ALWAYS_INLINE void swapWords(char* entry, uint32_t normalizedBufferSize) {
+  auto* word = reinterpret_cast<uint64_t*>(entry);
+  for (uint32_t bytes = normalizedBufferSize; bytes != 0;
+       bytes -= static_cast<uint32_t>(NormalizedKeyLayout::kAlignment)) {
+    *word = __builtin_bswap64(*word);
+    ++word;
+  }
+}
+
+void normalizePackedRows(
     const NormalizedKeyLayout& layout,
+    const RowContainer& container,
+    std::span<char* const> rows,
+    char* entries) {
+  const auto entrySize = layout.entrySize;
+  const uint32_t numKeys = layout.numNormalizedKeys;
+  const uint32_t payloadBytes = layout.packedPayloadSize();
+
+  std::vector<PackedKey> keys;
+  keys.reserve(numKeys);
+  for (uint32_t key{0}; key < numKeys; ++key) {
+    keys.emplace_back(
+        container.keyTypes()[key]->kind(),
+        container.columnAt(key),
+        layout.normalizedKeyHasNullByte[key],
+        layout.compareFlags[key]);
+  }
+
+  BufferPtr stringStorage;
+  for (size_t i{0}; i < rows.size(); ++i) {
+    char* row = rows[i];
+    char* entry = entries + entrySize * i;
+    auto* out = reinterpret_cast<uint8_t*>(entry);
+    uint32_t offset{0};
+    uint8_t completeKeys{0};
+    for (const auto& key : keys) {
+      const bool isNull =
+          key.hasNullByte && RowContainer::isNullAt(row, key.column);
+      if (!encodePackedRowCell(
+              container,
+              key,
+              row,
+              isNull,
+              out,
+              payloadBytes,
+              offset,
+              stringStorage)) {
+        break;
+      }
+      ++completeKeys;
+      if (offset >= payloadBytes) {
+        break;
+      }
+    }
+    if (offset < payloadBytes) {
+      std::memset(out + offset, 0, payloadBytes - offset);
+    }
+    if (layout.hasCompleteKeysFooter) {
+      out[payloadBytes] = completeKeys;
+    }
+    swapWords(entry, layout.normalizedBufferSize);
+    *reinterpret_cast<char**>(entry + layout.normalizedBufferSize) = row;
+  }
+}
+
+} // namespace
+
+template <typename T>
+FOLLY_ALWAYS_INLINE void KeyNormalizer::normalizeFixedKey(
     uint32_t index,
     const RowColumn& rowColumn,
     char* row,
-    char* entry) {
+    char* entry) const {
   std::optional<T> value;
-  if (!layout.normalizedKeyHasNullByte[index] ||
+  if (!layout_.normalizedKeyHasNullByte[index] ||
       !RowContainer::isNullAt(row, rowColumn)) {
     value = *(reinterpret_cast<T*>(row + rowColumn.offset()));
   } else {
     value = std::nullopt;
   }
-  normalizer.encodeKey(index, value, entry);
+  encodeKey(index, value, entry);
 }
 
-// Reads string key 'index' of 'row' and encodes it into 'entry'. The encoder
-// reads strings as one piece of memory, so the first bytes of a string the
-// container stores in pieces are copied into one piece first.
-template <>
-FOLLY_ALWAYS_INLINE void normalizeRowKey<StringView>(
-    const KeyNormalizer& normalizer,
-    const NormalizedKeyLayout& layout,
+FOLLY_ALWAYS_INLINE void KeyNormalizer::normalizeStringKey(
+    const RowContainer& container,
     uint32_t index,
     const RowColumn& rowColumn,
     char* row,
-    char* entry) {
-  // A null.
-  if (layout.normalizedKeyHasNullByte[index] &&
+    char* entry,
+    BufferPtr& stringStorage) const {
+  if (layout_.normalizedKeyHasNullByte[index] &&
       RowContainer::isNullAt(row, rowColumn)) {
-    normalizer.encodeKey<StringView>(index, std::nullopt, entry);
+    encodeKey<StringView>(index, std::nullopt, entry);
     return;
   }
-
-  // A string inline or in one piece.
-  const auto value =
-      *reinterpret_cast<const StringView*>(row + rowColumn.offset());
-  if (value.isInline() ||
-      HashStringAllocator::headerOf(value.data())->size() >= value.size()) {
-    normalizer.encodeKey<StringView>(index, value, entry);
-    return;
-  }
-
-  // A string in pieces: copy as many bytes as the key holds.
-  const auto prefixSize =
-      std::min<uint32_t>(value.size(), layout.encodeSizes[index]);
-  std::string prefix(prefixSize, '\0');
-  HashStringAllocator::InputStream stream(
-      HashStringAllocator::headerOf(value.data()));
-  stream.ByteInputStream::readBytes(prefix.data(), prefixSize);
-  normalizer.encodeKey<StringView>(
-      index, StringView(prefix.data(), prefixSize), entry);
+  const uint32_t maxStringBytes = layout_.encodeSizes[index] -
+      (layout_.normalizedKeyHasNullByte[index] ? 1u : 0u);
+  bool truncated{false};
+  const auto value = maxStringBytes > 0
+      ? container.extractStringView(
+            row, rowColumn, stringStorage, truncated, maxStringBytes)
+      : StringView{};
+  encodeKey<StringView>(index, value, entry);
 }
 
-FOLLY_ALWAYS_INLINE void normalizeRowKey(
+FOLLY_ALWAYS_INLINE void KeyNormalizer::normalizeRowKey(
+    const RowContainer& container,
     TypeKind typeKind,
-    const KeyNormalizer& normalizer,
-    const NormalizedKeyLayout& layout,
     uint32_t index,
     const RowColumn& rowColumn,
     char* row,
-    char* entry) {
+    char* entry,
+    BufferPtr& stringStorage) const {
   switch (typeKind) {
     case TypeKind::SMALLINT: {
-      normalizeRowKey<int16_t>(
-          normalizer, layout, index, rowColumn, row, entry);
+      normalizeFixedKey<int16_t>(index, rowColumn, row, entry);
       return;
     }
     case TypeKind::INTEGER: {
-      normalizeRowKey<int32_t>(
-          normalizer, layout, index, rowColumn, row, entry);
+      normalizeFixedKey<int32_t>(index, rowColumn, row, entry);
       return;
     }
     case TypeKind::BIGINT: {
-      normalizeRowKey<int64_t>(
-          normalizer, layout, index, rowColumn, row, entry);
+      normalizeFixedKey<int64_t>(index, rowColumn, row, entry);
       return;
     }
     case TypeKind::REAL: {
-      normalizeRowKey<float>(normalizer, layout, index, rowColumn, row, entry);
+      normalizeFixedKey<float>(index, rowColumn, row, entry);
       return;
     }
     case TypeKind::DOUBLE: {
-      normalizeRowKey<double>(normalizer, layout, index, rowColumn, row, entry);
+      normalizeFixedKey<double>(index, rowColumn, row, entry);
       return;
     }
     case TypeKind::TIMESTAMP: {
-      normalizeRowKey<Timestamp>(
-          normalizer, layout, index, rowColumn, row, entry);
+      normalizeFixedKey<Timestamp>(index, rowColumn, row, entry);
       return;
     }
     case TypeKind::HUGEINT: {
-      normalizeRowKey<int128_t>(
-          normalizer, layout, index, rowColumn, row, entry);
+      normalizeFixedKey<int128_t>(index, rowColumn, row, entry);
       return;
     }
     case TypeKind::VARCHAR:
       [[fallthrough]];
     case TypeKind::VARBINARY: {
-      normalizeRowKey<StringView>(
-          normalizer, layout, index, rowColumn, row, entry);
+      normalizeStringKey(
+          container, index, rowColumn, row, entry, stringStorage);
       return;
     }
     default:
@@ -135,32 +238,42 @@ FOLLY_ALWAYS_INLINE void normalizeRowKey(
   }
 }
 
-} // namespace
-
-void KeyNormalizer::normalizeRows(
+void KeyNormalizer::normalizeFixedRows(
     const RowContainer& container,
     std::span<char* const> rows,
     char* entries) const {
   const auto entrySize = layout_.entrySize;
-  for (size_t i = 0; i < rows.size(); ++i) {
+  BufferPtr stringStorage;
+  for (size_t i{0}; i < rows.size(); ++i) {
     char* row = rows[i];
     char* entry = entries + entrySize * i;
 
     // Encode the normalized keys of the row.
-    for (uint32_t key = 0; key < layout_.numNormalizedKeys; ++key) {
+    for (uint32_t key{0}; key < layout_.numNormalizedKeys; ++key) {
       normalizeRowKey(
+          container,
           container.keyTypes()[key]->kind(),
-          *this,
-          layout_,
           key,
           container.columnAt(key),
           row,
-          entry);
+          entry,
+          stringStorage);
     }
     finishEntry(entry);
 
     // Store the row pointer after the normalized keys.
     *reinterpret_cast<char**>(entry + layout_.normalizedBufferSize) = row;
+  }
+}
+
+void KeyNormalizer::normalizeRows(
+    const RowContainer& container,
+    std::span<char* const> rows,
+    char* entries) const {
+  if (layout_.packed) {
+    normalizePackedRows(layout_, container, rows, entries);
+  } else {
+    normalizeFixedRows(container, rows, entries);
   }
 }
 
