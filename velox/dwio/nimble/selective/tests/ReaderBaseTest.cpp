@@ -513,6 +513,60 @@ TEST_P(ReaderBaseTest, equivalentAcrossModes) {
       direct->tablet().tabletRowCount(), fromCache->tablet().tabletRowCount());
 }
 
+// With fileColumnNamesReadAsLowerCase, the file fields read under lowercase
+// names at every nesting level, as in the DWRF reader. Map keys are data and
+// keep their case.
+TEST_P(ReaderBaseTest, fileColumnNamesReadAsLowerCase) {
+  const auto mapValue = velox::ROW("MapValue", velox::BIGINT());
+  const auto fileType = velox::ROW({
+      {"Id", velox::BIGINT()},
+      {"Nested", velox::ROW({"InnerA", "innerB"}, velox::BIGINT())},
+      {"Items", velox::ARRAY(velox::ROW("ElementField", velox::BIGINT()))},
+      {"Props", velox::MAP(velox::VARCHAR(), mapValue)},
+  });
+  velox::test::VectorMaker vectorMaker(pool_.get());
+  const auto bigints = [&]() {
+    return vectorMaker.flatVector<int64_t>({0, 1});
+  };
+  const auto data = vectorMaker.rowVector(
+      fileType->names(),
+      {bigints(),
+       vectorMaker.rowVector({"InnerA", "innerB"}, {bigints(), bigints()}),
+       vectorMaker.arrayVector(
+           {0, 1}, vectorMaker.rowVector({"ElementField"}, {bigints()})),
+       vectorMaker.mapVector(
+           {0, 1},
+           vectorMaker.flatVector<velox::StringView>({"KeyA", "KeyB"}),
+           vectorMaker.rowVector({"MapValue"}, {bigints()}))});
+  std::string file;
+  auto writer = std::make_unique<Writer>(
+      fileType,
+      std::make_unique<velox::InMemoryWriteFile>(&file),
+      *pool_,
+      WriterOptions{});
+  writer->write(data);
+  writer->close();
+
+  auto readerOpts = makeReaderOptions();
+  readerOpts.setFileColumnNamesReadAsLowerCase(true);
+  const auto expectedType = velox::ROW({
+      {"id", velox::BIGINT()},
+      {"nested", velox::ROW({"innera", "innerb"}, velox::BIGINT())},
+      {"items", velox::ARRAY(velox::ROW("elementfield", velox::BIGINT()))},
+      {"props",
+       velox::MAP(velox::VARCHAR(), velox::ROW("mapvalue", velox::BIGINT()))},
+  });
+  EXPECT_EQ(
+      createReaderBase(file, readerOpts)->fileSchema()->toString(),
+      expectedType->toString());
+
+  // Without the option the names stay as written, also when a lowercase read
+  // used the cached tablet first.
+  EXPECT_EQ(
+      createReaderBase(file, makeReaderOptions())->fileSchema()->toString(),
+      fileType->toString());
+}
+
 // In field-ID mode, the file fields take the names of the table fields with
 // their field IDs, below every kind of Nimble node. A file field that no table
 // field has takes a name that no table field has. A file without field IDs
