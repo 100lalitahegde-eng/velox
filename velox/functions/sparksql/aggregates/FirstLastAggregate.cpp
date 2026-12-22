@@ -17,6 +17,7 @@
 #include <string>
 
 #include "velox/expression/FunctionSignature.h"
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/aggregates/SimpleNumericAggregate.h"
 #include "velox/functions/lib/aggregates/SingleValueAccumulator.h"
 
@@ -431,8 +432,8 @@ class LastAggregate : public FirstLastAggregateBase<numeric, TData> {
 } // namespace
 
 template <template <bool B1, typename T, bool B2> class TClass, bool ignoreNull>
-AggregateRegistrationResult registerFirstLast(
-    const std::string& name,
+std::vector<AggregateRegistrationResult> registerFirstLast(
+    const std::vector<std::string>& names,
     bool withCompanionFunctions,
     bool overwrite) {
   std::vector<std::shared_ptr<AggregateFunctionSignature>> signatures = {
@@ -454,9 +455,9 @@ AggregateRegistrationResult registerFirstLast(
           .build());
 
   return registerAggregateFunction(
-      name,
+      names,
       std::move(signatures),
-      [name](
+      [name = names.front()](
           core::AggregationNode::Step step,
           const std::vector<TypePtr>& argTypes,
           const TypePtr& resultType,
@@ -519,13 +520,17 @@ void registerFirstLastAggregates(
     bool withCompanionFunctions,
     bool overwrite) {
   registerFirstLast<FirstAggregate, false>(
-      prefix + "first", withCompanionFunctions, overwrite);
+      prefixedNames(prefix, {"first", "first_value"}),
+      withCompanionFunctions,
+      overwrite);
   registerFirstLast<FirstAggregate, true>(
-      prefix + "first_ignore_null", withCompanionFunctions, overwrite);
+      {prefix + "first_ignore_null"}, withCompanionFunctions, overwrite);
   registerFirstLast<LastAggregate, false>(
-      prefix + "last", withCompanionFunctions, overwrite);
+      prefixedNames(prefix, {"last", "last_value"}),
+      withCompanionFunctions,
+      overwrite);
   registerFirstLast<LastAggregate, true>(
-      prefix + "last_ignore_null", withCompanionFunctions, overwrite);
+      {prefix + "last_ignore_null"}, withCompanionFunctions, overwrite);
 }
 
 } // namespace facebook::velox::functions::aggregate::sparksql

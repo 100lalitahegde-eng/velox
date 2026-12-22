@@ -197,6 +197,13 @@ TEST_F(AverageAggregationTest, avgTinyint) {
   assertQuery(plan, "SELECT c0, c1, avg(c1) OVER (PARTITION BY c0) FROM tmp");
 }
 
+TEST_F(AverageAggregationTest, alias) {
+  AggregationTester(*this)
+      .inputs(makeRowVector({makeFlatVector<int32_t>({1, 2, 3, 6})}))
+      .aggregates({"spark_mean(c0)"})
+      .assertResults(makeRowVector({makeFlatVector<double>({3.0})}));
+}
+
 TEST_F(AverageAggregationTest, avgDecimal) {
   const int64_t kRescale = DecimalUtil::kPowersOfTen[4];
   // Short decimal aggregation.

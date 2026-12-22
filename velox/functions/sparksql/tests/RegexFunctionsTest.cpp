@@ -218,6 +218,13 @@ TEST_F(RegexFunctionsTest, allowSimpleConstantRegex) {
   EXPECT_EQ(rlike("a", "a*"), true);
   EXPECT_EQ(rlike("b", "a*"), true);
   EXPECT_EQ(rlike("b", "a+"), false);
+  EXPECT_EQ(
+      evaluateOnce<bool>("regexp(c0, 'a*')", std::optional<std::string>("a")),
+      true);
+  EXPECT_EQ(
+      evaluateOnce<bool>(
+          "regexp_like(c0, 'a*')", std::optional<std::string>("a")),
+      true);
   EXPECT_EQ(rlike("a", "^[ab]*$"), true);
   EXPECT_EQ(rlike(std::nullopt, "a*"), std::nullopt);
 }

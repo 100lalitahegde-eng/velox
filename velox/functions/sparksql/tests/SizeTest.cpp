@@ -90,6 +90,11 @@ TEST_F(SizeTest, size) {
   auto mapVector = makeMapVector<int64_t, int64_t>(
       numRows, sizeAt, valueAt, valueAt, nullEvery(1));
   testSize(mapVector, numRows);
+  EXPECT_EQ(
+      evaluateOnce<int32_t>(
+          "cardinality(c0, false)",
+          makeRowVector({makeArrayVectorFromJson<int64_t>({"[1, 2, 3]"})})),
+      3);
 }
 
 TEST_F(SizeTest, flatMap) {

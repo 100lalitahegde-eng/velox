@@ -138,9 +138,10 @@ class MapSizeFunction : public exec::VectorFunction {
 } // namespace
 
 void registerSize(const std::string& prefix) {
-  registerFunction<Size, int32_t, Array<Any>, bool>({prefix + "size"});
+  const auto sizeNames = prefixedNames(prefix, {"size", "cardinality"});
+  registerFunction<Size, int32_t, Array<Any>, bool>(sizeNames);
   exec::registerVectorFunction(
-      prefix + "size",
+      sizeNames,
       {exec::FunctionSignatureBuilder()
            .typeVariable("K")
            .typeVariable("V")

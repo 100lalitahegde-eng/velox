@@ -169,6 +169,10 @@ class RemainderTest : public SparkFunctionBaseTest {
 
 TEST_F(RemainderTest, int8) {
   EXPECT_EQ(1, remainder<int8_t>(1, 3));
+  EXPECT_EQ(
+      evaluateOnce<int8_t>(
+          "mod(c0, c1)", std::optional<int8_t>(1), std::optional<int8_t>(3)),
+      1);
   EXPECT_EQ(-1, remainder<int8_t>(-1, 3));
   EXPECT_EQ(1, remainder<int8_t>(3, -2));
   EXPECT_EQ(-1, remainder<int8_t>(-1, -3));
@@ -421,6 +425,7 @@ class ArithmeticTest : public SparkFunctionBaseTest {
 
 TEST_F(ArithmeticTest, unaryMinus) {
   EXPECT_EQ(unaryminus<int8_t>(1), -1);
+  EXPECT_EQ(evaluateOnce<int8_t>("negative(c0)", std::optional<int8_t>(1)), -1);
   EXPECT_EQ(unaryminus<int16_t>(2), -2);
   EXPECT_EQ(unaryminus<int32_t>(3), -3);
   EXPECT_EQ(unaryminus<int64_t>(4), -4);
@@ -639,6 +644,8 @@ TEST_F(CeilFloorTest, limits) {
   EXPECT_EQ(1, ceil<int64_t>(1));
   EXPECT_EQ(-1, ceil<int64_t>(-1));
   EXPECT_EQ(3, ceil<double>(2.878));
+  EXPECT_EQ(
+      evaluateOnce<int64_t>("ceiling(c0)", std::optional<double>(2.878)), 3);
   EXPECT_EQ(2, floor<double>(2.878));
   EXPECT_EQ(1, floor<double>(1.5678));
   EXPECT_EQ(
