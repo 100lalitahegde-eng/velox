@@ -243,5 +243,35 @@ TEST(PaimonSpecialFieldsTest, invalidFieldIds) {
       "(0 vs. 1) Paimon field IDs must have one tree per field of a row");
 }
 
+TEST(PaimonSpecialFieldsTest, serde) {
+  const auto fieldId = field(
+      3,
+      {field(4),
+       field(
+           5,
+           {collectionChild({collectionChild(), collectionChild({field(6)})})}),
+       field(std::numeric_limits<int32_t>::max())});
+  const auto serialized = fieldId.serialize();
+  EXPECT_EQ(serialized, folly::parseJson(R"({"id": 3, "children": [
+          {"id": 4},
+          {"id": 5, "children": [{"id": -1, "children": [
+              {"id": -1},
+              {"id": -1, "children": [{"id": 6}]}]}]},
+          {"id": 2147483647}]})"));
+  EXPECT_EQ(PaimonFieldId::create(serialized), fieldId);
+
+  VELOX_ASSERT_THROW(
+      PaimonFieldId::create(folly::parseJson(R"({"id": -2})")),
+      "(-2 vs. -1) Paimon field ID must not be less than -1");
+  VELOX_ASSERT_THROW(
+      PaimonFieldId::create(folly::parseJson(R"({"id": 2147483648})")),
+      "(2147483648 vs. 2147483647) Paimon field ID must not be larger than the "
+      "largest int");
+  VELOX_ASSERT_THROW(
+      PaimonFieldId::create(
+          folly::parseJson(R"({"id": 1, "children": [{"id": -3}]})")),
+      "(-3 vs. -1) Paimon field ID must not be less than -1");
+}
+
 } // namespace
 } // namespace facebook::velox::connector::paimon

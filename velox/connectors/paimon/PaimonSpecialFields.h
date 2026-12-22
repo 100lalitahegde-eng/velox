@@ -19,6 +19,8 @@
 #include <string_view>
 #include <vector>
 
+#include <folly/dynamic.h>
+
 #include "velox/dwio/common/FieldId.h"
 #include "velox/type/Type.h"
 
@@ -37,6 +39,14 @@ struct PaimonFieldId {
   std::vector<PaimonFieldId> children;
 
   bool operator==(const PaimonFieldId& other) const = default;
+
+  /// Returns the field IDs as {"id": <id>, "children": [...]}, without
+  /// "children" when there are none.
+  folly::dynamic serialize() const;
+
+  /// Returns the field IDs that serialize() returned as 'obj'. Throws a user
+  /// error for an ID below -1 or above the largest int.
+  static PaimonFieldId create(const folly::dynamic& obj);
 };
 
 /// Field IDs of the nodes of data file schemas, as Paimon Java's writers stamp

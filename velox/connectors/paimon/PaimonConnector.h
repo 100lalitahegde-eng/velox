@@ -61,7 +61,7 @@ class PaimonConnector final : public connector::FileConnector {
       ConnectorQueryCtx* connectorQueryCtx,
       CommitStrategy commitStrategy) override;
 
-  /// Registers serde for Paimon table, column and split handles.
+  /// Registers serde for Paimon table, insert table, column and split handles.
   /// Callers must register type, filter and expression serde separately.
   static void registerSerDe();
 

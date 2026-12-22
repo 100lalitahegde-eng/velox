@@ -802,33 +802,30 @@ TEST_F(PaimonTableHandleTest, fieldAggregationOptions) {
            {"fields.a.distinct", "yes"}}),
       "Paimon table option must be true or false: fields.a.distinct");
 
-  // Java's Integer.parseInt parses the count limit. The magnitude of a number
-  // out of range fails once it passes 2^31, the magnitude of the smallest int.
+  // Java's Integer.parseInt parses the count limit.
   struct TestParam {
     std::string countLimit;
     std::optional<int32_t> expected;
-    // Prefix of the error of a number out of range.
-    std::string errorPrefix;
 
     std::string debugString() const {
       return fmt::format("countLimit '{}'", countLimit);
     }
   };
   const std::vector<TestParam> testSettings{
-      {"10", 10, ""},
-      {"-1", -1, ""},
-      {"007", 7, ""},
-      {"2147483647", std::numeric_limits<int32_t>::max(), ""},
-      {"-2147483648", std::numeric_limits<int32_t>::min(), ""},
-      {"2147483648", std::nullopt, "(2147483648 vs. 2147483647) "},
-      {"-2147483649", std::nullopt, "(2147483649 vs. 2147483648) "},
-      {"99999999999999999999", std::nullopt, "(9999999999 vs. 2147483648) "},
-      {"", std::nullopt, ""},
-      {"-", std::nullopt, ""},
-      {"1.5", std::nullopt, ""},
-      {"1x", std::nullopt, ""},
-      {" 1", std::nullopt, ""},
-      {"1 ", std::nullopt, ""},
+      {"10", 10},
+      {"-1", -1},
+      {"007", 7},
+      {"2147483647", std::numeric_limits<int32_t>::max()},
+      {"-2147483648", std::numeric_limits<int32_t>::min()},
+      {"2147483648", std::nullopt},
+      {"-2147483649", std::nullopt},
+      {"99999999999999999999", std::nullopt},
+      {"", std::nullopt},
+      {"-", std::nullopt},
+      {"1.5", std::nullopt},
+      {"1x", std::nullopt},
+      {" 1", std::nullopt},
+      {"1 ", std::nullopt},
   };
   for (const auto& testData : testSettings) {
     SCOPED_TRACE(testData.debugString());
@@ -840,8 +837,7 @@ TEST_F(PaimonTableHandleTest, fieldAggregationOptions) {
     if (!testData.expected.has_value()) {
       VELOX_ASSERT_USER_THROW(
           makeHandle(),
-          testData.errorPrefix +
-              "Paimon table option must be an integer: fields.a.count-limit");
+          "Paimon table option must be an integer: fields.a.count-limit");
       continue;
     }
     EXPECT_EQ(

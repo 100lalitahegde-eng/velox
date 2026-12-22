@@ -21,9 +21,10 @@
 #include <folly/container/F14Set.h>
 #include <algorithm>
 #include <cmath>
-#include <limits>
 #include <optional>
 #include <unordered_set>
+
+#include "velox/connectors/paimon/PaimonTableOptions.h"
 
 namespace facebook::velox::connector::paimon {
 namespace {
@@ -82,18 +83,6 @@ std::vector<std::string> checkPrimaryKeys(
   return nonPartitionKeys;
 }
 
-// Parses 'value' of the boolean table option 'key', in any capitalization.
-bool parseBooleanOption(std::string_view key, std::string_view value) {
-  std::string lower{value};
-  folly::toLowerAscii(lower);
-  if (lower == "true") {
-    return true;
-  }
-  VELOX_USER_CHECK_EQ(
-      lower, "false", "Paimon table option must be true or false: {}", key);
-  return false;
-}
-
 // Returns 'value' of the 'changelog-producer' table option in lower case, after
 // checking that it is a PaimonChangelogProducer value in any capitalization.
 std::string parseChangelogProducer(std::string_view value) {
@@ -109,56 +98,8 @@ std::string parseChangelogProducer(std::string_view value) {
   return lower;
 }
 
-// Parses an int option as Java's Integer.parseInt does: an optional sign, then
-// decimal digits.
-int32_t parseIntegerOption(std::string_view key, std::string_view value) {
-  auto digits = value;
-  const bool negative = digits.starts_with('-');
-  if (negative || digits.starts_with('+')) {
-    digits.remove_prefix(1);
-  }
-  const bool isNumber = !digits.empty() &&
-      std::all_of(digits.begin(), digits.end(), [](char digit) {
-        return digit >= '0' && digit <= '9';
-      });
-  VELOX_USER_CHECK(isNumber, "Paimon table option must be an integer: {}", key);
-  int64_t magnitude{0};
-  for (const char digit : digits) {
-    magnitude = magnitude * 10 + (digit - '0');
-    // 2^31 is the magnitude of the smallest int.
-    VELOX_USER_CHECK_LE(
-        magnitude,
-        int64_t{1} << 31,
-        "Paimon table option must be an integer: {}",
-        key);
-  }
-  const auto result = negative ? -magnitude : magnitude;
-  VELOX_USER_CHECK_LE(
-      result,
-      std::numeric_limits<int32_t>::max(),
-      "Paimon table option must be an integer: {}",
-      key);
-  return static_cast<int32_t>(result);
-}
-
 bool contains(const std::vector<std::string>& names, const std::string& name) {
   return std::find(names.begin(), names.end(), name) != names.end();
-}
-
-// Splits a list option as Java's String.split(",") does: drops trailing empty
-// fields, and returns a value without commas whole.
-std::vector<std::string> splitList(std::string_view value) {
-  if (value.find(',') == std::string_view::npos) {
-    return {std::string(value)};
-  }
-  std::vector<std::string_view> pieces;
-  folly::split(',', value, pieces);
-  // Not folly::split's 'ignoreEmpty', which also drops empty fields in the
-  // middle. Java keeps those, so 'a,,b' fails as an unknown column.
-  while (!pieces.empty() && pieces.back().empty()) {
-    pieces.pop_back();
-  }
-  return {pieces.begin(), pieces.end()};
 }
 
 using FieldAggregation = PaimonTableHandle::MergeOptions::FieldAggregation;
@@ -193,14 +134,16 @@ FieldAggregation makeFieldAggregation(
   aggregation.function = std::move(function);
   if (auto it = options.find(PaimonTableOptions::fieldIgnoreRetract(column));
       it != options.end()) {
-    aggregation.ignoreRetract = parseBooleanOption(it->first, it->second);
+    aggregation.ignoreRetract =
+        PaimonTableOptions::parseBoolean(it->first, it->second);
   }
   const auto& name = aggregation.function;
   if (name == PaimonAggregateFunction::kCollect ||
       name == PaimonAggregateFunction::kListAgg) {
     if (auto it = options.find(PaimonTableOptions::fieldDistinct(column));
         it != options.end()) {
-      aggregation.distinct = parseBooleanOption(it->first, it->second);
+      aggregation.distinct =
+          PaimonTableOptions::parseBoolean(it->first, it->second);
     }
   }
   if (name == PaimonAggregateFunction::kListAgg) {
@@ -214,7 +157,7 @@ FieldAggregation makeFieldAggregation(
       name == PaimonAggregateFunction::kNestedPartialUpdate) {
     if (auto it = options.find(PaimonTableOptions::fieldNestedKey(column));
         it != options.end()) {
-      for (const auto& field : splitList(it->second)) {
+      for (const auto& field : PaimonTableOptions::splitList(it->second)) {
         aggregation.nestedKey.emplace_back(folly::trimWhitespace(field));
       }
     }
@@ -222,7 +165,8 @@ FieldAggregation makeFieldAggregation(
   if (name == PaimonAggregateFunction::kNestedUpdate) {
     if (auto it = options.find(PaimonTableOptions::fieldCountLimit(column));
         it != options.end()) {
-      aggregation.countLimit = parseIntegerOption(it->first, it->second);
+      aggregation.countLimit =
+          PaimonTableOptions::parseInteger(it->first, it->second);
     }
   }
   if (name == PaimonAggregateFunction::kMergeMapWithKeyTime) {
@@ -287,7 +231,7 @@ std::vector<SequenceGroup> parseSequenceGroups(
   for (const auto& key : keys) {
     const auto index = groups.size();
     SequenceGroup group;
-    group.sequenceFields = splitList(
+    group.sequenceFields = PaimonTableOptions::splitList(
         std::string_view(key).substr(
             kPrefix.size(), key.size() - kPrefix.size() - kSuffix.size()));
     // Only a key of commas, such as 'fields.,.sequence-group', has none. Such a
@@ -299,7 +243,7 @@ std::vector<SequenceGroup> parseSequenceGroups(
     for (const auto& name : group.sequenceFields) {
       checkColumn(name);
     }
-    for (auto& name : splitList(options.at(key))) {
+    for (auto& name : PaimonTableOptions::splitList(options.at(key))) {
       checkColumn(name);
       // A sequence field that its own group lists stays a sequence field, as
       // in Paimon Java.
@@ -382,7 +326,7 @@ void parsePartialUpdateOptions(
           options.find(PaimonTableOptions::kPartialUpdateRemoveRecordOnDelete);
       it != options.end()) {
     mergeOptions.partialUpdateRemoveRecordOnDelete =
-        parseBooleanOption(it->first, it->second);
+        PaimonTableOptions::parseBoolean(it->first, it->second);
   }
   mergeOptions.sequenceGroups = parseSequenceGroups(rowType, options);
   mergeOptions.fieldAggregations = parsePartialUpdateAggregations(
@@ -414,7 +358,7 @@ void parsePartialUpdateOptions(
   if (removeRecordIt == options.end()) {
     return;
   }
-  for (auto& name : splitList(removeRecordIt->second)) {
+  for (auto& name : PaimonTableOptions::splitList(removeRecordIt->second)) {
     const bool sequenceField = std::any_of(
         mergeOptions.sequenceGroups.begin(),
         mergeOptions.sequenceGroups.end(),
@@ -453,7 +397,8 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
         PaimonTableOptions::kDeduplicateIgnoreDelete,
         PaimonTableOptions::kPartialUpdateIgnoreDelete}) {
     if (auto it = options.find(key); it != options.end()) {
-      mergeOptions.ignoreDelete = parseBooleanOption(key, it->second);
+      mergeOptions.ignoreDelete =
+          PaimonTableOptions::parseBoolean(key, it->second);
       break;
     }
   }
@@ -493,7 +438,7 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
   if (auto it = options.find(PaimonTableOptions::kSequenceSnapshotOrdering);
       it != options.end()) {
     mergeOptions.sequenceSnapshotOrdering =
-        parseBooleanOption(it->first, it->second);
+        PaimonTableOptions::parseBoolean(it->first, it->second);
   }
   VELOX_USER_CHECK(
       mergeOptions.sequenceFields.empty() ||
@@ -512,7 +457,8 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
        {PaimonTableOptions::kDeletionVectorsEnabled,
         PaimonTableOptions::kForceLookup}) {
     if (auto it = options.find(key); it != options.end()) {
-      mergeOptions.needLookup |= parseBooleanOption(key, it->second);
+      mergeOptions.needLookup |=
+          PaimonTableOptions::parseBoolean(key, it->second);
     }
   }
 
@@ -522,7 +468,7 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
             options.find(PaimonTableOptions::kAggregationRemoveRecordOnDelete);
         it != options.end()) {
       mergeOptions.aggregationRemoveRecordOnDelete =
-          parseBooleanOption(it->first, it->second);
+          PaimonTableOptions::parseBoolean(it->first, it->second);
     }
   }
   if (mergeOptions.mergeEngine == PaimonMergeEngine::kAggregation) {
@@ -536,42 +482,6 @@ PaimonTableHandle::MergeOptions parseMergeOptions(
 }
 
 } // namespace
-
-// static
-std::string PaimonTableOptions::fieldAggregateFunction(
-    std::string_view column) {
-  return fmt::format("fields.{}.aggregate-function", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldIgnoreRetract(std::string_view column) {
-  return fmt::format("fields.{}.ignore-retract", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldDistinct(std::string_view column) {
-  return fmt::format("fields.{}.distinct", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldListAggDelimiter(std::string_view column) {
-  return fmt::format("fields.{}.list-agg-delimiter", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldNestedKey(std::string_view column) {
-  return fmt::format("fields.{}.nested-key", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldCountLimit(std::string_view column) {
-  return fmt::format("fields.{}.count-limit", column);
-}
-
-// static
-std::string PaimonTableOptions::fieldTsField(std::string_view column) {
-  return fmt::format("fields.{}.ts-field", column);
-}
 
 PaimonTableHandle::PaimonTableHandle(
     std::string connectorId,
