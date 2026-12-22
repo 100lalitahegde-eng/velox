@@ -28,6 +28,7 @@
 #include "velox/exec/PlanNodeStats.h"
 #include "velox/exec/Spiller.h"
 #include "velox/exec/sort/PrefixSort.h"
+#include "velox/exec/sort/RowSorter.h"
 #include "velox/exec/tests/utils/ArbitratorTestUtil.h"
 #include "velox/exec/tests/utils/AssertQueryBuilder.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
@@ -1487,5 +1488,64 @@ TEST_F(OrderByTest, prefixSortHonorsCancellationToken) {
           rows,
           source.getToken()),
       "Task cancelled");
+}
+
+TEST_F(OrderByTest, packedPrefixSortConfigPlumbing) {
+  // BOOLEAN cannot be normalized by fixed-slot prefix sort, so sorting by
+  // (BOOLEAN, BIGINT) emits RowSorter::kNumPrefixSortKeys only when
+  // kPrefixSortPackedPrefixEnabled reaches RowSorter (both in memory and
+  // through Spiller).
+  const auto data = makeRowVector({
+      makeFlatVector<bool>(200, [](auto row) { return row % 2 == 0; }),
+      makeFlatVector<int64_t>(200, [](auto row) { return 200 - row; }),
+  });
+  createDuckDbTable({data});
+
+  core::PlanNodeId orderById;
+  const auto plan = PlanBuilder()
+                        .values({data})
+                        .orderBy({"c0 ASC NULLS LAST", "c1 ASC"}, false)
+                        .capturePlanNodeId(orderById)
+                        .planNode();
+  const std::string sql =
+      "SELECT * FROM tmp ORDER BY c0 ASC NULLS LAST, c1 ASC";
+
+  for (const bool packed : {false, true}) {
+    for (const bool spill : {false, true}) {
+      SCOPED_TRACE(fmt::format("packed={} spill={}", packed, spill));
+      auto spillDirectory = TempDirectoryPath::create();
+      std::unordered_map<std::string, std::string> configs{
+          {core::QueryConfig::kPrefixSortMinRows, "1"},
+          {core::QueryConfig::kPrefixSortPackedPrefixEnabled,
+           packed ? "true" : "false"},
+      };
+      std::optional<TestScopedSpillInjection> spillInjection;
+      if (spill) {
+        spillInjection.emplace(100);
+        configs[core::QueryConfig::kSpillEnabled] = "true";
+        configs[core::QueryConfig::kOrderBySpillEnabled] = "true";
+        configs[core::QueryConfig::kSpillPrefixSortEnabled] = "true";
+      }
+      AssertQueryBuilder builder(plan, duckDbQueryRunner_);
+      builder.configs(configs);
+      if (spill) {
+        builder.spillDirectory(spillDirectory->getPath());
+      }
+      auto task = builder.assertResults(sql, std::vector<uint32_t>{0, 1});
+      const auto stats = PlanNodeStats::extract(task->taskStats(), orderById);
+      const auto it =
+          stats.customStats.find(std::string(RowSorter::kNumPrefixSortKeys));
+      if (packed) {
+        ASSERT_NE(it, stats.customStats.end());
+        EXPECT_GE(it->second.sum, 2);
+      } else {
+        EXPECT_EQ(it, stats.customStats.end());
+      }
+      if (spill) {
+        EXPECT_GT(spilledStats(*task).spilledRows, 0);
+        OperatorTestBase::deleteTaskAndCheckSpillDirectory(task);
+      }
+    }
+  }
 }
 } // namespace facebook::velox::exec::test

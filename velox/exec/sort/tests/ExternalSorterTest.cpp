@@ -87,7 +87,8 @@ class ExternalSorterTest : public OperatorTestBase,
       velox::common::PrefixSortConfig{
           std::numeric_limits<uint32_t>::max(),
           GetParam() ? 8 : std::numeric_limits<uint32_t>::max(),
-          12};
+          12,
+          false};
   const std::optional<common::PrefixSortConfig> spillPrefixSortConfig_ =
       enableSpillPrefixSort_
       ? std::optional<common::PrefixSortConfig>(prefixSortConfig_)
