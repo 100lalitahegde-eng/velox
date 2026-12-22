@@ -359,6 +359,32 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
           return parseVector<std::string>(val);
         });
 
+/* static */ Config::Entry<const std::vector<std::string>>
+    Config::SHARED_DICTIONARY_COLUMNS(
+        "nimble.shared_dictionary.columns",
+        {},
+        [](const std::vector<std::string>& val) {
+          return folly::join(",", val);
+        },
+        [](const std::string& /* key */, const std::string& val) {
+          return parseVector<std::string>(val);
+        });
+
+/* static */ Config::Entry<const std::vector<std::string>>
+    Config::SHARED_DICTIONARY_EXCLUDED_COLUMNS(
+        "nimble.shared_dictionary.excluded_columns",
+        {},
+        [](const std::vector<std::string>& val) {
+          return folly::join(",", val);
+        },
+        [](const std::string& /* key */, const std::string& val) {
+          return parseVector<std::string>(val);
+        });
+
+/* static */ Config::Entry<bool> Config::SHARED_DICTIONARY_COMPRESS_ALPHABET(
+    "nimble.shared_dictionary.compress_alphabet",
+    false);
+
 /* static */ Config::Entry<std::string> Config::FLUSH_POLICY_CONFIG(
     "nimble.flush_policy_config",
     "");

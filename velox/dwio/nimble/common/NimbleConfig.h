@@ -120,6 +120,40 @@ class Config : public velox::config::ConfigBase {
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<const std::vector<std::string>> SUBINTSPLIT_COLUMNS;
 
+  /// Top-level columns whose integer and string value streams use a stripe
+  /// shared dictionary: one alphabet per stripe that every chunk of the stream
+  /// indexes into. A column's streams are its values at any depth: the column
+  /// itself, struct fields, array elements and map values. '*' names every
+  /// column. Columns absent from the file's schema are dropped, so delete files
+  /// and other narrower schemas inherit the table's columns. Map keys,
+  /// flat-map columns, streams that SUBINTSPLIT_COLUMNS targets and names the
+  /// subfield path syntax cannot express, such as 'a.b', are left out. A stripe
+  /// keeps its dictionary when an estimate of its distinct values is at most
+  /// 70% of its non-null values for integers, or 80% for strings
+  /// (SharedDictionaryConfig's efficacy thresholds). The writer measures the
+  /// whole stripe, so it chunks these streams only when the stripe flushes.
+  /// Every reader of the table must support SharedDictionary encoding.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<const std::vector<std::string>> SHARED_DICTIONARY_COLUMNS;
+
+  /// Top-level columns that SHARED_DICTIONARY_COLUMNS leaves out, even when it
+  /// lists them or names them with '*'. E.g. '*' with 'id' here names every
+  /// column but id.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<const std::vector<std::string>>
+      SHARED_DICTIONARY_EXCLUDED_COLUMNS;
+
+  /// Compresses the alphabets of SHARED_DICTIONARY_COLUMNS with the writer's
+  /// compression options. Off by default, since readers whose encoding views
+  /// cannot decompress a payload cannot read compressed alphabets.
+  /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
+  /// without consulting the Nimble team (oncall: dwios).
+  static Entry<bool> SHARED_DICTIONARY_COMPRESS_ALPHABET;
+
   /// Selects and tunes the writer flush policy via a comma-separated
   /// "key:value" spec whose "type" key chooses the policy. An absent key keeps
   /// the standard size-based behavior. Test-only types: "type:test_per_batch"
