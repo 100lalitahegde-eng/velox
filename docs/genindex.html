@@ -187,7 +187,7 @@
     array_agg()
 
       <ul>
-        <li><a href="functions/presto/aggregate.html#array_agg">built-in function</a>
+        <li><a href="functions/presto/aggregate.html#array_agg">built-in function</a>, <a href="functions/spark/aggregate.html#array_agg">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -817,7 +817,7 @@
 </li>
         <li><a href="functions/spark/array.html#array">array()</a>
 </li>
-        <li><a href="functions/presto/aggregate.html#array_agg">array_agg()</a>
+        <li><a href="functions/presto/aggregate.html#array_agg">array_agg()</a>, <a href="functions/spark/aggregate.html#array_agg">[1]</a>
 </li>
         <li><a href="functions/spark/array.html#array_append">array_append()</a>
 </li>
@@ -985,7 +985,7 @@
 </li>
         <li><a href="functions/iceberg/functions.html#bucket">bucket()</a>
 </li>
-        <li><a href="functions/presto/aggregate.html#cardinality">cardinality()</a>
+        <li><a href="functions/presto/aggregate.html#cardinality">cardinality()</a>, <a href="functions/spark/array.html#cardinality">[1]</a>
 </li>
         <li><a href="functions/flink/conversion.html#cast">cast()</a>, <a href="functions/presto/conversion.html#cast">[1]</a>, <a href="functions/spark/conversion.html#cast">[2]</a>
 </li>
@@ -995,9 +995,15 @@
 </li>
         <li><a href="functions/presto/decimal.html#ceil">ceil()</a>, <a href="functions/spark/decimal.html#ceil">[1]</a>, <a href="functions/spark/math.html#ceil">[2]</a>
 </li>
-        <li><a href="functions/presto/math.html#ceiling">ceiling()</a>
+        <li><a href="functions/presto/math.html#ceiling">ceiling()</a>, <a href="functions/spark/math.html#ceiling">[1]</a>
+</li>
+        <li><a href="functions/spark/string.html#char">char()</a>
+</li>
+        <li><a href="functions/spark/string.html#char_length">char_length()</a>
 </li>
         <li><a href="functions/spark/string.html#char_type_write_side_check">char_type_write_side_check()</a>
+</li>
+        <li><a href="functions/spark/string.html#character_length">character_length()</a>
 </li>
         <li><a href="functions/spark/decimal.html#checked_add">checked_add()</a>
 </li>
@@ -1085,7 +1091,7 @@
 </li>
         <li><a href="functions/presto/datetime.html#date_add">date_add()</a>, <a href="functions/spark/datetime.html#date_add">[1]</a>
 </li>
-        <li><a href="functions/presto/datetime.html#date_diff">date_diff()</a>
+        <li><a href="functions/presto/datetime.html#date_diff">date_diff()</a>, <a href="functions/spark/datetime.html#date_diff">[1]</a>
 </li>
         <li><a href="functions/presto/datetime.html#date_format">date_format()</a>, <a href="functions/spark/datetime.html#date_format">[1]</a>
 </li>
@@ -1096,6 +1102,8 @@
         <li><a href="functions/spark/datetime.html#date_sub">date_sub()</a>
 </li>
         <li><a href="functions/presto/datetime.html#date_trunc">date_trunc()</a>, <a href="functions/spark/datetime.html#date_trunc">[1]</a>
+</li>
+        <li><a href="functions/spark/datetime.html#dateadd">dateadd()</a>
 </li>
         <li><a href="functions/spark/datetime.html#datediff">datediff()</a>
 </li>
@@ -1205,7 +1213,7 @@
 </li>
         <li><a href="functions/spark/aggregate.html#first_ignore_null">first_ignore_null()</a>
 </li>
-        <li><a href="functions/presto/window.html#first_value">first_value()</a>
+        <li><a href="functions/presto/window.html#first_value">first_value()</a>, <a href="functions/spark/aggregate.html#first_value">[1]</a>
 </li>
         <li><a href="functions/presto/array.html#flatten">flatten()</a>, <a href="functions/spark/array.html#flatten">[1]</a>
 </li>
@@ -1286,6 +1294,8 @@
         <li><a href="functions/spark/misc.html#get_struct_field">get_struct_field()</a>
 </li>
         <li><a href="functions/spark/datetime.html#get_timestamp">get_timestamp()</a>
+</li>
+        <li><a href="functions/spark/bitwise.html#getbit">getbit()</a>
 </li>
         <li><a href="functions/presto/geospatial.html#google_polyline_decode">google_polyline_decode()</a>, <a href="functions/presto/geospatial.html#id0">[1]</a>
 </li>
@@ -1439,13 +1449,17 @@
 </li>
         <li><a href="functions/spark/aggregate.html#last_ignore_null">last_ignore_null()</a>
 </li>
-        <li><a href="functions/presto/window.html#last_value">last_value()</a>
+        <li><a href="functions/presto/window.html#last_value">last_value()</a>, <a href="functions/spark/aggregate.html#last_value">[1]</a>
+</li>
+        <li><a href="functions/spark/string.html#lcase">lcase()</a>
 </li>
         <li><a href="functions/presto/window.html#lead">lead()</a>
 </li>
         <li><a href="functions/presto/comparison.html#least">least()</a>, <a href="functions/spark/comparison.html#least">[1]</a>
 </li>
         <li><a href="functions/spark/string.html#left">left()</a>
+</li>
+        <li><a href="functions/spark/string.html#len">len()</a>
 </li>
         <li><a href="functions/presto/binary.html#length">length()</a>, <a href="functions/spark/string.html#length">[1]</a>
 </li>
@@ -1573,6 +1587,8 @@
 </li>
         <li><a href="functions/presto/binary.html#md5">md5()</a>, <a href="functions/spark/binary.html#md5">[1]</a>
 </li>
+        <li><a href="functions/spark/aggregate.html#mean">mean()</a>
+</li>
         <li><a href="functions/presto/aggregate.html#merge">merge()</a>
 </li>
         <li><a href="functions/presto/hyperloglog.html#merge_hll">merge_hll()</a>
@@ -1597,7 +1613,7 @@
 </li>
         <li><a href="functions/presto/datetime.html#minute">minute()</a>, <a href="functions/spark/datetime.html#id2">[1]</a>, <a href="functions/spark/datetime.html#minute">[2]</a>
 </li>
-        <li><a href="functions/presto/math.html#mod">mod()</a>
+        <li><a href="functions/presto/math.html#mod">mod()</a>, <a href="functions/spark/math.html#mod">[1]</a>
 </li>
         <li><a href="functions/spark/aggregate.html#mode">mode()</a>
 </li>
@@ -1624,6 +1640,8 @@
         <li><a href="functions/presto/math.html#nan">nan()</a>
 </li>
         <li><a href="functions/presto/decimal.html#negate">negate()</a>
+</li>
+        <li><a href="functions/spark/math.html#negative">negative()</a>
 </li>
         <li><a href="functions/presto/comparison.html#neq">neq()</a>
 </li>
@@ -1681,6 +1699,8 @@
 </li>
         <li><a href="functions/presto/window.html#percent_rank">percent_rank()</a>
 </li>
+        <li><a href="functions/spark/aggregate.html#percentile_approx">percentile_approx()</a>
+</li>
         <li><a href="functions/presto/math.html#pi">pi()</a>
 </li>
         <li><a href="functions/presto/decimal.html#plus">plus()</a>
@@ -1689,7 +1709,9 @@
 </li>
         <li><a href="functions/presto/math.html#poisson_cdf">poisson_cdf()</a>
 </li>
-        <li><a href="functions/presto/math.html#pow">pow()</a>
+        <li><a href="functions/spark/string.html#position">position()</a>
+</li>
+        <li><a href="functions/presto/math.html#pow">pow()</a>, <a href="functions/spark/math.html#pow">[1]</a>
 </li>
         <li><a href="functions/presto/math.html#power">power()</a>, <a href="functions/spark/math.html#power">[1]</a>
 </li>
@@ -1719,9 +1741,11 @@
 </li>
         <li><a href="functions/spark/string.html#read_side_padding">read_side_padding()</a>
 </li>
-        <li><a href="functions/presto/array.html#reduce">reduce()</a>
+        <li><a href="functions/presto/array.html#reduce">reduce()</a>, <a href="functions/spark/array.html#reduce">[1]</a>
 </li>
         <li><a href="functions/presto/aggregate.html#reduce_agg">reduce_agg()</a>
+</li>
+        <li><a href="functions/spark/regexp.html#regexp">regexp()</a>
 </li>
         <li><a href="functions/presto/regexp.html#regexp_extract">regexp_extract()</a>, <a href="functions/spark/regexp.html#regexp_extract">[1]</a>
 </li>
@@ -1729,7 +1753,7 @@
 </li>
         <li><a href="functions/spark/regexp.html#regexp_instr">regexp_instr()</a>
 </li>
-        <li><a href="functions/presto/regexp.html#regexp_like">regexp_like()</a>
+        <li><a href="functions/presto/regexp.html#regexp_like">regexp_like()</a>, <a href="functions/spark/regexp.html#regexp_like">[1]</a>
 </li>
         <li><a href="functions/presto/regexp.html#regexp_replace">regexp_replace()</a>, <a href="functions/spark/regexp.html#regexp_replace">[1]</a>
 </li>
@@ -1817,6 +1841,8 @@
 </li>
         <li><a href="functions/presto/aggregate.html#set_union">set_union()</a>
 </li>
+        <li><a href="functions/spark/binary.html#sha">sha()</a>
+</li>
         <li><a href="functions/presto/binary.html#sha1">sha1()</a>, <a href="functions/spark/binary.html#sha1">[1]</a>
 </li>
         <li><a href="functions/spark/binary.html#sha2">sha2()</a>
@@ -1834,6 +1860,8 @@
         <li><a href="functions/presto/array.html#shuffle">shuffle()</a>, <a href="functions/spark/array.html#shuffle">[1]</a>
 </li>
         <li><a href="functions/presto/math.html#sign">sign()</a>, <a href="functions/spark/math.html#sign">[1]</a>
+</li>
+        <li><a href="functions/spark/math.html#signum">signum()</a>
 </li>
         <li><a href="functions/presto/geospatial.html#simplify_geometry">simplify_geometry()</a>
 </li>
@@ -1985,6 +2013,8 @@
 </li>
         <li><a href="functions/spark/string.html#startswith">startswith()</a>
 </li>
+        <li><a href="functions/spark/aggregate.html#std">std()</a>
+</li>
         <li><a href="functions/presto/aggregate.html#stddev">stddev()</a>, <a href="functions/spark/aggregate.html#stddev">[1]</a>
 </li>
         <li><a href="functions/presto/aggregate.html#stddev_pop">stddev_pop()</a>
@@ -1999,7 +2029,7 @@
 </li>
         <li><a href="functions/presto/array.html#subscript">subscript()</a>
 </li>
-        <li><a href="functions/presto/string.html#substr">substr()</a>
+        <li><a href="functions/presto/string.html#substr">substr()</a>, <a href="functions/spark/string.html#substr">[1]</a>
 </li>
         <li><a href="functions/spark/string.html#substring">substring()</a>
 </li>
@@ -2104,6 +2134,8 @@
         <li><a href="functions/spark/math.html#try_subtract">try_subtract()</a>
 </li>
         <li><a href="functions/presto/conversion.html#typeof">typeof()</a>
+</li>
+        <li><a href="functions/spark/string.html#ucase">ucase()</a>
 </li>
         <li><a href="functions/spark/decimal.html#unaryminus">unaryminus()</a>, <a href="functions/spark/math.html#unaryminus">[1]</a>
 </li>
@@ -2216,7 +2248,7 @@
     cardinality()
 
       <ul>
-        <li><a href="functions/presto/aggregate.html#cardinality">built-in function</a>
+        <li><a href="functions/presto/aggregate.html#cardinality">built-in function</a>, <a href="functions/spark/array.html#cardinality">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -2251,7 +2283,21 @@
     ceiling()
 
       <ul>
-        <li><a href="functions/presto/math.html#ceiling">built-in function</a>
+        <li><a href="functions/presto/math.html#ceiling">built-in function</a>, <a href="functions/spark/math.html#ceiling">[1]</a>
+</li>
+      </ul></li>
+      <li>
+    char()
+
+      <ul>
+        <li><a href="functions/spark/string.html#char">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    char_length()
+
+      <ul>
+        <li><a href="functions/spark/string.html#char_length">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -2259,6 +2305,13 @@
 
       <ul>
         <li><a href="functions/spark/string.html#char_type_write_side_check">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    character_length()
+
+      <ul>
+        <li><a href="functions/spark/string.html#character_length">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -2373,6 +2426,8 @@
         <li><a href="functions/spark/aggregate.html#collect_list">built-in function</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     collect_set()
 
@@ -2380,8 +2435,6 @@
         <li><a href="functions/spark/aggregate.html#collect_set">built-in function</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     combinations()
 
@@ -2574,7 +2627,7 @@
     date_diff()
 
       <ul>
-        <li><a href="functions/presto/datetime.html#date_diff">built-in function</a>
+        <li><a href="functions/presto/datetime.html#date_diff">built-in function</a>, <a href="functions/spark/datetime.html#date_diff">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -2610,6 +2663,13 @@
 
       <ul>
         <li><a href="functions/presto/datetime.html#date_trunc">built-in function</a>, <a href="functions/spark/datetime.html#date_trunc">[1]</a>
+</li>
+      </ul></li>
+      <li>
+    dateadd()
+
+      <ul>
+        <li><a href="functions/spark/datetime.html#dateadd">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -3010,7 +3070,7 @@
     first_value()
 
       <ul>
-        <li><a href="functions/presto/window.html#first_value">built-in function</a>
+        <li><a href="functions/presto/window.html#first_value">built-in function</a>, <a href="functions/spark/aggregate.html#first_value">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -3273,8 +3333,6 @@
         <li><a href="functions/spark/array.html#get_array_item">built-in function</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     get_array_struct_fields()
 
@@ -3282,6 +3340,8 @@
         <li><a href="functions/spark/misc.html#get_array_struct_fields">built-in function</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     get_json_object()
 
@@ -3301,6 +3361,13 @@
 
       <ul>
         <li><a href="functions/spark/datetime.html#get_timestamp">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    getbit()
+
+      <ul>
+        <li><a href="functions/spark/bitwise.html#getbit">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -3877,7 +3944,14 @@
     last_value()
 
       <ul>
-        <li><a href="functions/presto/window.html#last_value">built-in function</a>
+        <li><a href="functions/presto/window.html#last_value">built-in function</a>, <a href="functions/spark/aggregate.html#last_value">[1]</a>
+</li>
+      </ul></li>
+      <li>
+    lcase()
+
+      <ul>
+        <li><a href="functions/spark/string.html#lcase">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -3899,6 +3973,13 @@
 
       <ul>
         <li><a href="functions/spark/string.html#left">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    len()
+
+      <ul>
+        <li><a href="functions/spark/string.html#len">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -3929,6 +4010,8 @@
         <li><a href="functions/spark/string.html#levenshtein">built-in function</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     levenshtein_distance()
 
@@ -3936,8 +4019,6 @@
         <li><a href="functions/presto/string.html#levenshtein_distance">built-in function</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     like()
 
@@ -4287,8 +4368,6 @@
         <li><a href="functions/presto/map.html#map_values_all_match">built-in function</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     map_values_any_match()
 
@@ -4296,6 +4375,8 @@
         <li><a href="functions/presto/map.html#map_values_any_match">built-in function</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     map_values_in_range()
 
@@ -4350,6 +4431,13 @@
 
       <ul>
         <li><a href="functions/presto/binary.html#md5">built-in function</a>, <a href="functions/spark/binary.html#md5">[1]</a>
+</li>
+      </ul></li>
+      <li>
+    mean()
+
+      <ul>
+        <li><a href="functions/spark/aggregate.html#mean">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -4440,7 +4528,7 @@
     mod()
 
       <ul>
-        <li><a href="functions/presto/math.html#mod">built-in function</a>
+        <li><a href="functions/presto/math.html#mod">built-in function</a>, <a href="functions/spark/math.html#mod">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -4538,6 +4626,13 @@
 
       <ul>
         <li><a href="functions/presto/decimal.html#negate">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    negative()
+
+      <ul>
+        <li><a href="functions/spark/math.html#negative">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -4753,6 +4848,13 @@
 </li>
       </ul></li>
       <li>
+    percentile_approx()
+
+      <ul>
+        <li><a href="functions/spark/aggregate.html#percentile_approx">built-in function</a>
+</li>
+      </ul></li>
+      <li>
     pi()
 
       <ul>
@@ -4783,10 +4885,17 @@
 </li>
       </ul></li>
       <li>
+    position()
+
+      <ul>
+        <li><a href="functions/spark/string.html#position">built-in function</a>
+</li>
+      </ul></li>
+      <li>
     pow()
 
       <ul>
-        <li><a href="functions/presto/math.html#pow">built-in function</a>
+        <li><a href="functions/presto/math.html#pow">built-in function</a>, <a href="functions/spark/math.html#pow">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -4905,7 +5014,7 @@
     reduce()
 
       <ul>
-        <li><a href="functions/presto/array.html#reduce">built-in function</a>
+        <li><a href="functions/presto/array.html#reduce">built-in function</a>, <a href="functions/spark/array.html#reduce">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -4913,6 +5022,13 @@
 
       <ul>
         <li><a href="functions/presto/aggregate.html#reduce_agg">built-in function</a>
+</li>
+      </ul></li>
+      <li>
+    regexp()
+
+      <ul>
+        <li><a href="functions/spark/regexp.html#regexp">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -4940,7 +5056,7 @@
     regexp_like()
 
       <ul>
-        <li><a href="functions/presto/regexp.html#regexp_like">built-in function</a>
+        <li><a href="functions/presto/regexp.html#regexp_like">built-in function</a>, <a href="functions/spark/regexp.html#regexp_like">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -4985,6 +5101,8 @@
         <li><a href="functions/presto/aggregate.html#regr_intercept">built-in function</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     regr_r2()
 
@@ -4992,8 +5110,6 @@
         <li><a href="functions/presto/aggregate.html#regr_r2">built-in function</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     regr_replacement()
 
@@ -5253,6 +5369,13 @@
 </li>
       </ul></li>
       <li>
+    sha()
+
+      <ul>
+        <li><a href="functions/spark/binary.html#sha">built-in function</a>
+</li>
+      </ul></li>
+      <li>
     sha1()
 
       <ul>
@@ -5313,6 +5436,13 @@
 
       <ul>
         <li><a href="functions/presto/math.html#sign">built-in function</a>, <a href="functions/spark/math.html#sign">[1]</a>
+</li>
+      </ul></li>
+      <li>
+    signum()
+
+      <ul>
+        <li><a href="functions/spark/math.html#signum">built-in function</a>
 </li>
       </ul></li>
       <li>
@@ -5532,6 +5662,8 @@
         <li><a href="functions/presto/geospatial.html#ST_EndPoint">built-in function</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     ST_Envelope()
 
@@ -5539,8 +5671,6 @@
         <li><a href="functions/presto/geospatial.html#ST_Envelope">built-in function</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     ST_EnvelopeAsPts()
 
@@ -5843,6 +5973,13 @@
 </li>
       </ul></li>
       <li>
+    std()
+
+      <ul>
+        <li><a href="functions/spark/aggregate.html#std">built-in function</a>
+</li>
+      </ul></li>
+      <li>
     stddev()
 
       <ul>
@@ -5895,7 +6032,7 @@
     substr()
 
       <ul>
-        <li><a href="functions/presto/string.html#substr">built-in function</a>
+        <li><a href="functions/presto/string.html#substr">built-in function</a>, <a href="functions/spark/string.html#substr">[1]</a>
 </li>
       </ul></li>
       <li>
@@ -6277,6 +6414,13 @@
 <table style="width: 100%" class="indextable genindextable"><tr>
   <td style="width: 33%; vertical-align: top;"><ul>
       <li>
+    ucase()
+
+      <ul>
+        <li><a href="functions/spark/string.html#ucase">built-in function</a>
+</li>
+      </ul></li>
+      <li>
     unaryminus()
 
       <ul>
@@ -6346,6 +6490,8 @@
         <li><a href="functions/spark/decimal.html#unscaled_value">built-in function</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     upper()
 
@@ -6353,8 +6499,6 @@
         <li><a href="functions/presto/string.html#upper">built-in function</a>, <a href="functions/spark/string.html#upper">[1]</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li>
     url_decode()
 

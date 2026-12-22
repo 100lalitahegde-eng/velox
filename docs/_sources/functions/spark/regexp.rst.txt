@@ -37,6 +37,10 @@ See https://github.com/google/re2/wiki/Syntax for more information.
         SELECT like('abc', '%b%'); -- true
         SELECT like('a_c', '%#_%', '#'); -- true
 
+.. spark:function:: regexp(string, pattern) -> boolean
+
+    This is an alias for :spark:func:`rlike`.
+
 .. spark:function:: regexp_extract(string, pattern) -> varchar
 
     Returns the first substring matched by the regular expression ``pattern``
@@ -97,6 +101,10 @@ See https://github.com/google/re2/wiki/Syntax for more information.
         SELECT regexp_instr('hello world', 'world'); -- 7
         SELECT regexp_instr('abc123def', '[0-9]+'); -- 4
         SELECT regexp_instr('hello', 'xyz'); -- 0
+
+.. spark:function:: regexp_like(string, pattern) -> boolean
+
+    This is an alias for :spark:func:`rlike`.
 
 .. spark:function:: rlike(string, pattern) -> boolean
 

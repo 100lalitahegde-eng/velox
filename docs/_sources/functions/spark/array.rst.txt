@@ -229,6 +229,10 @@ Array Functions
 
         SELECT arrays_zip(ARRAY[1, 2], ARRAY['1b', null, '3b']); -- [ROW(1, '1b'), ROW(2, null), ROW(null, '3b')]
 
+.. spark:function:: cardinality(array(E), legacySizeOfNull) -> integer (ANSI compliant)
+
+    This is an alias for :spark:func:`size`.
+
 .. spark:function:: concat(array1, array2, ..., arrayN) -> array
 
     Concatenates the arrays ``array1``, ``array2``, ..., ``arrayN``. All parameters have the same type.
@@ -310,6 +314,10 @@ Array Functions
     Returns true if value matches at least one of the elements of the array.
     Supports BOOLEAN, REAL, DOUBLE, BIGINT, VARCHAR, TIMESTAMP, TIMESTAMP_UTC, DATE,
     DECIMAL input types. The array must be constant.
+
+.. spark:function:: reduce(array(E), start, merge, finish) -> array(E)
+
+    This is an alias for :spark:func:`aggregate`.
 
 .. spark:function:: sequence(start, stop) -> array(T)
                     sequence(start, stop, step) -> array(T)
