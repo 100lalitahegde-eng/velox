@@ -90,6 +90,24 @@ struct EncodedStream {
   int32_t numRows{0};
   /// True if a chunk is Nullable.
   bool hasNulls{false};
+  /// True for a synthetic values stream with no non-null rows.
+  bool allNullValues{false};
+  /// True if the stream has a row per row of the stripe even below nullable
+  /// structs, and its nulls include the nulls of the enclosing structs, as
+  /// the definition levels of a Parquet leaf give them. The rows of the
+  /// column are then not mapped through the nulls of the structs.
+  bool topRows{false};
+  /// True for lengths whose chunks are nodes over the levels of a leaf, e.g.
+  /// the ParquetEncoding::kLevelLengths nodes of a Parquet array or map. The
+  /// elements of a row are the entries of the leaf, so the lengths have the
+  /// ends of the rows like an array with offsets.
+  bool levelLengths{false};
+  /// The prepare function of the lengths of an array or map or of the nulls
+  /// of a struct if the producer of the stream encodes them otherwise than
+  /// the Wave encodings, e.g. as the levels of a Parquet leaf. Empty for the
+  /// prepare function of the Wave encodings.
+  std::string lengthsPrepareFunction;
+  std::string structNullsPrepareFunction;
 };
 
 /// The host side of an encoding that a format adds to the WaveEncoding

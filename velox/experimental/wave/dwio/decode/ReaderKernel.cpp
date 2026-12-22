@@ -547,6 +547,12 @@ constexpr std::pair<const char*, const char*> kPrepareLegend[] = {
      "with offsets from the element starts of its distinct arrays."},
     {"prepareStructNulls",
      "Makes the rank bitmap of the non-null rows of a struct."},
+    {"prepareLevelLengths",
+     "Makes the element starts, ends and nulls of a Parquet array or map from "
+     "the levels of a leaf."},
+    {"prepareLevelStructNulls",
+     "Makes the rank bitmap of the non-null rows of a struct from Parquet "
+     "definition levels."},
     {"prepareStringOffsets",
      "Makes the offsets of the strings of a Trivial string node from their "
      "lengths."},

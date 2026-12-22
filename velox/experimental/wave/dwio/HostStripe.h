@@ -22,6 +22,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "velox/experimental/wave/dwio/EncodedStream.h"
 #include "velox/experimental/wave/dwio/FormatData.h"
@@ -61,6 +62,9 @@ struct HostStripe {
   int32_t numRows{0};
   /// Pinned host memory with the streams of the file.
   WaveBufferPtr pinned;
+  /// More pinned host memory with streams, e.g. the Parquet column chunks
+  /// with pages decompressed on the host.
+  std::vector<WaveBufferPtr> extraPinned;
   /// The streams in 'pinned' by stream id.
   folly::F14FastMap<uint32_t, StreamBytes> streams;
   /// Streams made on the host for columns without a stream in the stripe.

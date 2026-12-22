@@ -151,6 +151,9 @@ void EncodedFormatData::bind(
     return;
   }
   encode(pool);
+  if (stream_.topRows) {
+    setStripeLevels({});
+  }
   if (levels_.empty() && !isNested_) {
     // The rows of a column in a nullable struct are the non-null rows of the
     // struct. The rows of a column below an array or map are elements.
@@ -208,10 +211,12 @@ void EncodedFormatData::bind(
       descriptors_.data() + nodesOffset_,
       stream_.nodes.data(),
       stream_.nodes.size() * sizeof(EncodingNode));
-  memcpy(
-      descriptors_.data() + filterValuesOffset_,
-      filterValues_.data(),
-      filterValues_.size() * sizeof(int64_t));
+  if (!filterValues_.empty()) {
+    memcpy(
+        descriptors_.data() + filterValuesOffset_,
+        filterValues_.data(),
+        filterValues_.size() * sizeof(int64_t));
+  }
   buffers_.add(Staging(
       descriptors_.data(),
       static_cast<int32_t>(descriptors_.size()),
@@ -252,13 +257,28 @@ void EncodedFormatData::setDataPointer(
 
 int32_t EncodedFormatData::lengthsAuxBytes() const {
   const int32_t numRows = stream_.numRows;
-  if (arrayLengths_ != nullptr) {
+  if (hasEnds()) {
     return lengthsEndsOffset(numRows) +
         static_cast<int32_t>(numRows * sizeof(int32_t));
   }
   // Start of each row's elements, end of the last, null flag of each row.
   return static_cast<int32_t>(bits::roundUp(
       (numRows + 1) * sizeof(int32_t) + numRows, sizeof(int64_t)));
+}
+
+int64_t EncodedFormatData::sumOfLengths(memory::MemoryPool& /*pool*/) const {
+  VELOX_CHECK(role_ == ColumnRole::kLengths);
+  if (!data_ || stream_.allNullValues) {
+    return 0;
+  }
+  VELOX_CHECK(
+      stream_.levelLengths, "The lengths must be decoded by the format");
+  // The entries of the leaf bound the elements.
+  int64_t numEntries{0};
+  for (const auto& chunk : stream_.chunks) {
+    numEntries += stream_.nodes[chunk.root].numRows;
+  }
+  return numEntries;
 }
 
 void EncodedFormatData::setFilterPreparation() {
@@ -480,6 +500,9 @@ void EncodedFormatData::addPrepareStep(
   encoded.column.accessorsId = accessorListId(stream_.prepareFunction(nodeIdx));
   encoded.node = nodeIdx;
   encoded.column.numLevels = 0;
+  if (nodeIdx == GpuDecode::Encoded::kStructNulls) {
+    encoded.column.streamRows = stream_.numRows;
+  }
   if (nodeIdx == GpuDecode::Encoded::kLengths ||
       nodeIdx == GpuDecode::Encoded::kArrayOffsets) {
     encoded.column.streamRows = stream_.numRows;
@@ -500,7 +523,7 @@ void EncodedFormatData::setNestedDecode(
     SplitStaging& staging) {
   step.encoding = DecodeStep::kEncoded;
   auto& encoded = step.data.encoded;
-  encoded.column.hasEnds = arrayLengths_ != nullptr;
+  encoded.column.hasEnds = hasEnds();
   if (data_) {
     setPointers(
         encoded, 0, static_cast<int32_t>(stream_.chunks.size()), staging);
@@ -541,7 +564,7 @@ void EncodedFormatData::setDecode(
   step.encoding = DecodeStep::kEncoded;
   auto& encoded = step.data.encoded;
   encoded.column.accessorsId = accessorsId_;
-  encoded.column.hasEnds = arrayLengths_ != nullptr;
+  encoded.column.hasEnds = hasEnds();
   encoded.node = 0;
   setLevels(encoded.column);
   const auto [firstChunk, numChunks] =

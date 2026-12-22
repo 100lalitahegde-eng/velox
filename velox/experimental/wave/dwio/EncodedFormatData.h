@@ -76,6 +76,12 @@ class EncodedFormatData : public FormatData {
     return totalRows_;
   }
 
+  /// Returns the sum of the lengths of an array or map, i.e. the number of
+  /// rows of its elements. For lengths over the levels of a leaf, this is
+  /// the number of entries of the leaf. A format whose lengths are encoded
+  /// otherwise decodes them on the host.
+  virtual int64_t sumOfLengths(memory::MemoryPool& pool) const;
+
   /// Adds a prepare op for each node that needs aux data: run ends, rank
   /// bitmaps of nulls and of MainlyConstant, and the alphabet filter bitmap.
   int32_t auxBytes() const override;
@@ -155,6 +161,12 @@ class EncodedFormatData : public FormatData {
   // Returns the size of the aux data of the element starts, null flags and,
   // for an array with offsets, element ends of the rows of a lengths stream.
   int32_t lengthsAuxBytes() const;
+
+  // True if the lengths have the end of the elements of each row: for an
+  // array with offsets or lengths over the levels of a leaf.
+  bool hasEnds() const {
+    return arrayLengths_ != nullptr || stream_.levelLengths;
+  }
 
   // Sets 'pointer' to the device address of the data of the stream.
   void setDataPointer(const char*& pointer, SplitStaging& staging) const;

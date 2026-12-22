@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <folly/container/F14Map.h>
 #include <optional>
 
 #include "velox/experimental/wave/dwio/ColumnReader.h"
@@ -33,12 +34,22 @@ struct ParquetSlot : public FormatSlot {
   /// Type of the values of a kValues column.
   WaveTypeKind kind{WaveTypeKind::UNKNOWN};
   const common::Filter* filter{nullptr};
+  /// True below an array or map.
+  bool isNested{false};
   /// The stream of the column, nullopt for a column that is not in the file.
   std::optional<uint32_t> streamId;
-  /// True if a row group without the stream has a stream made on the host
-  /// where all values are null. False if the FormatData then has no rows,
-  /// e.g. the nulls of the root struct.
-  bool nullIfMissing{false};
+  /// What the FormatData of a row group without the stream has.
+  enum class Missing {
+    /// No stream. The FormatData has no rows, e.g. the nulls of a struct
+    /// without nulls in the row group.
+    kNoStream,
+    /// A stream made on the host where all values are null.
+    kNullValues,
+    /// A stream of struct nulls made on the host where all rows are null, for
+    /// a struct that is not in the file.
+    kNullStruct,
+  };
+  Missing missing{Missing::kNoStream};
 };
 
 /// Makes the slots of a Parquet reader tree and binds them to row groups.
@@ -77,10 +88,21 @@ class ParquetFormatParams : public FormatParams {
 
  private:
   // Returns the stream of 'slot' in the row group, or a stream made on the
-  // host where all rows are null for a column without it.
-  std::optional<StreamBytes> stripeStream(const ParquetSlot& slot);
+  // host where all rows are null for a column without it. 'nestedLengths' is
+  // the FormatData of the lengths of the enclosing array or map, nullptr at
+  // the top level.
+  std::optional<StreamBytes> stripeStream(
+      const ParquetSlot& slot,
+      const FormatData* nestedLengths);
+
+  // Returns the number of rows of a column in the row group: the rows of the
+  // row group at the top level, the elements of the enclosing array or map
+  // 'nestedLengths' below it.
+  int32_t rowBound(const FormatData* nestedLengths);
 
   HostStripe* const stripe_{nullptr};
+  // The number of elements of each array or map, from rowBound().
+  folly::F14FastMap<const FormatData*, int64_t> numElements_;
   // Column of the next addSlot(), -1 if not in the file.
   int32_t column_{-1};
 };

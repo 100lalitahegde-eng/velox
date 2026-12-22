@@ -16,6 +16,8 @@
 
 #include "velox/experimental/wave/dwio/parquet/ParquetSchema.h"
 
+#include <folly/container/F14Set.h>
+
 namespace facebook::velox::wave {
 
 using parquet::ParquetTypeWithId;
@@ -32,6 +34,23 @@ int32_t ParquetSchema::addColumn(
   ParquetColumn column;
   column.type = &type;
   column.parent = parent;
+  const auto kind = type.type()->kind();
+  const bool isRepeated = kind == TypeKind::ARRAY || kind == TypeKind::MAP;
+  const int32_t maxDefine = static_cast<int32_t>(type.maxDefine_);
+  const int32_t maxRepeat = static_cast<int32_t>(type.maxRepeat_);
+  if (parent >= 0) {
+    // The levels of an array or map are those of its repeated group, one
+    // above those of the array or map itself.
+    column.nonNullDefine = isRepeated ? maxDefine - 1 : maxDefine;
+    column.rowDefine = column.nonNullDefine - (type.isOptional_ ? 1 : 0);
+    column.rowRepeat = isRepeated ? maxRepeat - 1 : maxRepeat;
+  }
+  if (isRepeated) {
+    column.elementDefine = maxDefine;
+    column.elementRepeat = maxRepeat;
+  }
+  // The children read the levels of 'column'. 'columns_' may grow while they
+  // are added.
   columns_.push_back(std::move(column));
   for (auto i = 0; i < type.size(); ++i) {
     const auto childIdx = addColumn(type.parquetChildAt(i), index);
@@ -77,19 +96,70 @@ void ParquetSchema::addStreamIds(
   }
 }
 
+template <typename Predicate>
+int32_t ParquetSchema::firstLeaf(int32_t column, Predicate predicate) const {
+  const auto& parquetColumn = columns_[column];
+  if (parquetColumn.isLeaf()) {
+    return predicate(column) ? column : -1;
+  }
+  for (auto child : parquetColumn.children) {
+    if (auto leaf = firstLeaf(child, predicate); leaf >= 0) {
+      return leaf;
+    }
+  }
+  return -1;
+}
+
+namespace {
+
+void checkStreamLevels(
+    const ParquetColumn& column,
+    const ParquetColumn& parent) {
+  const auto& parentType = *parent.type->type();
+  const bool parentRepeated = parentType.isArray() || parentType.isMap();
+  const int32_t expectedDefine =
+      parentRepeated ? parent.elementDefine : parent.nonNullDefine;
+  const int32_t expectedRepeat =
+      parentRepeated ? parent.elementRepeat : parent.rowRepeat;
+  if (column.rowDefine != expectedDefine ||
+      column.rowRepeat != expectedRepeat) {
+    VELOX_NYI(
+        "Parquet schema not supported in the Wave Parquet reader: {}",
+        column.type->name_);
+  }
+}
+
+} // namespace
+
 ParquetStreamPlan ParquetSchema::plan(
     const std::vector<uint32_t>& streamIds) const {
   ParquetStreamPlan plan;
   plan.streamIds = streamIds;
+  folly::F14FastSet<int32_t> selected(streamIds.begin(), streamIds.end());
+  // Leaf column -> whether its values are read.
+  folly::F14FastMap<int32_t, bool> leaves;
   for (auto id : streamIds) {
     VELOX_CHECK_LT(id, columns_.size());
-    const auto& column = columns_[id];
-    if (!column.isLeaf()) {
-      VELOX_NYI(
-          "Parquet structs, arrays and maps are not supported in the Wave Parquet reader: {}",
-          column.type->name_);
+    const auto column = static_cast<int32_t>(id);
+    const auto& parquetColumn = columns_[column];
+    if (parquetColumn.parent >= 0) {
+      checkStreamLevels(parquetColumn, columns_[parquetColumn.parent]);
     }
-    plan.leaves.push_back({static_cast<int32_t>(id)});
+    if (parquetColumn.isLeaf()) {
+      leaves[column] = true;
+      continue;
+    }
+    auto source = firstLeaf(
+        column, [&](int32_t leaf) { return selected.contains(leaf); });
+    if (source < 0) {
+      source = firstLeaf(column, [](int32_t /*leaf*/) { return true; });
+    }
+    VELOX_CHECK_GE(source, 0);
+    plan.levelSources[id] = source;
+    leaves.emplace(source, false);
+  }
+  for (const auto& [column, values] : leaves) {
+    plan.leaves.push_back({column, values});
   }
   std::sort(
       plan.leaves.begin(),

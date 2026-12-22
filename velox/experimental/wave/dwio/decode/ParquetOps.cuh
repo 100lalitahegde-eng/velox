@@ -162,6 +162,141 @@ __device__ void preparePlainByteArray(GpuDecode* op) {
   __syncthreads();
 }
 
+/// Returns the level of entry 'entry' of the levels of kRleBp node 'node'.
+inline __device__ int32_t
+levelAt(const EncodingContext& c, int32_t node, int32_t entry) {
+  const auto& table = rleBpTable(c, c.nodes[node]);
+  return static_cast<int32_t>(table.value(c.base, table.findRun(entry), entry));
+}
+
+/// Makes the rank bitmap of the non-null rows of a struct from the
+/// definition levels of a leaf below it. A row is non-null if its level is at
+/// least the struct's level. If the leaf is below an array or map that the
+/// struct is not, the chunks are kLevelLengths nodes and the rows start where
+/// their LevelRules say. Otherwise they are kRleBp nodes with an entry per
+/// row. Like prepareStructNulls().
+template <int32_t kBlockSize>
+__device__ void prepareLevelStructNulls(GpuDecode* op) {
+  const auto& encoded = op->data.encoded;
+  const auto c = prepareContext(op);
+  const auto& column = encoded.column;
+  const bool repeated =
+      c.nodes[column.chunks[0].root].encoding == ParquetEncoding::kLevelLengths;
+  const auto& last = column.chunks[column.numChunks - 1];
+  const int32_t numRows =
+      repeated ? column.streamRows : last.firstRow + c.nodes[last.root].numRows;
+  auto* bits =
+      reinterpret_cast<uint64_t*>(column.aux + RankBitmap::countBytes(numRows));
+  if (repeated) {
+    for (auto i = threadIdx.x; i < (numRows + 63) / 64; i += kBlockSize) {
+      bits[i] = 0;
+    }
+    __syncthreads();
+  }
+  __shared__ int32_t total;
+  int32_t rowBase = 0;
+  for (auto i = 0; i < column.numChunks; ++i) {
+    const auto& chunk = column.chunks[i];
+    const auto& page = c.nodes[chunk.root];
+    if (!repeated) {
+      NLevelBits::setBits<kBlockSize>(
+          c, chunk.root, chunk.firstRow, page.numRows, true, bits, op->temp);
+      __syncthreads();
+      continue;
+    }
+    const auto rules = LevelRules::unpack(page.value);
+    for (int32_t first = 0; first < page.numRows; first += kBlockSize) {
+      const auto entry = first + threadIdx.x;
+      bool isStart = false;
+      int32_t define = 0;
+      if (entry < page.numRows &&
+          levelAt(c, page.children[0], entry) <= rules.rowRepeat) {
+        define = levelAt(c, page.children[1], entry);
+        isStart = true;
+      }
+      const int32_t row = rowBase +
+          exclusiveSum<int32_t, kBlockSize>(isStart ? 1 : 0, &total, op->temp);
+      if (isStart && row < numRows && define >= rules.nonNullDefine) {
+        atomicOr(
+            reinterpret_cast<unsigned long long*>(&bits[row >> 6]),
+            1ULL << (row & 63));
+      }
+      rowBase += total;
+      __syncthreads();
+    }
+  }
+  rankCounts<kBlockSize>(
+      numRows, bits, reinterpret_cast<int32_t*>(column.aux), op->temp);
+  __syncthreads();
+}
+
+/// Makes the element starts, null flags and element ends of the rows of an
+/// array or map from the levels of a leaf below it, one kLevelLengths node
+/// per page. The rows and elements are numbered as the LevelRules of the
+/// pages say. A row has elements if the definition level of its first entry
+/// reaches the element level, else it has none. Below another array or map,
+/// 'streamRows' is a bound on the rows and the rows past the last are not
+/// set. The layout is that of prepareLengths() with the ends of an array with
+/// offsets.
+template <int32_t kBlockSize>
+__device__ void prepareLevelLengths(GpuDecode* op) {
+  const auto& encoded = op->data.encoded;
+  const auto c = prepareContext(op);
+  const int32_t numRows = encoded.column.streamRows;
+  auto* starts = encoded.column.offsets;
+  auto* nulls = reinterpret_cast<uint8_t*>(starts + numRows + 1);
+  auto* ends = reinterpret_cast<int32_t*>(
+      reinterpret_cast<char*>(starts) + lengthsEndsOffset(numRows));
+  __shared__ int32_t total;
+  __shared__ int32_t elementTotal;
+  int32_t rowBase = 0;
+  int32_t elementBase = 0;
+  for (auto i = 0; i < encoded.column.numChunks; ++i) {
+    const auto& chunk = encoded.column.chunks[i];
+    const auto& page = c.nodes[chunk.root];
+    const auto rules = LevelRules::unpack(page.value);
+    for (int32_t first = 0; first < page.numRows; first += kBlockSize) {
+      const auto entry = first + threadIdx.x;
+      int32_t repeat = 0;
+      int32_t define = 0;
+      if (entry < page.numRows) {
+        repeat = levelAt(c, page.children[0], entry);
+        define = levelAt(c, page.children[1], entry);
+      }
+      const bool isStart = entry < page.numRows && repeat <= rules.rowRepeat;
+      const bool isElement =
+          entry < page.numRows && repeat <= rules.elementRepeat;
+      const int32_t row = rowBase +
+          exclusiveSum<int32_t, kBlockSize>(isStart ? 1 : 0, &total, op->temp);
+      // The scan reads 'temp' after its last barrier.
+      __syncthreads();
+      const int32_t element = elementBase +
+          exclusiveSum<int32_t, kBlockSize>(
+                                  isElement ? 1 : 0, &elementTotal, op->temp);
+      if (isStart && row < numRows) {
+        starts[row] = element;
+        nulls[row] = define >= rules.nonNullDefine ? kNotNull : kNull;
+        // Rows with elements end where the next row starts.
+        ends[row] = define >= rules.elementDefine ? -1 : element;
+      }
+      rowBase += total;
+      elementBase += elementTotal;
+      __syncthreads();
+    }
+  }
+  const int32_t lastRow = min(rowBase, numRows);
+  if (threadIdx.x == 0) {
+    starts[lastRow] = elementBase;
+  }
+  __syncthreads();
+  for (auto row = threadIdx.x; row < lastRow; row += kBlockSize) {
+    if (ends[row] < 0) {
+      ends[row] = starts[row + 1];
+    }
+  }
+  __syncthreads();
+}
+
 /// Strings at the offsets made by a prepare op, e.g. for
 /// DELTA_LENGTH_BYTE_ARRAY: the offset of each string from the start of the
 /// column data, then the end of the last.
@@ -474,6 +609,9 @@ __device__ void prepareRleBpRuns(GpuDecode* op) {
         nodes[n.children[0]].dataOffset =
             (data + length) - reinterpret_cast<const uint8_t*>(c.base);
       }
+    }
+    if (n.flags & RleBpFlags::kSkipOnly) {
+      end = data;
     }
     int32_t bitWidth = n.bitWidth;
     if (n.flags & RleBpFlags::kBitWidthByte) {

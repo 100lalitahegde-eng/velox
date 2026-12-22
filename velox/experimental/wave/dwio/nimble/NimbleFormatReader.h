@@ -50,7 +50,7 @@ class NimbleFormatData : public EncodedFormatData {
   /// Returns the sum of the lengths of an array or map, i.e. the number of
   /// rows of its elements. For an array with offsets, these are the elements
   /// of the distinct arrays. Decodes the lengths on the host.
-  int64_t sumOfLengths(memory::MemoryPool& pool) const;
+  int64_t sumOfLengths(memory::MemoryPool& pool) const override;
 
  protected:
   /// Parses the Nimble stream. The decompressed payloads of compressed
