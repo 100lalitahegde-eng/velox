@@ -908,7 +908,8 @@ Common Options
      - bool
      - false
      - True if reading the source file column names as lower case, and planner should guarantee
-       the input column name and filter is also lower case to achive case-insensitive read. Session: ``file_column_names_read_as_lower_case``.
+       the input column name and filter is also lower case to achive case-insensitive read. DWRF, ORC and Parquet readers
+       apply it, while Nimble readers keep file column names as written. Session: ``file_column_names_read_as_lower_case``.
    * - ``partition_path_as_lower_case``
      - bool
      - true

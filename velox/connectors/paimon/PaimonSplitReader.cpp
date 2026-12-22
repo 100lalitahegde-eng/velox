@@ -15,6 +15,7 @@
  */
 #include "velox/connectors/paimon/PaimonSplitReader.h"
 
+#include <array>
 #include <cstring>
 #include <limits>
 
@@ -219,17 +220,13 @@ PaimonSplitReader::openMergeStreams(
     uint64_t batchSize) {
   VELOX_CHECK_GT(batchSize, 0);
   const auto& dataFiles = paimonSplit_->dataFiles();
-  // DWRF, ORC and Parquet readers read file column names as lowercase when the
-  // session asks for it, while Nimble readers keep the names as written.
-  const bool lowerCaseSystemColumns =
+  const bool lowerCaseFileColumnNames =
       fileConfig_->isFileColumnNamesReadAsLowerCase(
-          connectorQueryCtx_->sessionProperties()) &&
-      dataFiles.front().fileFormat != dwio::common::FileFormat::NIMBLE;
-  const auto layout =
-      std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
-          tableHandle, valueColumns, lowerCaseSystemColumns));
-  const auto mergeTableHandle =
-      std::make_shared<MergeTableHandle>(tableHandle, layout->type);
+          connectorQueryCtx_->sessionProperties());
+  // Layouts by whether they name the system columns in lowercase, created on
+  // first use. The layouts differ only in those names. The merge compares and
+  // copies rows by column index, so streams of both layouts merge together.
+  std::array<std::shared_ptr<const PaimonMergeLayout>, 2> layouts;
   // Merge reads have no filters, so they skip no file.
   dwio::common::RuntimeStats mergeRuntimeStats;
 
@@ -237,6 +234,17 @@ PaimonSplitReader::openMergeStreams(
   streams.reserve(dataFiles.size());
   for (size_t fileIndex = 0; fileIndex < dataFiles.size(); ++fileIndex) {
     const auto& dataFile = dataFiles[fileIndex];
+    // DWRF, ORC and Parquet readers read file column names as lowercase when
+    // the session asks for it, while Nimble readers keep the names as written.
+    // The files of a split can differ in format.
+    const bool lowerCaseSystemColumns = lowerCaseFileColumnNames &&
+        dataFile.fileFormat != dwio::common::FileFormat::NIMBLE;
+    auto& layout = layouts[lowerCaseSystemColumns];
+    if (layout == nullptr) {
+      layout =
+          std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
+              tableHandle, valueColumns, lowerCaseSystemColumns));
+    }
     // Each reader adapts its ScanSpec to its file, so the files read at once
     // cannot share one.
     //
@@ -255,7 +263,7 @@ PaimonSplitReader::openMergeStreams(
         pool_);
     auto reader = connector::FileSplitReader::create(
         makeFileConnectorSplit(*paimonSplit_, dataFile),
-        mergeTableHandle,
+        std::make_shared<MergeTableHandle>(tableHandle, layout->type),
         partitionKeys_,
         connectorQueryCtx_,
         fileConfig_,

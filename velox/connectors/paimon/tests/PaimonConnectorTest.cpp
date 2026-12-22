@@ -3303,8 +3303,10 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadCompositeKeys) {
   }
 }
 
-// DWRF and Parquet readers can read file column names as lowercase, and the
-// merge still finds the sequence number and row kind columns.
+// DWRF and Parquet readers can read file column names as lowercase, while
+// Nimble readers keep them as written. The merge finds the sequence number and
+// row kind columns of each file, also when the files of a split differ in
+// format.
 TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadLowerCaseColumnNames) {
   const auto rowType = ROW({"id", "value"}, BIGINT());
   const auto older = makeRowVector(
@@ -3313,16 +3315,43 @@ TEST_F(PaimonConnectorTest, primaryKeyMergeOnReadLowerCaseColumnNames) {
   const auto newer = makeRowVector(
       {"id", "value"},
       {makeFlatVector<int64_t>({2}), makeFlatVector<int64_t>({200})});
-  const auto plan = makePrimaryKeyScanPlan(rowType, rowType);
   const auto expected = makeRowVector(
       {"id", "value"},
       {makeFlatVector<int64_t>({1, 2}), makeFlatVector<int64_t>({10, 200})});
-  for (auto format : fileFormats()) {
-    SCOPED_TRACE(dwio::common::FileFormatName::toName(format));
+
+  struct TestParam {
+    std::string mergeEngine;
+    dwio::common::FileFormat olderFileFormat;
+    dwio::common::FileFormat newerFileFormat;
+
+    std::string debugString() const {
+      return fmt::format(
+          "merge engine {}, older file format {}, newer file format {}",
+          mergeEngine,
+          olderFileFormat,
+          newerFileFormat);
+    }
+  };
+  std::vector<TestParam> testSettings;
+  // Deduplicate picks whole rows and partial-update merges fields, and each
+  // reads the files with its own split reader.
+  for (const auto* mergeEngine : {"deduplicate", "partial-update"}) {
+    for (auto olderFileFormat : fileFormats()) {
+      for (auto newerFileFormat : fileFormats()) {
+        testSettings.push_back({mergeEngine, olderFileFormat, newerFileFormat});
+      }
+    }
+  }
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto plan = makePrimaryKeyScanPlan(
+        rowType, rowType, {{"merge-engine", testData.mergeEngine}});
     const auto files = makeFilePaths(2);
     const std::vector<PaimonDataFile> dataFiles{
-        writePrimaryKeyFile(files[0]->getPath(), older, {1, 2}, format),
-        writePrimaryKeyFile(files[1]->getPath(), newer, {3}, format)};
+        writePrimaryKeyFile(
+            files[0]->getPath(), older, {1, 2}, testData.olderFileFormat),
+        writePrimaryKeyFile(
+            files[1]->getPath(), newer, {3}, testData.newerFileFormat)};
     exec::test::AssertQueryBuilder(plan)
         .connectorSessionProperty(
             kPaimonConnectorId,

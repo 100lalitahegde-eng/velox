@@ -170,7 +170,8 @@ class PaimonMergeStream final : public MergeStream {
   const PaimonDataFile& dataFile_;
   // Reads the columns of 'layout_' from the file.
   const std::unique_ptr<connector::FileSplitReader> reader_;
-  // Layout of the rows 'reader_' returns, shared by the streams of a split.
+  // Layout of the rows 'reader_' returns, shared by the streams of a split
+  // with the same system column casing.
   const std::shared_ptr<const PaimonMergeLayout> layout_;
   // Maximum number of rows a read returns.
   const uint64_t batchSize_;

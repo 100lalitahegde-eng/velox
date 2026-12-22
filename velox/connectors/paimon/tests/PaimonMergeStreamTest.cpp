@@ -123,12 +123,15 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
   // Writes 'rows' to a DWRF file in the layout of Paimon primary-key files,
   // [_KEY_<key> for each of 'keys', _SEQUENCE_NUMBER, _VALUE_KIND, table
   // columns], and returns its data file. Rows are inserts unless 'rowKinds'
-  // says otherwise.
+  // says otherwise. 'lowerCaseSystemColumns' names _SEQUENCE_NUMBER and
+  // _VALUE_KIND in lowercase, as readers that read file column names as
+  // lowercase return them.
   PaimonDataFile writeFile(
       const std::vector<std::string>& keys,
       const RowVectorPtr& rows,
       const std::vector<int64_t>& sequenceNumbers,
-      const std::vector<PaimonRowKind>& rowKinds = {}) {
+      const std::vector<PaimonRowKind>& rowKinds = {},
+      bool lowerCaseSystemColumns = false) {
     VELOX_CHECK_EQ(sequenceNumbers.size(), rows->size());
     std::vector<int8_t> valueKinds(
         rows->size(), static_cast<int8_t>(PaimonRowKind::kInsert));
@@ -145,9 +148,10 @@ class PaimonMergeStreamTest : public exec::test::HiveConnectorTestBase {
       names.push_back(fmt::format("_KEY_{}", key));
       columns.push_back(rows->childAt(key));
     }
-    names.emplace_back("_SEQUENCE_NUMBER");
+    names.emplace_back(
+        lowerCaseSystemColumns ? "_sequence_number" : "_SEQUENCE_NUMBER");
     columns.push_back(makeFlatVector<int64_t>(sequenceNumbers));
-    names.emplace_back("_VALUE_KIND");
+    names.emplace_back(lowerCaseSystemColumns ? "_value_kind" : "_VALUE_KIND");
     columns.push_back(makeFlatVector<int8_t>(valueKinds));
     const auto& rowType = rows->rowType();
     names.insert(names.end(), rowType->names().begin(), rowType->names().end());
@@ -531,6 +535,36 @@ TEST_F(PaimonMergeStreamTest, compare) {
     EXPECT_GT(older->compare(*newer), 0);
     EXPECT_LT(newer->compare(*older), 0);
   }
+}
+
+// The files of a split can differ in format, and so can the names their
+// readers return for _SEQUENCE_NUMBER and _VALUE_KIND. Streams whose layouts
+// differ only in those names compare rows and match keys by column index.
+TEST_F(PaimonMergeStreamTest, systemColumnCasing) {
+  const auto rowType = ROW({{"id", BIGINT()}});
+  const auto tableHandle = makeTableHandle(rowType, {"id"});
+  const auto upperCaseLayout = makeLayout(*tableHandle, ROW({}, {}));
+  const auto lowerCaseLayout =
+      std::make_shared<const PaimonMergeLayout>(PaimonMergeLayout::create(
+          *tableHandle, ROW({}, {}), /*lowerCaseSystemColumns=*/true));
+  const auto rows = makeRowVector({"id"}, {makeFlatVector<int64_t>({1})});
+  const auto olderFile = writeFile({"id"}, rows, {1});
+  const auto newerFile = writeFile(
+      {"id"},
+      rows,
+      {2},
+      /*rowKinds=*/{},
+      /*lowerCaseSystemColumns=*/true);
+  // The newer file comes first in the split, so only the sequence numbers
+  // order the rows.
+  auto older =
+      openStream(1, olderFile, *tableHandle, upperCaseLayout, /*batchSize=*/10);
+  auto newer =
+      openStream(0, newerFile, *tableHandle, lowerCaseLayout, /*batchSize=*/10);
+
+  EXPECT_LT(older->compare(*newer), 0);
+  EXPECT_GT(newer->compare(*older), 0);
+  EXPECT_TRUE(newer->hasSameKey(*older->batch(), older->row()));
 }
 
 } // namespace
