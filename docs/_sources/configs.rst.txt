@@ -266,10 +266,6 @@ Generic Configuration
      - integer
      - 16
      - Byte length of the string prefix stored in the prefix-sort buffer. This doesn't include the null byte.
-   * - prefixsort_packed_prefix_enabled
-     - boolean
-     - false
-     - Enables variable-length KeyEncoder prefix packing instead of fixed-width string prefix slots in prefix-sort.
    * - shuffle_compression_codec
      - string
      - none
