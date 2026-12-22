@@ -129,6 +129,9 @@ std::vector<MapEntry> mapEntries(const ValueRef& map) {
 
 ValueRef rowField(const ValueRef& row, column_index_t field) {
   const auto* base = row.vector->wrappedVector()->asUnchecked<RowVector>();
+  if (field >= base->childrenSize()) {
+    return {};
+  }
   return {base->childAt(field).get(), row.vector->wrappedIndex(row.index)};
 }
 
@@ -136,10 +139,11 @@ std::vector<ValueRef> rowFields(const ValueRef& row) {
   const auto* base = row.vector->wrappedVector()->asUnchecked<RowVector>();
   const auto index = row.vector->wrappedIndex(row.index);
   std::vector<ValueRef> fields;
-  fields.reserve(base->childrenSize());
+  fields.reserve(base->type()->size());
   for (const auto& child : base->children()) {
     fields.push_back({child.get(), index});
   }
+  fields.resize(base->type()->size());
   return fields;
 }
 

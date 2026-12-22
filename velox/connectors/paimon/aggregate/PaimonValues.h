@@ -35,11 +35,12 @@ inline bool isNullAt(const BaseVector& vector, vector_size_t row) {
 
 /// Returns the non-null value of type T at row 'row' of 'vector'. Calls
 /// FlatVector::valueAtFast(), which is not virtual, if 'vector' is flat.
+/// Loads 'vector' if it is lazy.
 template <typename T>
 T valueAt(const BaseVector& vector, vector_size_t row) {
   return vector.isFlatEncoding()
       ? vector.asUnchecked<FlatVector<T>>()->valueAtFast(row)
-      : vector.asUnchecked<SimpleVector<T>>()->valueAt(row);
+      : vector.loadedVector()->asUnchecked<SimpleVector<T>>()->valueAt(row);
 }
 
 /// Reference to a value in a vector of any encoding. A null 'vector' stands for
@@ -71,10 +72,12 @@ std::vector<ValueRef> arrayElements(const ValueRef& array);
 /// Returns the entries of the non-null map 'map'.
 std::vector<MapEntry> mapEntries(const ValueRef& map);
 
-/// Returns field 'field' of the non-null row 'row'.
+/// Returns field 'field' of the non-null row 'row'. A field that the row
+/// vector has no child for, because a query does not project it, is null.
 ValueRef rowField(const ValueRef& row, column_index_t field);
 
-/// Returns the fields of the non-null row 'row'.
+/// Returns the fields of the non-null row 'row', one for each field of its
+/// type. Fields that the row vector has no child for are null.
 std::vector<ValueRef> rowFields(const ValueRef& row);
 
 /// Copies 'value' to row 'index' of 'target' with BaseVector::copyRanges(),

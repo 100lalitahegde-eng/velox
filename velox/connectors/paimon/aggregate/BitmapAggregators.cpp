@@ -40,6 +40,9 @@ class RoaringBitmapAggregator final : public PaimonFieldAggregator {
 
   void reset() override {
     hasValue_ = false;
+    // Frees the result of the last merge, which can be large.
+    merged_.clear();
+    merged_.shrink_to_fit();
   }
 
   void add(const BaseVector& input, vector_size_t row) override {
