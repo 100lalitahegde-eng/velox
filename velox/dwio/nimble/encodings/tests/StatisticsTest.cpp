@@ -692,6 +692,39 @@ TYPED_TEST(StatisticsStringTests, create) {
   }
 }
 
+TYPED_TEST(StatisticsStringTests, uniqueCountsOfLongStrings) {
+  // Strings longer than StringValueHash::kMaxShortStringBytes are hashed with
+  // XXH3 rather than absl::Hash. The two long values differ only in their last
+  // byte.
+  const std::string shortValue(8, 's');
+  const std::string longValue(3'072, 'v');
+  std::string otherLongValue = longValue;
+  otherLongValue.back() = 'w';
+  ASSERT_GT(
+      longValue.size(), nimble::detail::StringValueHash::kMaxShortStringBytes);
+  const std::vector<std::string> data{
+      longValue,
+      shortValue,
+      otherLongValue,
+      longValue,
+      longValue,
+      shortValue,
+  };
+
+  const auto statistics =
+      nimble::Statistics<std::string_view, std::string>::create(data);
+
+  const auto& uniqueCounts = statistics.uniqueCounts().value();
+  EXPECT_EQ(uniqueCounts.size(), 3);
+  EXPECT_EQ(uniqueCounts.at(longValue), 3);
+  EXPECT_EQ(uniqueCounts.at(otherLongValue), 1);
+  EXPECT_EQ(uniqueCounts.at(shortValue), 2);
+  EXPECT_EQ(
+      uniqueCounts.uniqueStringBytes(),
+      longValue.size() + otherLongValue.size() + shortValue.size());
+  EXPECT_EQ(uniqueCounts.mostFrequent()->first, longValue);
+}
+
 TYPED_TEST(StatisticsNumericTests, repeat) {
   using T = TypeParam;
   using ValueType = typename T::valueType;

@@ -20,6 +20,7 @@
 #include <limits>
 #include <optional>
 #include <span>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -33,10 +34,37 @@
 
 namespace facebook::nimble {
 
+namespace detail {
+
+/// Hashes a string longer than StringValueHash::kMaxShortStringBytes with XXH3.
+uint64_t hashLongString(std::string_view value);
+
+/// Hashes the keys of a string map of unique values. absl::Hash is faster on
+/// short strings, while XXH3 hashes long ones several times faster, such as
+/// the 3 KB values of a VARBINARY vector column, which counting the unique
+/// values of a chunk hashes in full.
+struct StringValueHash {
+  static constexpr size_t kMaxShortStringBytes{64};
+
+  size_t operator()(std::string_view value) const {
+    if (value.size() <= kMaxShortStringBytes) {
+      return absl::Hash<std::string_view>{}(value);
+    }
+    return hashLongString(value);
+  }
+};
+
+/// The hash of the keys of a map of unique values of type T.
+template <typename T>
+using UniqueValueHash =
+    std::conditional_t<isStringType<T>(), StringValueHash, absl::Hash<T>>;
+
+} // namespace detail
+
 template <typename T, typename InputType = T>
 class UniqueValueCounts {
  public:
-  using MapType = absl::flat_hash_map<T, uint64_t>;
+  using MapType = absl::flat_hash_map<T, uint64_t, detail::UniqueValueHash<T>>;
 
   struct Iterator {
     using iterator_category = std::forward_iterator_tag;
