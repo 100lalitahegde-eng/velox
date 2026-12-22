@@ -75,6 +75,7 @@ ClusterIndexWriter::ClusterIndexWriter(
               .keyStreamId = stripeKeyStreamId(
                   options.keyStreamLayout,
                   options.indexStreamIds),
+              .bloomFilterConfig = config.bloomFilterConfig,
           },
           createFlatKeyChunkBuilder(
               clusterIndexFactory(config.name)

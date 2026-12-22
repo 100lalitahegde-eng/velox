@@ -102,6 +102,14 @@ table ClusterIndex {
   /// row. Point lookups through NimbleIndexProjector require it. Roots written
   /// before it read as false.
   no_duplicate_key:bool = false;
+
+  /// Bloom filter over every encoded key in the file, so that a point lookup
+  /// for an absent key can skip loading and searching a partition. Absent
+  /// when the writer was not configured to build one. The section holds the
+  /// bytes the bloom filter's builder produced, ending in the trailer that
+  /// names the bloom filter layout. It lives outside this table so that readers
+  /// doing only range scans never load it.
+  bloom_filter:MetadataSection;
 }
 
 root_type ClusterIndex;

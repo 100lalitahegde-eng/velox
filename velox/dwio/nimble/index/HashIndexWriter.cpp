@@ -91,19 +91,19 @@ flatbuffers::Offset<serialization::BloomFilter>
 HashIndexWriter::buildBloomFilter(
     flatbuffers::FlatBufferBuilder& builder,
     const IndexAccumulator& accumulator) const {
-  if (accumulator.options.bloomFilter == nullptr) {
+  if (accumulator.options.bloomFilterConfig == nullptr) {
     return 0;
   }
   // The configured bloom filter was set up before any keys existed. The entry
   // count is exact for this file, so size the bloom filter up front rather than
   // having the builder keep a hash per key until finish().
-  auto config = *accumulator.options.bloomFilter;
+  auto config = *accumulator.options.bloomFilterConfig;
   config.numKeys = accumulator.entries.size();
-  auto bloomFilter = createBloomFilterBuilder(config, pool_);
+  auto bloomFilterBuilder = createBloomFilterBuilder(config, pool_);
   for (const auto& entry : accumulator.entries) {
-    bloomFilter->insert(entry.key);
+    bloomFilterBuilder->insert(entry.key);
   }
-  const auto serialized = bloomFilter->finish();
+  const auto serialized = bloomFilterBuilder->finish();
   auto dataVec = builder.CreateVector(
       reinterpret_cast<const uint8_t*>(serialized.data()), serialized.size());
   return serialization::CreateBloomFilter(builder, config.bitsPerKey, dataVec);
@@ -256,7 +256,7 @@ HashIndexWriter::Options HashIndexWriter::makeOptions(
   auto options = Options{
       .columns = hashIndexConfig.columns,
       .loadFactor = hashIndexConfig.loadFactor,
-      .bloomFilter = hashIndexConfig.bloomFilter,
+      .bloomFilterConfig = hashIndexConfig.bloomFilterConfig,
       .maxPartitionSizeBytes = hashIndexConfig.maxPartitionSizeBytes,
   };
   NIMBLE_USER_CHECK(
@@ -267,11 +267,13 @@ HashIndexWriter::Options HashIndexWriter::makeOptions(
   NIMBLE_USER_CHECK(
       !options.columns.empty(), "Hash index must have at least one column");
   NIMBLE_USER_CHECK(
-      options.bloomFilter == nullptr ||
-          (std::isfinite(options.bloomFilter->bitsPerKey) &&
-           options.bloomFilter->bitsPerKey > 0),
+      options.bloomFilterConfig == nullptr ||
+          (std::isfinite(options.bloomFilterConfig->bitsPerKey) &&
+           options.bloomFilterConfig->bitsPerKey > 0),
       "Bloom filter bits per key must be finite and positive, but got: {}",
-      options.bloomFilter == nullptr ? 0 : options.bloomFilter->bitsPerKey);
+      options.bloomFilterConfig == nullptr
+          ? 0
+          : options.bloomFilterConfig->bitsPerKey);
   return options;
 }
 

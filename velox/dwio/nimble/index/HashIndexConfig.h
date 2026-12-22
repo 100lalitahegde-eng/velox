@@ -35,12 +35,12 @@ struct HashIndexConfig final : IndexConfig {
       std::string indexName,
       std::vector<std::string> columns,
       float loadFactor,
-      std::shared_ptr<const BloomFilterConfig> bloomFilter,
+      std::shared_ptr<const BloomFilterConfig> bloomFilterConfig,
       uint64_t maxPartitionSizeBytes)
       : IndexConfig{IndexFamily::Dense, std::move(indexName)},
         columns{std::move(columns)},
         loadFactor{loadFactor},
-        bloomFilter{std::move(bloomFilter)},
+        bloomFilterConfig{std::move(bloomFilterConfig)},
         maxPartitionSizeBytes{maxPartitionSizeBytes} {}
 
   /// Columns forming the composite lookup key.
@@ -48,8 +48,9 @@ struct HashIndexConfig final : IndexConfig {
   /// Target hash-table load factor. Lower values reduce collisions at the
   /// cost of additional buckets.
   float loadFactor;
-  /// Bloom filter for fast negative lookups, or null to write none.
-  std::shared_ptr<const BloomFilterConfig> bloomFilter;
+  /// Configures the bloom filter for fast negative lookups, or null to write
+  /// none.
+  std::shared_ptr<const BloomFilterConfig> bloomFilterConfig;
   /// Maximum independently loadable partition size. Zero disables
   /// partitioning.
   uint64_t maxPartitionSizeBytes;
@@ -73,15 +74,16 @@ class HashIndexConfigBuilder {
 
   /// Enables the default split-block bloom filter at 'bitsPerKey'.
   HashIndexConfigBuilder& withBloomFilter(float bitsPerKey) {
-    bloomFilter_ = std::make_shared<const BlockedBloomFilterConfig>(bitsPerKey);
+    bloomFilterConfig_ =
+        std::make_shared<const BlockedBloomFilterConfig>(bitsPerKey);
     return *this;
   }
 
-  /// Enables a bloom filter built by whichever factory 'bloomFilter' selects,
-  /// including layouts registered outside this library.
+  /// Enables a bloom filter built by whichever factory 'bloomFilterConfig'
+  /// selects, including layouts registered outside this library.
   HashIndexConfigBuilder& withBloomFilter(
-      std::shared_ptr<const BloomFilterConfig> bloomFilter) {
-    bloomFilter_ = std::move(bloomFilter);
+      std::shared_ptr<const BloomFilterConfig> bloomFilterConfig) {
+    bloomFilterConfig_ = std::move(bloomFilterConfig);
     return *this;
   }
 
@@ -97,14 +99,14 @@ class HashIndexConfigBuilder {
         std::string{kDenseHashIndexName},
         columns_,
         loadFactor_,
-        bloomFilter_,
+        bloomFilterConfig_,
         maxPartitionSizeBytes_);
   }
 
  private:
   std::vector<std::string> columns_;
   float loadFactor_{0.7f};
-  std::shared_ptr<const BloomFilterConfig> bloomFilter_;
+  std::shared_ptr<const BloomFilterConfig> bloomFilterConfig_;
   uint64_t maxPartitionSizeBytes_{0};
 };
 

@@ -657,6 +657,7 @@ TrieClusterIndexWriter::TrieClusterIndexWriter(
               .keyStreamId = stripeKeyStreamId(
                   options.keyStreamLayout,
                   options.indexStreamIds),
+              .bloomFilterConfig = config.bloomFilterConfig,
           },
           createTrieKeyChunkBuilder(
               std::move(keyCodec),
