@@ -17,7 +17,6 @@
 
 #include <optional>
 #include <string>
-#include <string_view>
 
 #include "velox/common/base/Macros.h"
 #include "velox/core/QueryConfig.h"
@@ -38,11 +37,6 @@ class TimestampWithTimeZoneRenderZone {
                 ? std::optional<std::string>(
                       functions::getSessionTimeZoneName(config))
                 : std::nullopt) {}
-
-  /// Renders every value in 'zone', the constant zone argument of a function,
-  /// whatever the query's settings.
-  explicit TimestampWithTimeZoneRenderZone(std::string_view zone)
-      : zoneName_(zone) {}
 
   /// Returns the zone to render 'timestampWithTimeZone' in.
   VELOX_GPU_COMPATIBLE const tz::TimeZone* get(
