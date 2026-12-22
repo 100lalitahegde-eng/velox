@@ -16,6 +16,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -29,6 +30,7 @@
 #include "velox/buffer/Buffer.h"
 #include "velox/common/file/Region.h"
 #include "velox/dwio/nimble/common/StripeRange.h"
+#include "velox/dwio/nimble/index/BloomFilter.h"
 #include "velox/dwio/nimble/index/IndexLookup.h"
 #include "velox/dwio/nimble/index/IndexTypes.h"
 #include "velox/dwio/nimble/index/KeyChunkDecoder.h"
@@ -60,10 +62,16 @@ class ClusterIndexTestHelper;
 /// blob per partition, or each stripe's key stream is its key chunk, as
 /// keyStreamLayout() tells.
 ///
+/// The file may also store a bloom filter over all of its keys. A point lookup
+/// asks it first, so it returns no rows for most absent keys without reading a
+/// partition or a key chunk. The first point lookup that needs the bloom filter
+/// loads it, and the index keeps it. Range scans never load it.
+///
 /// Thread-safety: `lookup()` and `keyAtRow()` are safe for concurrent use
-/// from multiple threads. Partition metadata and key-stream chunks are
-/// lazily loaded under internal locks (SharedMutex for partitions, per-
-/// partition mutex for chunks).
+/// from multiple threads. Partition metadata, key-stream chunks and the bloom
+/// filter are lazily loaded under internal locks (SharedMutex for partitions,
+/// per-partition mutex for chunks, a SharedMutex of its own for the bloom
+/// filter).
 ///
 /// Example usage:
 ///   auto index = ClusterIndex::create(std::move(rootSection), ...);
@@ -76,6 +84,11 @@ class ClusterIndexTestHelper;
 ///
 class ClusterIndexBase : public IndexLookup {
  public:
+  /// Number of point lookup keys that the bloom filter ruled out, so the lookup
+  /// read no partition and no key chunk for them.
+  static constexpr std::string_view kNumBloomFilterSkips{
+      "clusterIndex.numBloomFilterSkips"};
+
   ~ClusterIndexBase() override;
 
   const std::vector<std::string>& indexColumns() const override {
@@ -83,6 +96,9 @@ class ClusterIndexBase : public IndexLookup {
   }
 
   LookupResult lookup(const LookupRequest& request) const override;
+
+  /// Returns kNumBloomFilterSkips once it is above zero.
+  folly::F14FastMap<std::string, velox::RuntimeMetric> stats() const override;
 
   /// The rows of one key range and a cursor over their keys.
   struct SeekResult {
@@ -266,10 +282,11 @@ class ClusterIndexBase : public IndexLookup {
 
   // Eagerly loads all partition metadata via a single coalesced metadata IO,
   // then decodes each partition's key-stream chunks via one batched data IO
-  // per partition. After this returns, subsequent lookups against any
-  // partition/chunk hit pure-memory state (assuming pinIndex_=true, which is
-  // enforced). Runs only in the constructor, before any lookup, because it
-  // uses the batch API of dataInput_, which is not thread-safe.
+  // per partition. Loads the bloom filter of the file too, if it has one. After
+  // this returns, subsequent lookups against any partition/chunk hit
+  // pure-memory state (assuming pinIndex_=true, which is enforced). Runs only
+  // in the constructor, before any lookup, because it uses the batch API of
+  // dataInput_, which is not thread-safe.
   void preloadIndex();
 
   // Builds the flat LookupResult from partitionRowRanges. Subclasses override
@@ -448,7 +465,8 @@ class ClusterIndexBase : public IndexLookup {
   // upper bound reads when it is in the same chunk. 'lowerBoundChunk' can be
   // null. A point lookup finds the rows of each key with one search in the
   // key chunk of the key, from its first row to the row after its last row in
-  // that chunk, and leaves 'lowerBoundChunk' unset.
+  // that chunk, and leaves 'lowerBoundChunk' unset. It reads no partition and
+  // no key chunk for a key that the bloom filter rules out.
   //
   // TODO: Return the rows of a key whose run continues into the next key
   // chunk, as a range scan does.
@@ -597,6 +615,11 @@ class ClusterIndexBase : public IndexLookup {
   // Returns the partition, loading on demand if needed. Never evicted.
   const IndexPartitionBase* loadPartition(uint32_t partitionId) const;
 
+  // Returns the bloom filter over the keys of the file, loading it on demand,
+  // or null when the file has none. Never evicted. A load that fails throws
+  // and keeps nothing, so the next call tries again.
+  const BloomFilterReader* maybeLoadBloomFilter() const;
+
   // Batch-loads the metadata for the given partitionIds via a single
   // coalesced IO. Caller guarantees each id is < numPartitions_ and not
   // already loaded. Used by preloadIndex().
@@ -639,7 +662,7 @@ class ClusterIndexBase : public IndexLookup {
   // Total number of rows in the file.
   const uint32_t numRows_;
 
-  // Reads the partition metadata.
+  // Reads the partition metadata and the bloom filter.
   const std::shared_ptr<MetadataInput> metadataInput_;
 
   // Reads the key streams. A cached input keeps one cache entry per key chunk.
@@ -670,6 +693,17 @@ class ClusterIndexBase : public IndexLookup {
 
   // Partitions loaded on demand and never evicted. Accessed by raw pointer.
   mutable std::vector<std::unique_ptr<IndexPartitionBase>> partitions_;
+
+  // Protects bloomFilter_ against concurrent lazy loading. Separate from
+  // mutex_, so that a range scan never waits for a read of the bloom filter.
+  mutable folly::SharedMutex bloomFilterMutex_;
+
+  // Bloom filter loaded on demand and never evicted. Accessed by raw pointer.
+  // Stays null when the file has none.
+  mutable std::unique_ptr<BloomFilterReader> bloomFilter_;
+
+  // Number of point lookup keys that bloomFilter_ ruled out.
+  mutable std::atomic_uint64_t numBloomFilterSkips_{0};
 
   friend class test::ClusterIndexTestHelper;
 };

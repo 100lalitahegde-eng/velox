@@ -13,16 +13,24 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 #include <atomic>
+#include <exception>
 #include <thread>
 
 #include "velox/dwio/nimble/common/Buffer.h"
+#include "velox/dwio/nimble/common/Exceptions.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/common/tests/TestUtils.h"
 #include "velox/dwio/nimble/encodings/common/EncodingFactory.h"
 #include "velox/dwio/nimble/encodings/selection/EncodingSelectionPolicy.h"
+#include "velox/dwio/nimble/index/BlockedBloomFilter.h"
+#include "velox/dwio/nimble/index/BloomFilter.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
+#include "velox/dwio/nimble/index/ClusterIndexConfig.h"
+#include "velox/dwio/nimble/index/IndexConstants.h"
+#include "velox/dwio/nimble/index/IndexKeyEncoder.h"
 #include "velox/dwio/nimble/index/tests/ClusterIndexTestBase.h"
 #include "velox/dwio/nimble/index/tests/ClusterIndexTestUtils.h"
 #include "velox/dwio/nimble/tablet/BlockCache.h"
@@ -41,7 +49,13 @@
 #include "velox/common/testutil/TempDirectoryPath.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/nimble/writer/ChunkedStreamWriter.h"
+#include "velox/dwio/nimble/writer/FlushPolicy.h"
+#include "velox/dwio/nimble/writer/Writer.h"
+#include "velox/dwio/nimble/writer/WriterOptions.h"
 #include "velox/serializers/KeyEncoder.h"
+#include "velox/type/Type.h"
+#include "velox/vector/ComplexVector.h"
+#include "velox/vector/tests/utils/VectorMaker.h"
 
 DECLARE_bool(velox_ssd_odirect);
 
@@ -101,6 +115,16 @@ std::vector<std::string> readKeyBatches(KeyCursor& cursor, size_t maxKeys) {
   EXPECT_EQ(buffers.size(), numBuffers);
   return {keys.begin(), keys.end()};
 }
+
+// Options of the files that ClusterIndexTest::writeKeyFile() writes.
+struct KeyFileOptions {
+  std::string_view indexName{kClusterIndexName};
+  KeyStreamLayout keyStreamLayout{KeyStreamLayout::kPartition};
+
+  // Null writes no bloom filter.
+  std::shared_ptr<const BloomFilterConfig> bloomFilterConfig{
+      std::make_shared<const BlockedBloomFilterConfig>(10.0f)};
+};
 
 class ClusterIndexTest : public ClusterIndexTestBase {
  protected:
@@ -331,6 +355,144 @@ class ClusterIndexTest : public ClusterIndexTestBase {
       });
     }
     return result;
+  }
+
+  // Rows of a file that writeKeyFile() writes.
+  static constexpr int64_t kNumRows{2'000};
+
+  // Returns 'keys' as the one column of a file that writeKeyFile() writes.
+  velox::RowVectorPtr makeKeyBatch(const std::vector<int64_t>& keys) {
+    velox::test::VectorMaker vectorMaker{pool_.get()};
+    return vectorMaker.rowVector(
+        {"key"}, {vectorMaker.flatVector<int64_t>(keys)});
+  }
+
+  // Writes a file with a cluster index in four stripes, each a partition of the
+  // index. Each even key k below kNumRows is on rows k and k + 1, so every odd
+  // key is absent.
+  std::shared_ptr<velox::ReadFile> writeKeyFile(
+      const KeyFileOptions& fileOptions) {
+    WriterOptions options;
+
+    // Ends a stripe after each batch.
+    options.flushPolicyFactory = [] {
+      return std::make_unique<LambdaFlushPolicy>(
+          [](const StripeProgress&) { return true; });
+    };
+
+    // Ends a stripe group, and with it a partition, after each stripe.
+    options.metadataFlushThreshold = 1;
+    options.clusterIndexKeyStreamLayout = fileOptions.keyStreamLayout;
+
+    // Keeps both rows of a key in one key chunk, since a point lookup finds
+    // only the rows of a key in one chunk.
+    options.clusterIndexConfig =
+        ClusterIndexConfigBuilder{fileOptions.indexName}
+            .withKeyColumns({"key"})
+            .withEnforceKeyOrder(true)
+            .withMaxRowsPerKeyChunk(100)
+            .withBloomFilter(fileOptions.bloomFilterConfig)
+            .build();
+
+    std::string file;
+    Writer writer(
+        velox::ROW("key", velox::BIGINT()),
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    constexpr int64_t kRowsPerStripe{500};
+    for (int64_t startRow = 0; startRow < kNumRows;
+         startRow += kRowsPerStripe) {
+      std::vector<int64_t> keys;
+      keys.reserve(kRowsPerStripe);
+      for (auto row = startRow; row < startRow + kRowsPerStripe; ++row) {
+        keys.emplace_back(row - row % 2);
+      }
+      writer.write(makeKeyBatch(keys));
+    }
+    writer.close();
+    return std::make_shared<velox::InMemoryReadFile>(std::move(file));
+  }
+
+  // Opens 'file' with its 'indexName' cluster index, whose reads
+  // indexIoStats_ counts.
+  std::shared_ptr<TabletReader> openKeyFile(
+      std::shared_ptr<velox::ReadFile> file,
+      std::string_view indexName = kClusterIndexName,
+      bool preloadIndex = false,
+      bool pinIndex = false) {
+    TabletReader::Options options;
+    options.loadClusterIndex = true;
+    options.clusterIndexName = indexName;
+    options.preloadIndex = preloadIndex;
+    options.pinIndex = pinIndex;
+    options.ioOptions.emplace(pool_.get())
+        .setMetadataIoStats(metadataIoStats_)
+        .setIndexIoStats(indexIoStats_);
+    auto reader = TabletReader::create(std::move(file), pool_.get(), options);
+    NIMBLE_CHECK_NOT_NULL(reader->clusterIndex(), "Expected a cluster index");
+    return reader;
+  }
+
+  // Returns 'keys' in the encoding of the index of writeKeyFile().
+  std::vector<std::string> encodeKeys(const std::vector<int64_t>& keys) {
+    const auto encoder = createNimbleIndexKeyEncoder(
+        {"key"},
+        velox::ROW("key", velox::BIGINT()),
+        {SortOrder{.ascending = true}},
+        pool_.get());
+    Buffer buffer{*pool_};
+    std::vector<std::string_view> encodedKeys;
+    encoder->encode(makeKeyBatch(keys), encodedKeys, [&](size_t size) {
+      return buffer.reserve(size);
+    });
+    return {encodedKeys.begin(), encodedKeys.end()};
+  }
+
+  // Row ranges of each key of a point lookup, in request order.
+  using RowsPerKey = std::vector<std::vector<RowRange>>;
+
+  // Returns what one point lookup of all 'keys' finds.
+  RowsPerKey pointLookupRows(
+      const ClusterIndexBase& index,
+      const std::vector<int64_t>& keys) {
+    const auto result = index.lookup(
+        *IndexLookup::LookupRequest::pointLookup(encodeKeys(keys)));
+    RowsPerKey rows;
+    rows.reserve(result.size());
+    for (uint32_t i = 0; i < result.size(); ++i) {
+      rows.emplace_back(result[i].begin(), result[i].end());
+    }
+    return rows;
+  }
+
+  // Returns the rows that hold each of 'keys' in a file of writeKeyFile().
+  static RowsPerKey storedRows(const std::vector<int64_t>& keys) {
+    RowsPerKey rows(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+      if (keys[i] % 2 == 0 && keys[i] >= 0 && keys[i] < kNumRows) {
+        rows[i].emplace_back(keys[i], keys[i] + 2);
+      }
+    }
+    return rows;
+  }
+
+  // Returns the keys from 'firstKey' up to 'endKey', exclusive, 'step' apart.
+  static std::vector<int64_t>
+  keyRange(int64_t firstKey, int64_t endKey, int64_t step) {
+    std::vector<int64_t> keys;
+    for (auto key = firstKey; key < endKey; key += step) {
+      keys.emplace_back(key);
+    }
+    return keys;
+  }
+
+  // Returns the counter of the keys that the bloom filter ruled out, or 0 when
+  // the index does not report it.
+  static int64_t numBloomFilterSkips(const ClusterIndexBase& index) {
+    const auto stats = index.stats();
+    const auto it = stats.find(ClusterIndexBase::kNumBloomFilterSkips);
+    return it == stats.end() ? 0 : it->second.sum;
   }
 };
 
@@ -2232,6 +2394,441 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<uint32_t>& info) {
       return fmt::format("rowsPerChunk_{}", info.param);
     });
+
+TEST_F(ClusterIndexTest, bloomFilterFindsStoredKeys) {
+  const auto keys = keyRange(0, kNumRows, /*step=*/2);
+  for (const auto indexName : {kClusterIndexName, kTrieClusterIndexName}) {
+    for (const auto keyStreamLayout :
+         {KeyStreamLayout::kPartition, KeyStreamLayout::kStripe}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "indexName={}, keyStreamLayout={}", indexName, keyStreamLayout));
+      const auto reader = openKeyFile(
+          writeKeyFile(
+              {.indexName = indexName, .keyStreamLayout = keyStreamLayout}),
+          indexName);
+      EXPECT_EQ(
+          pointLookupRows(*reader->clusterIndex(), keys), storedRows(keys));
+
+      // The bloom filter rules out no stored key, so the index reports no
+      // counter.
+      EXPECT_THAT(reader->clusterIndex()->stats(), ::testing::IsEmpty());
+    }
+  }
+}
+
+TEST_F(ClusterIndexTest, bloomFilterSkipsAbsentKeys) {
+  // Every key is between two stored keys.
+  const auto keys = keyRange(1, kNumRows - 1, /*step=*/2);
+  for (const auto indexName : {kClusterIndexName, kTrieClusterIndexName}) {
+    for (const auto keyStreamLayout :
+         {KeyStreamLayout::kPartition, KeyStreamLayout::kStripe}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "indexName={}, keyStreamLayout={}", indexName, keyStreamLayout));
+      const auto reader = openKeyFile(
+          writeKeyFile(
+              {.indexName = indexName, .keyStreamLayout = keyStreamLayout}),
+          indexName);
+      const auto& index = *reader->clusterIndex();
+
+      // Loads the bloom filter, and no partition but the first.
+      EXPECT_EQ(pointLookupRows(index, {0}), storedRows({0}));
+
+      size_t numFalsePositives{0};
+      for (const auto key : keys) {
+        SCOPED_TRACE(fmt::format("key={}", key));
+        const auto numSkips = numBloomFilterSkips(index);
+        const auto numReads = indexIoStats_->read().count();
+        ASSERT_EQ(pointLookupRows(index, {key}), storedRows({key}));
+        if (numBloomFilterSkips(index) == numSkips) {
+          ++numFalsePositives;
+          continue;
+        }
+        ASSERT_EQ(numBloomFilterSkips(index), numSkips + 1);
+
+        // Loads nothing, even while the partition of the key is not loaded.
+        ASSERT_EQ(indexIoStats_->read().count(), numReads);
+      }
+
+      // At 10 bits per key the rate is about 1%. The bound is loose enough to
+      // stay stable.
+      EXPECT_LT(numFalsePositives, keys.size() / 20);
+    }
+  }
+}
+
+TEST_F(ClusterIndexTest, bloomFilterKeepsRequestOrder) {
+  const auto reader = openKeyFile(writeKeyFile({}));
+  const auto& index = *reader->clusterIndex();
+
+  // The keys are not sorted, one repeats, and the absent ones are before, among
+  // and past the stored keys of the file.
+  EXPECT_THAT(
+      pointLookupRows(index, {-1, 1'002, 3, 0, 2'000, 1'998, 501, 1'002}),
+      ::testing::ElementsAre(
+          ::testing::IsEmpty(),
+          ::testing::ElementsAre(RowRange(1'002, 1'004)),
+          ::testing::IsEmpty(),
+          ::testing::ElementsAre(RowRange(0, 2)),
+          ::testing::IsEmpty(),
+          ::testing::ElementsAre(RowRange(1'998, 2'000)),
+          ::testing::IsEmpty(),
+          ::testing::ElementsAre(RowRange(1'002, 1'004))));
+
+  // The bloom filter rules out -1, 3 and 501. The lookup does not ask it for
+  // 2'000, which is past the last key.
+  EXPECT_EQ(numBloomFilterSkips(index), 3);
+
+  // Spells out the name of the counter. numBloomFilterSkips() takes it from the
+  // index, so it does not notice a wrong name.
+  EXPECT_THAT(
+      index.stats(),
+      ::testing::ElementsAre(
+          ::testing::Key("clusterIndex.numBloomFilterSkips")));
+}
+
+TEST_F(ClusterIndexTest, bloomFilterNotWritten) {
+  const auto reader = openKeyFile(writeKeyFile({.bloomFilterConfig = nullptr}));
+  const auto& index = *reader->clusterIndex();
+  const auto numReads = indexIoStats_->read().count();
+
+  // Reads a partition and a key chunk for the stored key, and as many for the
+  // absent one, and nothing else.
+  EXPECT_EQ(pointLookupRows(index, {500, 1'001}), storedRows({500, 1'001}));
+  EXPECT_EQ(indexIoStats_->read().count(), numReads + 4);
+
+  const auto keys = keyRange(0, kNumRows + 1, /*step=*/1);
+  EXPECT_EQ(pointLookupRows(index, keys), storedRows(keys));
+  EXPECT_THAT(index.stats(), ::testing::IsEmpty());
+}
+
+TEST_F(ClusterIndexTest, bloomFilterLoadedOnlyForPointLookups) {
+  // An index in the Stripe layout supports all of these calls.
+  const auto file = writeKeyFile({.keyStreamLayout = KeyStreamLayout::kStripe});
+  const auto storedKey = encodeKeys({500}).front();
+  const auto absentKey = encodeKeys({501}).front();
+  const auto nextAbsentKey = encodeKeys({503}).front();
+  const auto pastLastKey = encodeKeys({kNumRows}).front();
+
+  struct TestCase {
+    std::string name;
+    std::function<void(const ClusterIndexBase&)> call;
+  };
+  const std::vector<TestCase> testCases = {
+      {"range scan",
+       [&](const ClusterIndexBase& index) {
+         expectRows(
+             index.lookup(*makeKeyRequest(storedKey)), RowRange(500, 502));
+       }},
+      {"range scan between absent keys",
+       [&](const ClusterIndexBase& index) {
+         expectRows(
+             index.lookup(*IndexLookup::LookupRequest::rangeScan(
+                 {{.lowerKey = absentKey, .upperKey = nextAbsentKey}})),
+             RowRange(502, 504));
+       }},
+      {"seek",
+       [&](const ClusterIndexBase& index) {
+         EXPECT_EQ(
+             index.seek(makeKeyBounds(storedKey)).rows, RowRange(500, 502));
+       }},
+      {"stripes of a point lookup",
+       [&](const ClusterIndexBase& index) {
+         EXPECT_THAT(
+             toStrings(
+                 index.lookupStripes(*IndexLookup::LookupRequest::pointLookup(
+                     {storedKey, absentKey}))),
+             ::testing::ElementsAre("[1, 2)", "[1, 2)"));
+       }},
+      {"key cursor",
+       [&](const ClusterIndexBase& index) {
+         EXPECT_EQ(index.keyCursor(RowRange(500, 502))->next(), storedKey);
+       }},
+      {"key at row",
+       [&](const ClusterIndexBase& index) {
+         EXPECT_EQ(index.keyAtRow(500), storedKey);
+       }},
+      {"point lookup past the last key",
+       [&](const ClusterIndexBase& index) {
+         expectRows(
+             index.lookup(
+                 *IndexLookup::LookupRequest::pointLookup({pastLastKey})),
+             std::nullopt);
+       }},
+  };
+  for (const auto pinIndex : {false, true}) {
+    for (const auto& testCase : testCases) {
+      SCOPED_TRACE(
+          fmt::format("name={}, pinIndex={}", testCase.name, pinIndex));
+      const auto reader = openKeyFile(
+          file, kClusterIndexName, /*preloadIndex=*/false, pinIndex);
+      const auto& index = *reader->clusterIndex();
+      testCase.call(index);
+
+      // The bloom filter is not loaded yet, so the first point lookup reads it.
+      // It rules out the key, so the lookup reads nothing else.
+      const auto numReads = indexIoStats_->read().count();
+      const auto absentKeyRequest =
+          IndexLookup::LookupRequest::pointLookup({absentKey});
+      expectRows(index.lookup(*absentKeyRequest), std::nullopt);
+      EXPECT_EQ(numBloomFilterSkips(index), 1);
+      EXPECT_EQ(indexIoStats_->read().count(), numReads + 1);
+
+      // The index keeps the bloom filter.
+      expectRows(index.lookup(*absentKeyRequest), std::nullopt);
+      EXPECT_EQ(numBloomFilterSkips(index), 2);
+      EXPECT_EQ(indexIoStats_->read().count(), numReads + 1);
+
+      // The loaded bloom filter does not change the result of the call.
+      testCase.call(index);
+      EXPECT_EQ(numBloomFilterSkips(index), 2);
+    }
+  }
+}
+
+TEST_F(ClusterIndexTest, bloomFilterLoadedOnce) {
+  const auto file = writeKeyFile({});
+  const auto absentKeyRequest =
+      IndexLookup::LookupRequest::pointLookup(encodeKeys({501}));
+
+  // Each round races the first point lookups of a new index.
+  constexpr int32_t kNumThreads{8};
+  for (int32_t round = 0; round < 50; ++round) {
+    SCOPED_TRACE(fmt::format("round={}", round));
+    const auto reader = openKeyFile(file);
+    const auto& index = *reader->clusterIndex();
+    const auto numReads = indexIoStats_->read().count();
+
+    // Spins until every thread runs. Threads that sleep on a latch wake one
+    // after the other, so the first would load the bloom filter before the
+    // others look for it.
+    std::atomic_int32_t numRunning{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kNumThreads);
+    for (int32_t i = 0; i < kNumThreads; ++i) {
+      threads.emplace_back([&]() {
+        ++numRunning;
+        while (numRunning.load() < kNumThreads) {
+          std::this_thread::yield();
+        }
+        expectRows(index.lookup(*absentKeyRequest), std::nullopt);
+      });
+    }
+    for (auto& thread : threads) {
+      thread.join();
+    }
+
+    // The bloom filter rules out the key in every lookup, so its load is the
+    // only read.
+    EXPECT_EQ(numBloomFilterSkips(index), kNumThreads);
+    EXPECT_EQ(indexIoStats_->read().count(), numReads + 1);
+  }
+}
+
+// Debug-only: the test holds the load of the bloom filter in a TestValue hook,
+// which is compiled out under NDEBUG.
+DEBUG_ONLY_TEST_F(ClusterIndexTest, bloomFilterLoadDoesNotBlockRangeScans) {
+  const auto reader = openKeyFile(writeKeyFile({}));
+  const auto& index = *reader->clusterIndex();
+  const auto storedKey = encodeKeys({500}).front();
+
+  folly::Baton loadStarted;
+  folly::Baton loadAllowed;
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::index::ClusterIndexBase::maybeLoadBloomFilter",
+      std::function<void(MetadataSection*)>([&](MetadataSection* /*section*/) {
+        loadStarted.post();
+        loadAllowed.wait();
+      }));
+  std::thread pointLookup([&]() {
+    expectRows(
+        index.lookup(*IndexLookup::LookupRequest::pointLookup({storedKey})),
+        RowRange(500, 502));
+  });
+
+  // Bounds the waits, so that a regression fails the test instead of hanging
+  // it.
+  constexpr std::chrono::seconds kTimeout{30};
+  EXPECT_TRUE(loadStarted.try_wait_for(kTimeout));
+
+  folly::Baton rangeScanDone;
+  std::thread rangeScan([&]() {
+    expectRows(index.lookup(*makeKeyRequest(storedKey)), RowRange(500, 502));
+    rangeScanDone.post();
+  });
+  EXPECT_TRUE(rangeScanDone.try_wait_for(kTimeout));
+
+  loadAllowed.post();
+  rangeScan.join();
+  pointLookup.join();
+}
+
+TEST_F(ClusterIndexTest, bloomFilterPreloaded) {
+  const auto reader =
+      openKeyFile(writeKeyFile({}), kClusterIndexName, /*preloadIndex=*/true);
+  const auto& index = *reader->clusterIndex();
+  const auto numReads = indexIoStats_->read().count();
+  const auto keys = keyRange(0, kNumRows + 1, /*step=*/1);
+  EXPECT_EQ(pointLookupRows(index, keys), storedRows(keys));
+  EXPECT_EQ(indexIoStats_->read().count(), numReads);
+
+  // The bloom filter rules out most of the 1'000 odd keys of the batch.
+  EXPECT_GT(numBloomFilterSkips(index), 950);
+}
+
+TEST_F(ClusterIndexTest, bloomFilterCompressed) {
+  // The writer compresses metadata sections above 64 KiB. A bloom filter sized
+  // for 100'000 keys takes over 125'000 bytes, which are mostly zeros here,
+  // because the file holds only 1'000 keys.
+  auto bloomFilterConfig = std::make_shared<BlockedBloomFilterConfig>(10.0f);
+  bloomFilterConfig->numKeys = 100'000;
+  const auto file =
+      writeKeyFile({.bloomFilterConfig = std::move(bloomFilterConfig)});
+  EXPECT_LT(file->size(), 125'000);
+
+  const auto reader = openKeyFile(file);
+  const auto& index = *reader->clusterIndex();
+  const auto keys = keyRange(0, kNumRows + 1, /*step=*/1);
+  EXPECT_EQ(pointLookupRows(index, keys), storedRows(keys));
+  EXPECT_GT(numBloomFilterSkips(index), 0);
+}
+
+TEST_F(ClusterIndexTest, bloomFilterCached) {
+  // Compresses the bloom filter, as in bloomFilterCompressed. The block cache
+  // sizes the entry of the bloom filter by the uncompressed size in the index
+  // root. A reader without a block cache does not use that size.
+  auto bloomFilterConfig = std::make_shared<BlockedBloomFilterConfig>(10.0f);
+  bloomFilterConfig->numKeys = 100'000;
+  const auto file =
+      writeKeyFile({.bloomFilterConfig = std::move(bloomFilterConfig)});
+
+  auto allocator = std::make_shared<velox::memory::MallocAllocator>(
+      velox::memory::MemoryAllocator::Options{
+          .capacity = 1UL << 30, .reservationByteLimit = 0});
+  auto cache = velox::cache::AsyncDataCache::create(allocator.get());
+  testingResetBlockCache();
+  velox::FileHandle fileHandle;
+  fileHandle.file = file;
+  fileHandle.uuid = velox::StringIdLease(
+      velox::fileIds(), "ClusterIndexTest.bloomFilterCached");
+
+  // The first reader reads the bloom filter from the file, and the second from
+  // the cache.
+  for (const auto numBloomFilterReads : {1, 0}) {
+    SCOPED_TRACE(fmt::format("numBloomFilterReads={}", numBloomFilterReads));
+    TabletReader::Options options;
+    options.loadClusterIndex = true;
+    options.cacheIndex = true;
+    options.blockCache = getBlockCache(cache.get());
+    options.fileHandle = &fileHandle;
+    options.ioOptions.emplace(pool_.get())
+        .setMetadataIoStats(metadataIoStats_)
+        .setIndexIoStats(indexIoStats_);
+    const auto reader = TabletReader::create(file, pool_.get(), options);
+    const auto& index = *reader->clusterIndex();
+    const auto numReads = indexIoStats_->read().count();
+    EXPECT_EQ(pointLookupRows(index, {501}), storedRows({501}));
+    EXPECT_EQ(numBloomFilterSkips(index), 1);
+    EXPECT_EQ(indexIoStats_->read().count(), numReads + numBloomFilterReads);
+  }
+
+  testingResetBlockCache();
+  cache->shutdown();
+}
+
+TEST_F(ClusterIndexTest, bloomFilterReadFailure) {
+  const auto file =
+      std::make_shared<nimble::testing::TrackingReadFile>(writeKeyFile({}));
+  const auto reader = openKeyFile(file);
+  const auto& index = *reader->clusterIndex();
+
+  // Loads the partition and the key chunk of the key, so that a point lookup of
+  // it reads only the bloom filter.
+  expectRows(
+      index.lookup(*makeKeyRequest(encodeKeys({500}).front())),
+      RowRange(500, 502));
+
+  std::exception_ptr readError;
+  try {
+    NIMBLE_FAIL("Injected read failure");
+  } catch (const NimbleException&) {
+    readError = std::current_exception();
+  }
+  file->setReadError(readError);
+  NIMBLE_ASSERT_THROW(pointLookupRows(index, {500}), "Injected read failure");
+
+  // The next lookup reads the bloom filter again, which rules out the absent
+  // key.
+  file->clearReadError();
+  EXPECT_EQ(pointLookupRows(index, {500, 501}), storedRows({500, 501}));
+  EXPECT_EQ(numBloomFilterSkips(index), 1);
+}
+
+// Debug-only: the test fails the load of the bloom filter in a TestValue hook,
+// which is compiled out under NDEBUG.
+DEBUG_ONLY_TEST_F(ClusterIndexTest, bloomFilterPreloadFailure) {
+  const auto file = writeKeyFile({});
+  SCOPED_TESTVALUE_SET(
+      "facebook::nimble::index::ClusterIndexBase::maybeLoadBloomFilter",
+      std::function<void(MetadataSection*)>([](MetadataSection* /*section*/) {
+        NIMBLE_FAIL("Injected read failure");
+      }));
+  NIMBLE_ASSERT_THROW(
+      openKeyFile(file, kClusterIndexName, /*preloadIndex=*/true),
+      "Injected read failure");
+}
+
+TEST_F(ClusterIndexTest, bloomFilterOfUnknownType) {
+  // Finds the bloom filter in the file. It rules out the absent key, so it is
+  // the only section that the lookup reads.
+  const auto trackingFile =
+      std::make_shared<nimble::testing::TrackingReadFile>(writeKeyFile({}));
+  {
+    const auto reader = openKeyFile(trackingFile);
+    trackingFile->resetIoGroups();
+    EXPECT_EQ(
+        pointLookupRows(*reader->clusterIndex(), {501}), storedRows({501}));
+  }
+  const auto ioGroups = trackingFile->ioGroups();
+  ASSERT_THAT(ioGroups, ::testing::SizeIs(1));
+
+  // Gives the bloom filter a type that no factory is registered for.
+  auto contents = trackingFile->pread(0, trackingFile->size());
+  BloomFilterTrailer::write(
+      contents.data() + ioGroups[0].offset + ioGroups[0].size -
+          BloomFilterTrailer::kSize,
+      static_cast<BloomFilterType>(255));
+  const auto file =
+      std::make_shared<velox::InMemoryReadFile>(std::move(contents));
+
+  const auto reader = openKeyFile(file);
+  const auto& index = *reader->clusterIndex();
+  constexpr std::string_view kUnknownTypeError{
+      "No bloom filter factory is registered for type: 255"};
+  NIMBLE_ASSERT_USER_THROW(pointLookupRows(index, {500}), kUnknownTypeError);
+  NIMBLE_ASSERT_USER_THROW(pointLookupRows(index, {501}), kUnknownTypeError);
+
+  // Range scans do not need the bloom filter.
+  const auto storedKey = encodeKeys({500}).front();
+  expectRows(index.lookup(*makeKeyRequest(storedKey)), RowRange(500, 502));
+  EXPECT_EQ(index.seek(makeKeyBounds(storedKey)).rows, RowRange(500, 502));
+
+  // Preloading the index loads the bloom filter, so the file does not open.
+  NIMBLE_ASSERT_USER_THROW(
+      openKeyFile(file, kClusterIndexName, /*preloadIndex=*/true),
+      kUnknownTypeError);
+
+  // A trailer whose reserved bytes are not zero is unreadable, which fails the
+  // lookup too.
+  contents = trackingFile->pread(0, trackingFile->size());
+  contents[ioGroups[0].offset + ioGroups[0].size - 1] = 1;
+  const auto corruptedReader = openKeyFile(
+      std::make_shared<velox::InMemoryReadFile>(std::move(contents)));
+  NIMBLE_ASSERT_FILE_THROW(
+      pointLookupRows(*corruptedReader->clusterIndex(), {500}),
+      "Bloom filter trailer is unreadable");
+}
 
 TEST_F(ClusterIndexTest, keyAtRowMultiplePartitions) {
   // 2 partitions: partition 0 = rows 0-2 (key_a,key_b,key_c),

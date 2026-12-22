@@ -22,6 +22,7 @@
 #include <shared_mutex>
 
 #include "folly/json/json.h"
+#include "velox/common/base/RuntimeMetrics.h"
 #include "velox/common/testutil/TestValue.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/Exceptions.h"
@@ -53,6 +54,20 @@ KeyStreamLayout getKeyStreamLayout(
       static_cast<uint32_t>(serialization::KeyStreamLayout_MAX),
       "Unknown cluster index key stream layout");
   return static_cast<KeyStreamLayout>(layout);
+}
+
+// Converts a section reference of the index root to the section that
+// MetadataInput loads.
+MetadataSection toMetadataSection(
+    const serialization::MetadataSection* section) {
+  const auto& metadata = *velox::checkedNotNull(section);
+  const auto rawUncompressedSize = metadata.uncompressed_size();
+  return MetadataSection{
+      metadata.offset(),
+      metadata.size(),
+      static_cast<CompressionType>(metadata.compression_type()),
+      rawUncompressedSize > 0 ? std::optional<uint32_t>(rawUncompressedSize)
+                              : std::nullopt};
 }
 
 // Returns the metadata sections of the partitions: the ClusterIndexPartition
@@ -349,6 +364,9 @@ void ClusterIndexBase::preloadIndex() {
   for (uint32_t partitionId = 0; partitionId < numPartitions_; ++partitionId) {
     loadPartitionKeyStream(partitions_.at(partitionId).get());
   }
+
+  // Without this, the first point lookup would still read the bloom filter.
+  maybeLoadBloomFilter();
 }
 
 void ClusterIndexBase::loadPartitionKeyStream(
@@ -609,6 +627,14 @@ IndexLookup::LookupResult ClusterIndexBase::lookup(
       if (!partitionId.has_value()) {
         continue;
       }
+
+      // Most absent keys end here, before the lookup loads a partition or a key
+      // chunk for them.
+      const auto* bloomFilter = maybeLoadBloomFilter();
+      if (bloomFilter != nullptr && !bloomFilter->maybeContains(encodedKey)) {
+        ++numBloomFilterSkips_;
+        continue;
+      }
       const auto* partition = loadPartition(partitionId.value());
       const auto chunkLocation = lookupChunk(partition, encodedKey);
       const auto chunk =
@@ -634,6 +660,18 @@ IndexLookup::LookupResult ClusterIndexBase::lookup(
   resolvePartitionBounds(keyChunk, partitionLookups, lowerBoundChunk);
 
   return buildLookupResult(request, partitionRowRanges);
+}
+
+folly::F14FastMap<std::string, velox::RuntimeMetric> ClusterIndexBase::stats()
+    const {
+  folly::F14FastMap<std::string, velox::RuntimeMetric> result;
+  const auto numBloomFilterSkips =
+      static_cast<int64_t>(numBloomFilterSkips_.load());
+  if (numBloomFilterSkips > 0) {
+    result.emplace(
+        kNumBloomFilterSkips, velox::RuntimeMetric(numBloomFilterSkips));
+  }
+  return result;
 }
 
 std::vector<StripeRange> ClusterIndexBase::lookupStripes(
@@ -708,15 +746,7 @@ MetadataSection ClusterIndexBase::partitionSection(uint32_t partitionId) const {
   const auto& indexRoot = *velox::checkedNotNull(indexRoot_);
   const auto* indexPartitions = getPartitionSections(indexRoot);
   NIMBLE_CHECK_NOT_NULL(indexPartitions);
-  const auto* metadata = indexPartitions->Get(partitionId);
-  const auto& section = *velox::checkedNotNull(metadata);
-  const auto rawUncompressedSize = section.uncompressed_size();
-  return MetadataSection{
-      section.offset(),
-      section.size(),
-      static_cast<CompressionType>(section.compression_type()),
-      rawUncompressedSize > 0 ? std::optional<uint32_t>(rawUncompressedSize)
-                              : std::nullopt};
+  return toMetadataSection(indexPartitions->Get(partitionId));
 }
 
 ClusterIndexBase::IndexPartitionBase::IndexPartitionBase(
@@ -971,6 +1001,31 @@ const ClusterIndexBase::IndexPartitionBase* ClusterIndexBase::loadPartition(
     initializePartition(partitionId, std::move(*results.at(0)));
   }
   return partitions_.at(partitionId).get();
+}
+
+const BloomFilterReader* ClusterIndexBase::maybeLoadBloomFilter() const {
+  const auto* bloomFilterSection =
+      velox::checkedNotNull(indexRoot_)->bloom_filter();
+  if (bloomFilterSection == nullptr) {
+    return nullptr;
+  }
+  {
+    std::shared_lock lock(bloomFilterMutex_);
+    if (bloomFilter_ != nullptr) {
+      return bloomFilter_.get();
+    }
+  }
+  std::unique_lock lock(bloomFilterMutex_);
+  if (bloomFilter_ == nullptr) {
+    auto section = toMetadataSection(bloomFilterSection);
+    velox::common::testutil::TestValue::adjust(
+        "facebook::nimble::index::ClusterIndexBase::maybeLoadBloomFilter",
+        &section);
+    const auto results = metadataInput_->load({&section, 1});
+    NIMBLE_CHECK_EQ(results.size(), 1, "Expected one bloom filter section");
+    bloomFilter_ = createBloomFilterReader(results.at(0)->content(), pool_);
+  }
+  return bloomFilter_.get();
 }
 
 ChunkLocation ClusterIndexBase::lookupChunk(

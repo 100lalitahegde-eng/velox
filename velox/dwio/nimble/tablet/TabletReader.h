@@ -182,7 +182,8 @@ class TabletReader {
     std::string clusterIndexName{index::kClusterIndexName};
 
     /// Whether to eagerly preload all per-partition metadata and decode all
-    /// per-partition key streams during ClusterIndex construction. Only
+    /// per-partition key streams during ClusterIndex construction. Also loads
+    /// the bloom filter of the cluster index, if the file has one. Only
     /// effective when loadClusterIndex is also true. Implies pinIndex=true
     /// (chunks would otherwise be evicted before any lookup runs).
     /// Default false.

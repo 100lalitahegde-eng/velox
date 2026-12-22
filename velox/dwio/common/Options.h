@@ -1067,7 +1067,8 @@ class ReaderOptions : public io::ReaderOptions {
   }
 
   /// Whether to eagerly preload all per-partition metadata and decode all
-  /// per-partition key streams during file open. Only effective when
+  /// per-partition key streams during file open. Also loads the bloom filter of
+  /// the cluster index, if the file has one. Only effective when
   /// loadClusterIndex() is also true. Implies pinning so preloaded chunks
   /// are not evicted on first lookup. Default false.
   bool preloadIndex() const {

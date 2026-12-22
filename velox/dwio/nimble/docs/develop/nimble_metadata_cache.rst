@@ -749,6 +749,15 @@ Lazy Path
 
       result stored in stripeGroupCache_ as a weak ptr
 
+    ClusterIndexBase::maybeLoadBloomFilter()
+      no bloom filter in the file, or already loaded?
+        yes -> return            // zero IO, zero cache lookup
+        no  -> CachedMetadataInput::load([ClusterIndex bloom filter])
+
+      called by point lookups, and at open with preloadIndex
+      result kept as long as the index
+      range scans never load it
+
 8 Cache Write / Read Path Asymmetry
 -----------------------------------
 

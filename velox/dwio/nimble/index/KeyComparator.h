@@ -31,7 +31,10 @@ class KeyComparator {
   virtual ~KeyComparator() = default;
 
   /// Returns a negative value, zero or a positive value when 'lhs' sorts
-  /// before, with or after 'rhs'.
+  /// before, with or after 'rhs'. Returns zero only for identical keys. The
+  /// bloom filter of a cluster index matches exact key bytes, so a point lookup
+  /// would miss a stored key that compares equal to the key it looks for but
+  /// has other bytes.
   virtual int compare(std::string_view lhs, std::string_view rhs) const = 0;
 };
 

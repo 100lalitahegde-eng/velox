@@ -117,7 +117,8 @@ class IndexLookup {
     bool pinIndex{false};
 
     /// If true, eagerly loads all per-partition metadata and decodes all
-    /// per-partition key streams when the index is constructed. Requires
+    /// per-partition key streams when the index is constructed. Also loads the
+    /// bloom filter of the cluster index, if the file has one. Requires
     /// pinIndex=true; otherwise preloaded chunks would be evicted on the
     /// first lookup.
     bool preloadIndex{false};
