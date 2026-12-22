@@ -217,12 +217,11 @@ setting and any session time zone:</p>
 <span class="n">SELECT</span> <span class="n">hour</span><span class="p">(</span><span class="n">TIMESTAMP</span> <span class="s1">'2027-03-14 02:30 UTC'</span><span class="p">,</span> <span class="s1">'Asia/Kolkata'</span><span class="p">);</span>  <span class="o">--</span> <span class="mi">8</span>
 </pre></div>
 </div>
-<p><code class="docutils literal notranslate"><span class="pre">zone</span></code> is a zone name or offset such as <code class="docutils literal notranslate"><span class="pre">+05:30</span></code>. It may be any VARCHAR
-expression, such as a column, so each row is read in its own zone. A NULL
-<code class="docutils literal notranslate"><span class="pre">zone</span></code> makes the result NULL for that row. An unknown <code class="docutils literal notranslate"><span class="pre">zone</span></code> is an error
-for each row that reads a value in it or labels its result with it. <code class="docutils literal notranslate"><span class="pre">TRY</span></code>
-turns those rows into NULL. <code class="docutils literal notranslate"><span class="pre">date_add</span></code> and <code class="docutils literal notranslate"><span class="pre">date_trunc</span></code> label their result
-with <code class="docutils literal notranslate"><span class="pre">zone</span></code>, so they fail on an unknown <code class="docutils literal notranslate"><span class="pre">zone</span></code> for every unit.</p>
+<p><code class="docutils literal notranslate"><span class="pre">zone</span></code> is a constant zone name or offset such as <code class="docutils literal notranslate"><span class="pre">+05:30</span></code>. A NULL
+<code class="docutils literal notranslate"><span class="pre">zone</span></code> makes the result NULL. An unknown <code class="docutils literal notranslate"><span class="pre">zone</span></code> is an error once the
+function reads a value in it or labels its result with it. <code class="docutils literal notranslate"><span class="pre">date_add</span></code> and
+<code class="docutils literal notranslate"><span class="pre">date_trunc</span></code> label their result with <code class="docutils literal notranslate"><span class="pre">zone</span></code>, so they fail on an unknown
+<code class="docutils literal notranslate"><span class="pre">zone</span></code> for every unit.</p>
 <dl class="py function">
 <dt class="sig sig-object py" id="at_timezone">
 <span class="sig-name descname"><span class="pre">at_timezone</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">value</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">zone</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#at_timezone" title="Link to this definition">¶</a></dt>
