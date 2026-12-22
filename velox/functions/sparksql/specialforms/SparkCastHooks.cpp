@@ -18,6 +18,7 @@
 
 #include <cmath>
 #include <exception>
+#include <type_traits>
 
 #include "velox/common/EnumDefine.h"
 #include "velox/common/base/VeloxException.h"
@@ -94,8 +95,20 @@ Expected<Timestamp> SparkCastHooks::castNumberToTimestamp(
   static constexpr long double kMinTimestampMicros =
       static_cast<long double>(std::numeric_limits<int64_t>::min());
 
-  const long double micros =
-      static_cast<long double>(value) * Timestamp::kMicrosecondsInSecond;
+  // Spark multiplies a floating-point value by 1'000'000 in double precision.
+  // A more precise product can truncate to a different number of
+  // microseconds.
+  const long double micros = std::is_floating_point_v<T>
+      ? static_cast<double>(value) * Timestamp::kMicrosecondsInSecond
+      : static_cast<long double>(value) * Timestamp::kMicrosecondsInSecond;
+
+  // Spark's ANSI overflow check accepts products up to Long.MaxValue converted
+  // to double, which is 2^63. So a product of 2^63 saturates in every mode.
+  if constexpr (std::is_floating_point_v<T>) {
+    if (micros == -kMinTimestampMicros) [[unlikely]] {
+      return Timestamp::fromMicrosNoError(std::numeric_limits<int64_t>::max());
+    }
+  }
 
   if (micros > kMaxTimestampMicros) {
     if (allowOverflow) {

@@ -741,8 +741,11 @@ From floating-point types
 
 Casting from floating-point input to timestamp type is allowed.
 The input value is treated as the number of seconds since the epoch
-(``1970-01-01 00:00:00 UTC``) and converted to microseconds by truncating
-the fractional part.
+(``1970-01-01 00:00:00 UTC``). It is converted to microseconds by
+multiplying it by 1,000,000 in double precision and truncating the
+fractional part of the product. A product of exactly 2^63 is not
+treated as an overflow and gives the maximum timestamp, even when ANSI
+mode is enabled.
 
 When ANSI mode is disabled:
 
@@ -763,6 +766,8 @@ Valid examples
   SELECT cast(0.0 as timestamp); -- 1970-01-01 00:00:00
   SELECT cast(1727181032.0 as timestamp); -- 2024-09-24 12:30:32
   SELECT cast(-1727181032.0 as timestamp); -- 1915-04-09 11:29:28
+  SELECT cast(cast(2.675 as double) as timestamp); -- 1970-01-01 00:00:02.675
+  SELECT cast(cast(9223372036854.775390625 as double) as timestamp); -- 294247-01-10 04:00:54.775807
 
 Overflow examples
 

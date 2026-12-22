@@ -833,6 +833,43 @@ TEST_F(SparkCastExprTest, realDoubleToTimestamp) {
           Timestamp(0, 0),
       }));
 
+  // Spark multiplies DOUBLE seconds by 1'000'000 in DOUBLE precision and then
+  // truncates. The magnitude of each exact product is just below a whole number
+  // of microseconds, and the DOUBLE product rounds to that number.
+  testAllModes(
+      makeFlatVector<double>({
+          2.675,
+          1.15,
+          -35.855,
+          123'456'789.123,
+          3.14159,
+      }),
+      makeFlatVector<Timestamp>({
+          Timestamp(2, 675'000'000),
+          Timestamp(1, 150'000'000),
+          Timestamp(-36, 145'000'000),
+          Timestamp(123'456'789, 123'000'000),
+          Timestamp(3, 141'590'000),
+      }));
+
+  // This is the largest DOUBLE whose DOUBLE product is below 2^63. That
+  // product, 2^63 - 2048, is 322.5 microseconds more than the exact product.
+  testAllModes(
+      makeFlatVector<double>({9'223'372'036'854.7734375}),
+      makeFlatVector<Timestamp>({Timestamp(9'223'372'036'854, 773'760'000)}));
+
+  // The DOUBLE products of these values are 2^63 and -2^63. Spark returns the
+  // max and min timestamps for them in every mode.
+  testAllModes(
+      makeFlatVector<double>({
+          9'223'372'036'854.775390625,
+          -9'223'372'036'854.775390625,
+      }),
+      makeFlatVector<Timestamp>({
+          Timestamp(9'223'372'036'854, 775'807'000),
+          Timestamp(-9'223'372'036'855, 224'192'000),
+      }));
+
   // Legacy casts saturate on overflow.
   testAllModes(
       makeFlatVector<float>({std::numeric_limits<float>::max()}),
