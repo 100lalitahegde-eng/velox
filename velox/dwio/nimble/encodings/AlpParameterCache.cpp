@@ -28,6 +28,9 @@ std::string_view asStringView(std::span<const std::byte> bytes) {
 
 } // namespace
 
+AlpParameterCache::AlpParameterCache(uint32_t maxCandidateReuses)
+    : maxCandidateReuses_{maxCandidateReuses} {}
+
 std::optional<AlpParameterCache::Parameters> AlpParameterCache::find(
     std::span<const std::byte> sample,
     uint64_t exceptionBits) const {
@@ -57,9 +60,30 @@ void AlpParameterCache::add(
   nextSlot_ = (nextSlot_ + 1) % kCapacity;
 }
 
-void AlpParameterCache::clear() {
+void AlpParameterCache::clearSearches() {
   searches_.clear();
   nextSlot_ = 0;
+}
+
+const AlpParameterCache::Candidates* FOLLY_NULLABLE
+AlpParameterCache::reuseCandidates() {
+  if (!candidates_.has_value() || numCandidateReuses_ >= maxCandidateReuses_) {
+    return nullptr;
+  }
+  ++numCandidateReuses_;
+  return &*candidates_;
+}
+
+void AlpParameterCache::setCandidates(Candidates candidates) {
+  if (maxCandidateReuses_ == 0) {
+    return;
+  }
+  if (candidates.pairs.empty()) {
+    candidates_.reset();
+  } else {
+    candidates_ = std::move(candidates);
+  }
+  numCandidateReuses_ = 0;
 }
 
 } // namespace facebook::nimble

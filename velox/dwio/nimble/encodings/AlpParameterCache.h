@@ -21,6 +21,8 @@
 #include <string>
 #include <vector>
 
+#include <folly/CppAttributes.h>
+
 namespace facebook::nimble {
 
 /// Remembers the (exponent, factor) pairs that ALP parameter searches selected
@@ -37,6 +39,13 @@ namespace facebook::nimble {
 ///
 /// Holds the last kCapacity searches. Not thread-safe: one stream encode uses
 /// it at a time.
+///
+/// Optionally also keeps the candidate pairs of the stream's last full search,
+/// for later searches to compare instead of searching every pair, as the ALP
+/// paper does across the vectors of a row group. A writer that keeps one cache
+/// per stream across stripes then searches each stream fully about once every
+/// 'maxCandidateReuses' searches. Unlike remembered searches, reused
+/// candidates can select a different pair than a full search would.
 class AlpParameterCache {
  public:
   /// An ALP (exponent, factor) pair.
@@ -46,6 +55,17 @@ class AlpParameterCache {
 
     bool operator==(const Parameters& other) const = default;
   };
+
+  /// The pairs a full search compared on its whole sample, and the estimated
+  /// bits per sampled value of the pair it selected.
+  struct Candidates {
+    std::vector<Parameters> pairs;
+    double bitsPerValue{0};
+  };
+
+  /// Creates a cache that reuses the candidates of a full search up to
+  /// 'maxCandidateReuses' times. 0 keeps no candidates.
+  explicit AlpParameterCache(uint32_t maxCandidateReuses = 0);
 
   /// Returns the pair a search of 'sample', the bytes of its sample values,
   /// with 'exceptionBits' per exception selected, if remembered.
@@ -60,8 +80,18 @@ class AlpParameterCache {
       uint64_t exceptionBits,
       Parameters parameters);
 
-  /// Forgets every search.
-  void clear();
+  /// Forgets every search. Keeps the candidates.
+  void clearSearches();
+
+  /// Returns the candidates a search may compare instead of searching every
+  /// pair, counting one reuse. Returns nullptr when there are none, or when
+  /// they were reused 'maxCandidateReuses' times since they were set.
+  /// The pointer is valid until the next setCandidates() or cache destruction.
+  const Candidates* FOLLY_NULLABLE reuseCandidates();
+
+  /// Keeps the candidates of a full search, replacing earlier ones.
+  /// Empty pairs clear the saved candidates.
+  void setCandidates(Candidates candidates);
 
  private:
   // One remembered search.
@@ -79,9 +109,15 @@ class AlpParameterCache {
   // of their children.
   static constexpr size_t kCapacity{8};
 
+  // Reuses of one set of candidates before a full search replaces them.
+  uint32_t maxCandidateReuses_;
+
   std::vector<Search> searches_;
   // Slot add() replaces next once 'searches_' is full.
   size_t nextSlot_{0};
+  std::optional<Candidates> candidates_;
+  // Times reuseCandidates() returned 'candidates_'.
+  uint32_t numCandidateReuses_{0};
 };
 
 } // namespace facebook::nimble

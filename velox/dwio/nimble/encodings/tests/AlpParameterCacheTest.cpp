@@ -19,6 +19,7 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <vector>
 
 namespace facebook::nimble {
 namespace {
@@ -61,13 +62,64 @@ TEST(AlpParameterCacheTest, replacesOldestWhenFull) {
   EXPECT_TRUE(cache.find(bytesOf(newest), /*exceptionBits=*/40));
 }
 
-TEST(AlpParameterCacheTest, clearForgetsSearches) {
-  AlpParameterCache cache;
+TEST(AlpParameterCacheTest, clearSearchesForgetsSearchesButNotCandidates) {
+  AlpParameterCache cache{/*maxCandidateReuses=*/2};
   const std::array<float, 3> sample{0.5f, 1.25f, 2.75f};
   cache.add(bytesOf(sample), /*exceptionBits=*/40, {.exponent = 2});
+  cache.setCandidates({.pairs = {{.exponent = 2}}, .bitsPerValue = 7});
 
-  cache.clear();
+  ASSERT_NE(cache.reuseCandidates(), nullptr);
+  cache.clearSearches();
   EXPECT_FALSE(cache.find(bytesOf(sample), /*exceptionBits=*/40));
+  EXPECT_NE(cache.reuseCandidates(), nullptr);
+  EXPECT_EQ(cache.reuseCandidates(), nullptr);
+}
+
+TEST(AlpParameterCacheTest, reusesCandidatesUpToTheLimit) {
+  AlpParameterCache cache{/*maxCandidateReuses=*/2};
+  EXPECT_EQ(cache.reuseCandidates(), nullptr);
+
+  const std::vector<AlpParameterCache::Parameters> pairs{
+      {.exponent = 2}, {.exponent = 3, .factor = 1}};
+  cache.setCandidates({.pairs = pairs, .bitsPerValue = 7});
+  for (int i = 0; i < 2; ++i) {
+    const auto* candidates = cache.reuseCandidates();
+    ASSERT_NE(candidates, nullptr);
+    EXPECT_EQ(candidates->pairs, pairs);
+    EXPECT_DOUBLE_EQ(candidates->bitsPerValue, 7);
+  }
+  EXPECT_EQ(cache.reuseCandidates(), nullptr);
+}
+
+TEST(AlpParameterCacheTest, replacesCandidatesBeforeTheLimit) {
+  AlpParameterCache cache{/*maxCandidateReuses=*/2};
+  cache.setCandidates({.pairs = {{.exponent = 2}}, .bitsPerValue = 7});
+  ASSERT_NE(cache.reuseCandidates(), nullptr);
+
+  const std::vector<AlpParameterCache::Parameters> newPairs{
+      {.exponent = 4, .factor = 1}};
+  cache.setCandidates({.pairs = newPairs, .bitsPerValue = 8.5});
+  for (int i = 0; i < 2; ++i) {
+    const auto* candidates = cache.reuseCandidates();
+    ASSERT_NE(candidates, nullptr);
+    EXPECT_EQ(candidates->pairs, newPairs);
+    EXPECT_DOUBLE_EQ(candidates->bitsPerValue, 8.5);
+  }
+  EXPECT_EQ(cache.reuseCandidates(), nullptr);
+}
+
+TEST(AlpParameterCacheTest, emptyPairsClearCandidates) {
+  AlpParameterCache cache{/*maxCandidateReuses=*/2};
+  cache.setCandidates({.pairs = {{.exponent = 2}}, .bitsPerValue = 7});
+  ASSERT_NE(cache.reuseCandidates(), nullptr);
+  cache.setCandidates({});
+  EXPECT_EQ(cache.reuseCandidates(), nullptr);
+}
+
+TEST(AlpParameterCacheTest, keepsNoCandidatesWithoutReuses) {
+  AlpParameterCache cache;
+  cache.setCandidates({.pairs = {{.exponent = 2}}, .bitsPerValue = 7});
+  EXPECT_EQ(cache.reuseCandidates(), nullptr);
 }
 
 } // namespace
