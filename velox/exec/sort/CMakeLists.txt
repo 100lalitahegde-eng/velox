@@ -32,7 +32,7 @@ velox_add_library(
   Sorter.h
 )
 
-velox_link_libraries(velox_exec_sort velox_exec velox_vector)
+velox_link_libraries(velox_exec_sort velox_exec velox_key_encoder velox_vector)
 
 if(${VELOX_BUILD_TESTING})
   add_subdirectory(tests)
