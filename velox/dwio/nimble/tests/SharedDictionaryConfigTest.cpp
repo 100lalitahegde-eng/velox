@@ -248,6 +248,43 @@ TEST(SharedDictionaryConfigTest, builderRejectsExternalColumnScope) {
       "Enabled column 'value' cannot use external scope");
 }
 
+TEST(SharedDictionaryConfigTest, horizontalGroups) {
+  const auto config = SharedDictionaryEncodingConfig::builder()
+                          .addHorizontalGroup({2})
+                          .addHorizontalGroup({0}, SharedDictionaryScope::File)
+                          .build();
+  ASSERT_EQ(config.horizontalGroups.size(), 2);
+  EXPECT_EQ(config.horizontalGroups[0].columns, std::vector<uint32_t>{2});
+  EXPECT_EQ(config.horizontalGroups[0].scope, SharedDictionaryScope::Stripe);
+  EXPECT_EQ(config.horizontalGroups[1].columns, std::vector<uint32_t>{0});
+  EXPECT_EQ(config.horizontalGroups[1].scope, SharedDictionaryScope::File);
+  EXPECT_FALSE(config.empty());
+  EXPECT_TRUE(config.hasStripeDictionary());
+
+  const auto fileOnly =
+      SharedDictionaryEncodingConfig::builder()
+          .addHorizontalGroup({0}, SharedDictionaryScope::File)
+          .build();
+  EXPECT_FALSE(fileOnly.hasStripeDictionary());
+}
+
+TEST(SharedDictionaryConfigTest, builderRejectsInvalidHorizontalGroups) {
+  auto builder = SharedDictionaryEncodingConfig::builder();
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addHorizontalGroup({0}, SharedDictionaryScope::External),
+      "Horizontal dictionary group cannot use external scope");
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addHorizontalGroup({}),
+      "Horizontal dictionary group must have exactly one column for now.");
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addHorizontalGroup({0, 1}),
+      "Horizontal dictionary group must have exactly one column for now.");
+  builder.addHorizontalGroup({0});
+  NIMBLE_ASSERT_USER_THROW(
+      builder.addHorizontalGroup({0}),
+      "Column 0 is already in a horizontal dictionary group.");
+}
+
 TEST(SharedDictionaryConfigTest, builderRejectsInvalidPaths) {
   struct TestCase {
     std::string_view name;

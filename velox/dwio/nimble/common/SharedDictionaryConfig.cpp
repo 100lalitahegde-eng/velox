@@ -126,6 +126,11 @@ bool SharedDictionaryEncodingConfig::hasStripeDictionary() const {
       return true;
     }
   }
+  for (const auto& group : horizontalGroups) {
+    if (group.scope == SharedDictionaryScope::Stripe) {
+      return true;
+    }
+  }
   // The builder rejects stripe-scoped provided dictionaries, but the fields are
   // public and assignable, so scan rather than trust that invariant here: the
   // writer sizes stripe state off this answer and under-reporting is silent.
@@ -182,6 +187,32 @@ SharedDictionaryConfigBuilder& SharedDictionaryConfigBuilder::addColumn(
   const auto inserted = config_.columns.emplace(column, scope).second;
   NIMBLE_USER_CHECK(
       inserted, "Duplicate shared dictionary column '{}'.", column);
+  return *this;
+}
+
+SharedDictionaryConfigBuilder&
+SharedDictionaryConfigBuilder::addHorizontalGroup(
+    std::vector<uint32_t> columns,
+    SharedDictionaryScope scope) {
+  NIMBLE_USER_CHECK_NE(
+      scope,
+      SharedDictionaryScope::External,
+      "Horizontal dictionary group cannot use external scope; the writer names "
+      "its dictionary.");
+  NIMBLE_USER_CHECK_EQ(
+      columns.size(),
+      1,
+      "Horizontal dictionary group must have exactly one column for now.");
+  for (const auto& group : config_.horizontalGroups) {
+    for (const auto column : group.columns) {
+      NIMBLE_USER_CHECK(
+          std::find(columns.begin(), columns.end(), column) == columns.end(),
+          "Column {} is already in a horizontal dictionary group.",
+          column);
+    }
+  }
+  config_.horizontalGroups.push_back(
+      {.columns = std::move(columns), .scope = scope});
   return *this;
 }
 

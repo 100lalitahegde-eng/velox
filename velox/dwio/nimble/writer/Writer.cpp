@@ -1625,6 +1625,54 @@ void collectProvidedDictionary(
       nodeId);
 }
 
+// Validates the horizontal dictionary groups. Each column belongs to at most
+// one kind of shared dictionary configuration: a column in a group cannot also
+// carry a per-column or provided dictionary.
+void checkHorizontalDictionaryGroups(
+    const TypeWithId& type,
+    const detail::WriterContext& context,
+    const SharedDictionaryEncodingConfig& config) {
+  if (config.horizontalGroups.empty()) {
+    return;
+  }
+  folly::F14FastSet<std::string> otherColumns;
+  for (const auto& [column, _] : config.columns) {
+    otherColumns.insert(column);
+  }
+  for (const auto& provided : config.provided) {
+    otherColumns.insert(
+        std::string{parseValueStreamSubfield(provided.fieldPath).baseName()});
+  }
+  for (const auto& flatMap : config.providedFlatMaps) {
+    otherColumns.insert(
+        std::string{parseValueStreamSubfield(flatMap.fieldPath).baseName()});
+  }
+  const auto& rowType = type.type()->asRow();
+  for (const auto& group : config.horizontalGroups) {
+    for (const auto ordinal : group.columns) {
+      NIMBLE_USER_CHECK_LT(
+          ordinal,
+          rowType.size(),
+          "Horizontal dictionary group column {} is out of range for {} "
+          "columns.",
+          ordinal,
+          rowType.size());
+      const auto& column = rowType.nameOf(ordinal);
+      NIMBLE_USER_CHECK(
+          !otherColumns.contains(column),
+          "Column '{}' is in a horizontal dictionary group and also has a "
+          "per-column or provided shared dictionary.",
+          column);
+      NIMBLE_USER_CHECK(
+          !context.hasHybridFlatMapNodeId(type.childAt(ordinal)->id()),
+          "Horizontal dictionary group cannot target a Hybrid FlatMap column: "
+          "{}.",
+          column);
+    }
+  }
+  NIMBLE_NOT_IMPLEMENTED("Horizontal dictionary groups are not supported yet.");
+}
+
 // Resolves shared dictionary configs to writer schema targets. Flat-map value
 // stream assignment is deferred until each key is materialized, for both
 // enabled columns and per-key provided dictionaries.
@@ -1715,6 +1763,7 @@ DictionaryConfigs collectDictionaryConfigs(
               .dictionary = flatMapKey.dictionary});
     }
   }
+  checkHorizontalDictionaryGroups(type, context, dictionaryEncodingConfig);
   return configs;
 }
 

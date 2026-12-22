@@ -115,6 +115,21 @@ struct ProvidedFlatmapColumnDictionary {
   std::vector<ProvidedFlatmapKeyDictionary> keys;
 };
 
+/// One horizontal shared dictionary: every eligible value stream under its
+/// columns encodes against a single dictionary, instead of each value stream
+/// getting its own. For example, a group holding one flat-map column gives all
+/// of the column's keys one alphabet.
+///
+/// A column in a group cannot also be configured with a per-column or provided
+/// dictionary. Only single-column groups are supported for now.
+struct HorizontalDictionaryGroup {
+  /// Ordinals of top-level writer input columns.
+  std::vector<uint32_t> columns;
+
+  /// Where the group's alphabet is stored: Stripe or File.
+  SharedDictionaryScope scope{SharedDictionaryScope::Stripe};
+};
+
 /// Shared dictionary writer configuration for a file.
 ///
 /// The configuration has two halves, split by who owns the dictionary's
@@ -156,13 +171,18 @@ struct SharedDictionaryEncodingConfig {
   /// Top-level flat-map columns with per-key provided dictionaries.
   std::vector<ProvidedFlatmapColumnDictionary> providedFlatMaps;
 
+  /// Groups of top-level columns whose value streams share one dictionary per
+  /// group. Disjoint from |columns|, |provided| and |providedFlatMaps|.
+  std::vector<HorizontalDictionaryGroup> horizontalGroups;
+
   /// Supplies external alphabets for External shared dictionary configurations
   /// and File configurations that set useExternalAlphabet.
   std::shared_ptr<const ExternalDictionaryResolver> externalResolver;
 
   /// Returns true when no value streams request shared dictionary encoding.
   bool empty() const {
-    return columns.empty() && provided.empty() && providedFlatMaps.empty();
+    return columns.empty() && provided.empty() && providedFlatMaps.empty() &&
+        horizontalGroups.empty();
   }
 
   /// Returns true when any configured dictionary is stripe scoped.
@@ -201,6 +221,12 @@ class SharedDictionaryConfigBuilder {
   /// Enables shared dictionary encoding for one top-level column.
   SharedDictionaryConfigBuilder& addColumn(
       std::string column,
+      SharedDictionaryScope scope = SharedDictionaryScope::Stripe);
+
+  /// Adds a horizontal dictionary group over the top-level column ordinals
+  /// |columns|. Only single-column groups are supported for now.
+  SharedDictionaryConfigBuilder& addHorizontalGroup(
+      std::vector<uint32_t> columns,
       SharedDictionaryScope scope = SharedDictionaryScope::Stripe);
 
   /// Adds a provided dictionary for one value stream.
