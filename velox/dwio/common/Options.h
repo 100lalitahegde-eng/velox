@@ -1054,10 +1054,10 @@ class ReaderOptions : public io::ReaderOptions {
     loadClusterIndex_ = value;
   }
 
-  /// Cluster index implementation to load. Empty selects the format's default.
-  /// A file written with a different implementation has no index under this
-  /// name, so it opens without one rather than silently reading the wrong
-  /// index. Only effective when loadClusterIndex() is also true.
+  /// Name of the cluster index to load. Empty loads the file's cluster index,
+  /// whatever its name, and a set name loads only the index of that name.
+  /// Loading an index that this process has no factory for throws. Only
+  /// effective when loadClusterIndex() is also true.
   const std::string& clusterIndexName() const {
     return clusterIndexName_;
   }

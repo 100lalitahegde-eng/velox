@@ -87,9 +87,7 @@ TabletReader::Options TabletReader::configureOptions(
   tabletOptions.preloadOptionalSections = {
       std::string(kSchemaSection), std::string(kVectorizedStatsSection)};
   tabletOptions.loadClusterIndex = options.loadClusterIndex();
-  if (!options.clusterIndexName().empty()) {
-    tabletOptions.clusterIndexName = options.clusterIndexName();
-  }
+  tabletOptions.clusterIndexName = options.clusterIndexName();
   tabletOptions.preloadIndex = options.preloadIndex();
   tabletOptions.loadChunkStats = options.loadChunkStats();
   if (tabletOptions.loadChunkStats) {
@@ -1428,14 +1426,15 @@ bool TabletReader::hasIndexSection() const {
   return hasOptionalSection(std::string{kIndexSection});
 }
 
-const index::IndexDescriptor* TabletReader::findIndexDescriptor(
-    index::IndexFamily family,
-    std::string_view indexName) const {
-  NIMBLE_CHECK(!indexName.empty(), "Index name cannot be empty");
+const index::IndexDescriptor* TabletReader::findClusterIndexDescriptor() const {
   for (const auto& descriptor : indexDescriptors_) {
-    if (descriptor.family == family && descriptor.name == indexName) {
-      return &descriptor;
+    if (descriptor.family != index::IndexFamily::Cluster) {
+      continue;
     }
+    if (!clusterIndexName_.empty() && descriptor.name != clusterIndexName_) {
+      return nullptr;
+    }
+    return &descriptor;
   }
   return nullptr;
 }
@@ -1459,6 +1458,7 @@ void TabletReader::initIndexDescriptors() {
   NIMBLE_CHECK_NOT_NULL(indexes);
   NIMBLE_CHECK_GT(indexes->size(), 0u, "Index section contains no descriptors");
 
+  bool hasClusterIndex{false};
   for (const auto* descriptor : *indexes) {
     NIMBLE_CHECK_NOT_NULL(descriptor);
     const auto* name = descriptor->name();
@@ -1470,13 +1470,11 @@ void TabletReader::initIndexDescriptors() {
         .name = name->str(),
         .root = toMetadataSection(indexRoot)};
     if (indexDescriptor.family == index::IndexFamily::Cluster) {
-      for (const auto& existing : indexDescriptors_) {
-        NIMBLE_CHECK(
-            existing.family != index::IndexFamily::Cluster ||
-                existing.name != indexDescriptor.name,
-            "Nimble file contains multiple cluster indexes named '{}'",
-            indexDescriptor.name);
-      }
+      NIMBLE_CHECK_FILE(
+          !hasClusterIndex,
+          "Nimble file must not contain more than one cluster index: {}",
+          indexDescriptor.name);
+      hasClusterIndex = true;
     }
     indexDescriptors_.emplace_back(std::move(indexDescriptor));
   }
@@ -1492,8 +1490,7 @@ void TabletReader::initClusterIndex() {
     return;
   }
 
-  const auto* clusterIndex =
-      findIndexDescriptor(index::IndexFamily::Cluster, clusterIndexName_);
+  const auto* clusterIndex = findClusterIndexDescriptor();
   if (clusterIndex == nullptr) {
     return;
   }
