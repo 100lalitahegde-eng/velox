@@ -3696,7 +3696,7 @@ TEST_F(StreamReaderTest, readsSlidingWindowArraysWithStringElements) {
   }
 }
 
-TEST_F(StreamReaderTest, readsSelectedMapWithOffsetss) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsets) {
   const auto offsets = encodeNullableChunk<uint32_t>(
       {0, 0, std::nullopt, 2, 2}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3863,7 +3863,7 @@ TEST_F(StreamReaderTest, readsSelectedDeduplicatedArraysAtOutputOffset) {
 // Skipping a whole window leaves a gap between the element ranges handed to
 // the key and value readers, which only a selection that drops a middle row
 // produces.
-TEST_F(StreamReaderTest, readsSelectedMapWithOffsetssSkippingAWindow) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetsSkippingAWindow) {
   const auto offsets =
       encodeNullableChunk<uint32_t>({0, 2, 4, 6}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
@@ -3901,7 +3901,7 @@ TEST_F(StreamReaderTest, readsSelectedMapWithOffsetssSkippingAWindow) {
 
 // Sliding-window map rows are written straight into the caller's vector, so a
 // second read has to land past the rows and entries the first one placed.
-TEST_F(StreamReaderTest, readsSelectedMapWithOffsetssAtOutputOffset) {
+TEST_F(StreamReaderTest, readsSelectedMapWithOffsetsAtOutputOffset) {
   const auto offsets = encodeNullableChunk<uint32_t>(
       {0, 0, std::nullopt, 2, 2}, EncodingType::Trivial);
   const auto lengths = encodeChunk<uint32_t>(
