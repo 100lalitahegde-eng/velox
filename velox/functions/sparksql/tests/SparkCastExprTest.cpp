@@ -17,6 +17,7 @@
 #include <boost/multiprecision/cpp_dec_float.hpp>
 #include <cmath>
 #include <variant>
+#include "velox/common/base/VeloxException.h"
 #include "velox/core/Expressions.h"
 #include "velox/core/QueryConfig.h"
 #include "velox/functions/prestosql/tests/CastBaseTest.h"
@@ -1574,6 +1575,31 @@ TEST_F(SparkCastExprTest, stringToIntegral) {
         {.legacy = expected,
          .ansi = "Cannot cast VARCHAR '2147483648' to INTEGER",
          .tryCast = expected});
+  }
+
+  {
+    SCOPED_TRACE("Legacy overflow returns null without throwing");
+    setAnsiSupport(false);
+    const auto input = makeFlatVector<std::string>({
+        "2147483648",
+        "-2147483649",
+        "3000000000",
+        "-3000000000",
+        "2147483647.9",
+        "-2147483648.9",
+    });
+    const auto expected = makeNullableFlatVector<int32_t>({
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::nullopt,
+        std::numeric_limits<int32_t>::max(),
+        std::numeric_limits<int32_t>::min(),
+    });
+    const auto throwsBefore = threadNumVeloxThrow();
+    const auto result = evaluateCast("cast", INTEGER(), input);
+    EXPECT_EQ(throwsBefore, threadNumVeloxThrow());
+    assertEqualVectors(expected, result);
   }
 }
 
