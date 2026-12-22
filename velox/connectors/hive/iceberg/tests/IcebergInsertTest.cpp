@@ -1072,9 +1072,9 @@ TEST_F(IcebergInsertTest, timestampAndTimestampTzFooterAnnotations) {
   ASSERT_EQ(
       tsTzCol->logicalType_->getType(),
       parquet::thrift::LogicalType::Type::TIMESTAMP);
-  EXPECT_TRUE(*tsTzCol->logicalType_->get_TIMESTAMP().isAdjustedToUTC());
+  EXPECT_TRUE(*tsTzCol->logicalType_->TIMESTAMP()->isAdjustedToUTC());
   EXPECT_EQ(
-      tsTzCol->logicalType_->get_TIMESTAMP().unit()->getType(),
+      tsTzCol->logicalType_->TIMESTAMP()->unit()->getType(),
       parquet::thrift::TimeUnit::Type::MICROS);
 
   const auto tsNtzCol =
@@ -1085,9 +1085,9 @@ TEST_F(IcebergInsertTest, timestampAndTimestampTzFooterAnnotations) {
   ASSERT_EQ(
       tsNtzCol->logicalType_->getType(),
       parquet::thrift::LogicalType::Type::TIMESTAMP);
-  EXPECT_FALSE(*tsNtzCol->logicalType_->get_TIMESTAMP().isAdjustedToUTC());
+  EXPECT_FALSE(*tsNtzCol->logicalType_->TIMESTAMP()->isAdjustedToUTC());
   EXPECT_EQ(
-      tsNtzCol->logicalType_->get_TIMESTAMP().unit()->getType(),
+      tsNtzCol->logicalType_->TIMESTAMP()->unit()->getType(),
       parquet::thrift::TimeUnit::Type::MICROS);
 
   auto splits = createSplitsForDirectory(dataPath);
