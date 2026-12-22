@@ -62,6 +62,12 @@ class RowReader {
   /// Tracks the number of times a stripe has been loaded during index lookup.
   static constexpr std::string_view kNumStripeLoads = "numStripeLoads";
 
+  /// Tracks the number of chunks whose stored bounds chunk-stats pruning reads:
+  /// every chunk, or at most about 2 * log2(chunks) for a stream whose bounds
+  /// the writer recorded as sorted.
+  static constexpr std::string_view kNumChunkStatsBoundReads =
+      "numChunkStatsBoundReads";
+
   virtual ~RowReader() = default;
 
   /**

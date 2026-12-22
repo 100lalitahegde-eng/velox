@@ -214,6 +214,10 @@ StreamIndex::chunkBounds(uint32_t chunkIndex) const {
   return std::make_pair(std::move(*min), std::move(*max));
 }
 
+bool StreamIndex::hasChunkBounds(uint32_t chunkIndex) const {
+  return chunkBounds(chunkIndex).has_value();
+}
+
 std::optional<ChunkBoundaryOrder> StreamIndex::chunkBoundaryOrder() const {
   return std::nullopt;
 }
@@ -584,6 +588,7 @@ class ChunkStatsGroupV2::StreamIndex final : public index::StreamIndex {
       uint32_t chunkIndex) const override;
   std::optional<ChunkStatValue> chunkMaxValue(
       uint32_t chunkIndex) const override;
+  bool hasChunkBounds(uint32_t chunkIndex) const override;
 
   std::optional<index::ChunkBoundaryOrder> chunkBoundaryOrder() const override {
     return chunkBoundaryOrder_;
@@ -942,6 +947,11 @@ uint32_t ChunkStatsGroupV2::StreamIndex::streamChunkIndex(
   NIMBLE_CHECK_LT(
       chunkIndex, endOffset_, "Chunk index is beyond this stream's range.");
   return chunkIndex - owner_->streamBaseOffsets_[streamId()];
+}
+
+bool ChunkStatsGroupV2::StreamIndex::hasChunkBounds(uint32_t chunkIndex) const {
+  (void)streamChunkIndex(chunkIndex);
+  return owner_->hasChunkBounds(streamId(), chunkIndex);
 }
 
 namespace {
