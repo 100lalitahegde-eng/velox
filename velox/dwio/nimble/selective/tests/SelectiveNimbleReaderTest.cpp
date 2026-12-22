@@ -3423,6 +3423,51 @@ TEST_P(SelectiveNimbleReaderTest, schemaEvolutionByFieldId) {
   }
 }
 
+// With fileColumnNamesReadAsLowerCase, the lowercase names the planner sends
+// bind to columns and subfields written in mixed case.
+TEST_P(SelectiveNimbleReaderTest, fileColumnNamesReadAsLowerCase) {
+  constexpr vector_size_t kSize{10};
+  const auto file = test::createNimbleFile(
+      *rootPool(),
+      makeRowVector(
+          {"ColA", "Struct"},
+          {makeFlatVector<int64_t>(kSize, [](auto row) { return row; }),
+           makeRowVector(
+               {"FieldX"}, {makeFlatVector<int64_t>(kSize, [](auto row) {
+                 return row * 10;
+               })})}));
+
+  const auto tableType = ROW({
+      {"cola", BIGINT()},
+      {"struct", ROW("fieldx", BIGINT())},
+  });
+  auto scanSpec = std::make_shared<common::ScanSpec>("root");
+  scanSpec->addAllChildFields(*tableType);
+  scanSpec->childByName("cola")->setFilter(
+      std::make_unique<common::BigintRange>(5, 100, /*nullAllowed=*/false));
+  dwio::common::ReaderOptions options(pool(), scanSpec);
+  options.setFileColumnNamesReadAsLowerCase(true);
+  auto reader = dwio::common::getReaderFactory(dwio::common::FileFormat::NIMBLE)
+                    ->createReader(
+                        std::make_unique<dwio::common::BufferedInput>(
+                            std::make_shared<InMemoryReadFile>(file),
+                            FileIoContext{.pool = pool()}),
+                        options);
+  EXPECT_EQ(reader->rowType()->toString(), tableType->toString());
+  dwio::common::RowReaderOptions rowOptions;
+  rowOptions.setRequestedType(tableType);
+  auto rowReader = reader->createRowReader(rowOptions);
+  VectorPtr result = BaseVector::create(tableType, 0, pool());
+  ASSERT_EQ(rowReader->next(kSize, result), kSize);
+  velox::test::assertEqualVectors(
+      makeRowVector(
+          {"cola", "struct"},
+          {makeFlatVector<int64_t>({5, 6, 7, 8, 9}),
+           makeRowVector(
+               {"fieldx"}, {makeFlatVector<int64_t>({50, 60, 70, 80, 90})})}),
+      result);
+}
+
 TEST_P(SelectiveNimbleReaderTest, schemaEvolutionFilterOnMissingSubfield) {
   // Toplevel missing fields are checked and the whole file is potentially
   // skipped in SplitReader::filterOnStats.  Maybe we should check subfields
