@@ -852,6 +852,7 @@ TEST_F(WriterTest, buildEncodingOptionsPropagatesEncodingOptions) {
     const auto encodingOptions = options.buildEncodingOptions();
     EXPECT_FALSE(encodingOptions.fixedBitWidthUseExactBits);
     EXPECT_FALSE(encodingOptions.sortDictionaryAlphabet);
+    EXPECT_EQ(encodingOptions.rleCandidateTypes, nimble::RleCandidateTypes{});
     EXPECT_DOUBLE_EQ(encodingOptions.reversedMinDescendingRatio, 1.0);
     EXPECT_FALSE(encodingOptions.fixedBitWidthTypedLanes);
     EXPECT_EQ(encodingOptions.fixedBitWidthTypedLanesMinValues, 256);
@@ -880,6 +881,14 @@ TEST_F(WriterTest, buildEncodingOptionsPropagatesEncodingOptions) {
     nimble::WriterOptions options;
     options.sortDictionaryAlphabet = true;
     EXPECT_TRUE(options.buildEncodingOptions().sortDictionaryAlphabet);
+  }
+
+  {
+    nimble::WriterOptions options;
+    options.rleCandidateTypes = {.floatValues = false, .stringValues = false};
+    EXPECT_EQ(
+        options.buildEncodingOptions().rleCandidateTypes,
+        options.rleCandidateTypes);
   }
 
   {

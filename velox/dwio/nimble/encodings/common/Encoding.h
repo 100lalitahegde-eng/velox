@@ -29,9 +29,11 @@
 #include "velox/dwio/nimble/encodings/common/EncodingType.h"
 
 #include <cstdint>
+#include <iosfwd>
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -136,6 +138,35 @@ struct ReadWithVisitorParams {
   bool scanFastPath{false};
 };
 
+/// Value types that encoding selection may consider RLE for. A stream's own
+/// values decide, so the dictionary indices, lengths and null flags inside a
+/// string column are integer and bool streams.
+struct RleCandidateTypes {
+  /// Bool streams, such as null flags.
+  bool boolValues{true};
+  /// Integer streams of any width, such as dictionary indices and lengths.
+  bool integerValues{true};
+  /// Float and double streams, including float values selected as their
+  /// integer bits.
+  bool floatValues{true};
+  /// String streams. Their lengths are integer streams.
+  bool stringValues{true};
+
+  bool operator==(const RleCandidateTypes& other) const = default;
+};
+
+/// Parses the comma-separated value types of nimble.rle.candidate_types:
+/// bool, integer, float and string. An empty list keeps every type.
+RleCandidateTypes parseRleCandidateTypes(std::string_view types);
+
+/// Returns the comma-separated names of the value types 'types' allows, as
+/// parseRleCandidateTypes() reads them. Returns an empty string when 'types'
+/// allows none, which parses back to every type.
+std::string toString(const RleCandidateTypes& types);
+
+/// Prints toString(types), such as in test failure messages.
+std::ostream& operator<<(std::ostream& out, const RleCandidateTypes& types);
+
 class Encoding {
  public:
   /// Options that control encoding behavior during encode and decode.
@@ -207,6 +238,14 @@ class Encoding {
     /// estimate. Only the writer reads this option.
     // TODO: Enable by default.
     bool mainlyConstantNestedEstimate{false};
+
+    /// Value types ManualEncodingSelectionPolicy considers RLE for; every type
+    /// by default. When limited to integers and bools, as in DWRF and Parquet,
+    /// float, double and string streams with repeated values fall back to the
+    /// other candidates, such as Dictionary, whose integer indices can still
+    /// be run-length encoded. Encoding layouts that name RLE still write it.
+    /// Only the writer reads this option.
+    RleCandidateTypes rleCandidateTypes;
 
     /// When true, FixedBitWidthEncoding stores eligible integer chunks as
     /// typed lanes: values in whole 16-, 32- or type-width lanes, handed to

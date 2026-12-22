@@ -346,6 +346,12 @@ class Config : public velox::config::ConfigBase {
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
   static Entry<bool> MAINLY_CONSTANT_NESTED_ESTIMATE;
 
+  /// Comma-separated value types encoding selection may consider RLE for:
+  /// bool, integer, float (float and double) and string. Unset or empty, every
+  /// type is a candidate. Maps to WriterOptions::rleCandidateTypes.
+  // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration
+  static Entry<RleCandidateTypes> RLE_CANDIDATE_TYPES;
+
   /// Stores eligible FixedBitWidth chunks as typed lanes. Maps to
   /// WriterOptions::fixedBitWidthTypedLanes. Off by default.
   // @lint-ignore CLANGTIDY facebook-hte-NonPodStaticDeclaration

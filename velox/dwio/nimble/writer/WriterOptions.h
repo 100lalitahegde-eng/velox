@@ -60,6 +60,7 @@ struct WriterOptions {
         .fixedBitWidthUseExactBits = fixedBitWidthUseExactBits,
         .sortDictionaryAlphabet = sortDictionaryAlphabet,
         .mainlyConstantNestedEstimate = mainlyConstantNestedEstimate,
+        .rleCandidateTypes = rleCandidateTypes,
         .fixedBitWidthTypedLanes = fixedBitWidthTypedLanes,
         .fixedBitWidthTypedLanesMinValues = fixedBitWidthTypedLanesMinValues,
         .fixedBitWidthTypedLanesOpenzlLevel =
@@ -357,6 +358,10 @@ struct WriterOptions {
   /// EXPERIMENTAL: Not production-ready. Do not enable for production tables
   /// without consulting the Nimble team (oncall: dwios).
   bool mainlyConstantNestedEstimate{false};
+
+  /// Value types encoding selection may consider RLE for; every type by
+  /// default. See Encoding::Options::rleCandidateTypes.
+  RleCandidateTypes rleCandidateTypes;
 
   /// Stores eligible FixedBitWidth chunks as typed lanes (see
   /// Encoding::Options::fixedBitWidthTypedLanes). Applies to every chunk the

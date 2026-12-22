@@ -52,6 +52,13 @@ bool hasAlpLikeEncoding(const EncodingLayout& layout);
 /// Auxiliary streams such as null flags and dictionary indices are excluded.
 bool hasUnspecifiedValueEncoding(const EncodingLayout& layout);
 
+/// Returns the nested stream of 'encodingType' that stores some of the parent
+/// stream's own values: the alphabet of Dictionary, the run values of RLE, the
+/// other values of MainlyConstant or the non-null values of Nullable. Returns
+/// nullopt for other encodings.
+std::optional<NestedEncodingIdentifier> valueChildIdentifier(
+    EncodingType encodingType);
+
 } // namespace detail
 
 // The following enables encoding selection debug messages. By default, these
@@ -125,17 +132,22 @@ class ManualEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
  public:
   using physicalType = typename TypeTraits<T>::physicalType;
 
+  /// 'holdsFloatingPointValues' marks a stream that holds floating-point
+  /// values as their integer bits, such as the non-null values of a nullable
+  /// double stream. createImpl() sets it for such nested streams.
   ManualEncodingSelectionPolicy(
       std::vector<std::pair<EncodingType, float>> encodingReadFactors,
       std::optional<CompressionOptions> compressionOptions,
       std::optional<NestedEncodingIdentifier> identifier,
       std::optional<std::vector<std::pair<EncodingType, float>>>
-          nestedEncodingReadFactors = std::nullopt)
+          nestedEncodingReadFactors = std::nullopt,
+      bool holdsFloatingPointValues = false)
       : candidateEncodingReadFactors_{std::move(encodingReadFactors)},
         compressionOptions_{std::move(compressionOptions)},
         identifier_{identifier},
         nestedEncodingReadFactorsOverride_{
-            std::move(nestedEncodingReadFactors)} {}
+            std::move(nestedEncodingReadFactors)},
+        holdsFloatingPointValues_{holdsFloatingPointValues} {}
 
   EncodingSelectionResult select(
       std::span<const physicalType> values,
@@ -181,6 +193,10 @@ class ManualEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
     // minimal cost.
     for (const auto& entry : candidateEncodingReadFactors) {
       const auto encodingType = entry.first;
+      if (encodingType == EncodingType::RLE &&
+          !isRleCandidate(options.rleCandidateTypes)) {
+        continue;
+      }
       const auto estimateResultOr = estimateCandidateSize(
           encodingType, sampleValues, statistics, numValues, options);
       if (!estimateResultOr.has_value()) {
@@ -360,15 +376,38 @@ class ManualEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
         nestedEncodingReadFactors.emplace_back(entry);
       }
     }
+    // A value child of a floating-point stream, such as the non-null values
+    // of a nullable double stream, usually selects over the values' integer
+    // bits, so its type alone does not show what the values are.
+    const bool childHoldsFloatingPointValues =
+        (isFloatingPointType<T>() || holdsFloatingPointValues_) &&
+        detail::valueChildIdentifier(parentEncodingType) ==
+            nestedEncodingIdentifier;
     UNIQUE_PTR_FACTORY(
         nestedDataType,
         ManualEncodingSelectionPolicy,
         std::move(nestedEncodingReadFactors),
         compressionOptions_,
-        nestedEncodingIdentifier);
+        nestedEncodingIdentifier,
+        /*nestedEncodingReadFactors=*/std::nullopt,
+        childHoldsFloatingPointValues);
   }
 
  private:
+  // Returns whether 'types' lets RLE encode the values of this stream.
+  bool isRleCandidate(const RleCandidateTypes& types) const {
+    if (isFloatingPointType<T>() || holdsFloatingPointValues_) {
+      return types.floatValues;
+    }
+    if (isBoolType<T>()) {
+      return types.boolValues;
+    }
+    if (isIntegralType<T>()) {
+      return types.integerValues;
+    }
+    return types.stringValues;
+  }
+
   // Candidate encodings and their read-cost factors. Encoding selection uses
   // estimatedSize * readFactor as the cost, so a lower factor makes an
   // encoding more likely to be picked.
@@ -387,6 +426,8 @@ class ManualEncodingSelectionPolicy : public EncodingSelectionPolicy<T> {
   // parent's already-filtered candidates.
   const std::optional<std::vector<std::pair<EncodingType, float>>>
       nestedEncodingReadFactorsOverride_;
+  // Whether this stream holds floating-point values as their integer bits.
+  const bool holdsFloatingPointValues_;
 };
 
 class ManualEncodingSelectionPolicyFactory {

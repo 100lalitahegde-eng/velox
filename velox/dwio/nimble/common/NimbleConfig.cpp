@@ -533,6 +533,14 @@ std::map<uint64_t, float> parseGrowthConfigMap(const std::string& str) {
     "nimble.mainlyconstant.nested_estimate",
     false);
 
+/* static */ Config::Entry<RleCandidateTypes> Config::RLE_CANDIDATE_TYPES(
+    "nimble.rle.candidate_types",
+    RleCandidateTypes{},
+    [](const RleCandidateTypes& types) { return toString(types); },
+    [](const std::string& /* key */, const std::string& val) {
+      return parseRleCandidateTypes(val);
+    });
+
 /* static */ Config::Entry<bool> Config::FIXED_BIT_WIDTH_TYPED_LANES(
     "nimble.fixedbitwidth.typed_lanes",
     false);
