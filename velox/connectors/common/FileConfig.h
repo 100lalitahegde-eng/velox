@@ -306,6 +306,17 @@ class FileConfig {
       "copying them into pool memory. Applies only to files whose IOBuf reads "
       "are zero-copy, such as Warm Storage.")
 
+  VELOX_FILE_CONFIG(
+      kMaxPartitionsPerWritersSession,
+      maxPartitionsPerWriters,
+      "max_partitions_per_writers",
+      uint32_t,
+      128,
+      "Maximum number of partitions, and of buckets of partitions, that a "
+      "writer writes files to.")
+  static constexpr const char* kMaxPartitionsPerWriters =
+      "max-partitions-per-writers";
+
   // --- VELOX_FILE_CONFIG_PROPERTY properties ---
 
   VELOX_FILE_CONFIG_PROPERTY(

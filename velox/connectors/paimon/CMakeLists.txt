@@ -80,6 +80,10 @@ velox_link_libraries(
   velox_exception
 )
 
+velox_add_library(velox_paimon_chars PaimonChars.cpp HEADERS PaimonChars.h)
+
+velox_link_libraries(velox_paimon_chars velox_vector velox_exception)
+
 velox_add_library(
   velox_paimon_bucket_function
   PaimonBucketFunction.cpp
@@ -89,6 +93,7 @@ velox_add_library(
 
 velox_link_libraries(
   velox_paimon_bucket_function
+  velox_paimon_chars
   velox_paimon_binary_row
   velox_hive_hash
   velox_core
@@ -193,6 +198,7 @@ velox_link_libraries(
 velox_add_library(
   velox_paimon_connector
   PaimonConnector.cpp
+  PaimonDataSink.cpp
   PaimonDataSource.cpp
   PaimonDeletionVectorReader.cpp
   PaimonFieldMergeSplitReader.cpp
@@ -202,6 +208,7 @@ velox_add_library(
   HEADERS
   PaimonConfig.h
   PaimonConnector.h
+  PaimonDataSink.h
   PaimonDataSource.h
   PaimonDeletionVectorReader.h
   PaimonFieldMergeSplitReader.h
@@ -213,14 +220,27 @@ velox_add_library(
 velox_link_libraries(
   velox_paimon_connector
   velox_paimon_bucket_function
+  velox_paimon_chars
+  velox_paimon_commit_message
   velox_paimon_insert_table_handle
   velox_paimon_merge_function
   velox_paimon_split
   velox_paimon_table_handle
   velox_paimon_column_handle
+  velox_paimon_partition_computer
   velox_file_connector
+  velox_hive_connector
   velox_dwio_common
+  velox_casts
+  velox_time
+  Boost::headers
 )
+
+# Writes stamp Paimon field IDs into Parquet files. OSS builds have no Nimble
+# writer factory, so they write no Nimble files.
+if(VELOX_ENABLE_PARQUET)
+  velox_link_libraries(velox_paimon_connector velox_dwio_parquet_writer)
+endif()
 
 if(${VELOX_BUILD_TESTING})
   add_subdirectory(tests)

@@ -142,8 +142,23 @@ PaimonPartitionComputer::PaimonPartitionComputer(
 std::string PaimonPartitionComputer::partitionPath(
     const RowVector& values,
     vector_size_t row) const {
-  VELOX_CHECK_EQ(values.childrenSize(), keys_.size());
+  const auto formattedValues = partitionValues(values, row);
   std::string path;
+  for (column_index_t i = 0; i < keys_.size(); ++i) {
+    PaimonPartitionPath::appendEscaped(keys_[i].name, path);
+    path += '=';
+    PaimonPartitionPath::appendEscaped(formattedValues[i], path);
+    path += '/';
+  }
+  return path;
+}
+
+std::vector<std::string> PaimonPartitionComputer::partitionValues(
+    const RowVector& values,
+    vector_size_t row) const {
+  VELOX_CHECK_EQ(values.childrenSize(), keys_.size());
+  std::vector<std::string> formattedValues;
+  formattedValues.reserve(keys_.size());
   for (column_index_t i = 0; i < keys_.size(); ++i) {
     const DecodedVector decoded(*values.childAt(i));
     auto value = decoded.isNullAt(row)
@@ -155,12 +170,9 @@ std::string PaimonPartitionComputer::partitionPath(
           "Paimon table option 'partition.default-name' must not be empty");
       value = defaultPartitionName_;
     }
-    PaimonPartitionPath::appendEscaped(keys_[i].name, path);
-    path += '=';
-    PaimonPartitionPath::appendEscaped(value, path);
-    path += '/';
+    formattedValues.emplace_back(std::move(value));
   }
-  return path;
+  return formattedValues;
 }
 
 std::string PaimonPartitionComputer::partitionRow(

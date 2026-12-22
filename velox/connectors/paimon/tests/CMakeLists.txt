@@ -176,6 +176,30 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     )
   endif()
 
+  # OSS builds have no Nimble writer factory, so the data sink test writes only
+  # Parquet files.
+  if(VELOX_ENABLE_PARQUET)
+    add_executable(velox_paimon_data_sink_test PaimonDataSinkTest.cpp)
+    add_test(
+      NAME velox_paimon_data_sink_test
+      COMMAND velox_paimon_data_sink_test
+      WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(
+      velox_paimon_data_sink_test
+      velox_paimon_connector
+      velox_hive_connector
+      velox_exec_test_lib
+      velox_dwio_common_test_utils
+      velox_dwio_parquet_reader
+      velox_dwio_parquet_writer
+      re2::re2
+      GTest::gtest
+      GTest::gtest_main
+      GTest::gmock
+    )
+  endif()
+
   add_executable(velox_paimon_split_test PaimonConnectorSplitTest.cpp)
   add_test(velox_paimon_split_test velox_paimon_split_test)
 
@@ -286,6 +310,7 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     velox_vector_test_lib
     GTest::gtest
     GTest::gtest_main
+    GTest::gmock
     fmt::fmt
   )
 
@@ -303,6 +328,21 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     GTest::gtest
     GTest::gtest_main
     GTest::gmock
+  )
+
+  add_executable(velox_paimon_chars_test PaimonCharsTest.cpp)
+  add_test(
+    NAME velox_paimon_chars_test
+    COMMAND velox_paimon_chars_test
+    WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}
+  )
+
+  target_link_libraries(
+    velox_paimon_chars_test
+    velox_paimon_chars
+    velox_vector_test_lib
+    GTest::gtest
+    GTest::gtest_main
   )
 
   add_executable(velox_paimon_bucket_function_test PaimonBucketFunctionTest.cpp)

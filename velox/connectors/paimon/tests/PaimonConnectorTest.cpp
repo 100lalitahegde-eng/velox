@@ -628,7 +628,7 @@ TEST_F(PaimonConnectorTest, connectorRegistration) {
   VELOX_ASSERT_THROW(
       connector->createDataSink(
           ROW({}), nullptr, nullptr, CommitStrategy::kNoCommit),
-      "Paimon connector does not support writes");
+      "Missing Paimon insert table handle");
 }
 
 TEST_F(PaimonConnectorTest, connectorFactory) {
@@ -676,6 +676,15 @@ TEST_F(PaimonConnectorTest, configProvider) {
           [](const auto& property) {
             return property.name ==
                 PaimonConfig::kOrcFooterSpeculativeIoSizeSession;
+          }),
+      properties.end());
+  EXPECT_NE(
+      std::find_if(
+          properties.begin(),
+          properties.end(),
+          [](const auto& property) {
+            return property.name ==
+                PaimonConfig::kMaxPartitionsPerWritersSession;
           }),
       properties.end());
   EXPECT_EQ(

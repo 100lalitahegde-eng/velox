@@ -61,6 +61,14 @@ class PaimonPartitionComputer {
   /// key, in order.
   std::string partitionPath(const RowVector& values, vector_size_t row) const;
 
+  /// Returns the values of the partition of row 'row' of 'values' as strings,
+  /// a value per key, in order, as Paimon Java's
+  /// InternalRowPartitionComputer.generatePartValues() returns them. These are
+  /// the values of partitionPath() before it escapes them.
+  std::vector<std::string> partitionValues(
+      const RowVector& values,
+      vector_size_t row) const;
+
   /// Returns the BinaryRow of the partition of row 'row' of 'values'.
   std::string partitionRow(const RowVector& values, vector_size_t row);
 
