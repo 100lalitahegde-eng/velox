@@ -16,10 +16,13 @@
 
 #include "velox/exec/sort/RowSorter.h"
 
+#include <random>
+
 #include <fmt/format.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/ConcurrentRuntimeStatWriter.h"
+#include "velox/exec/sort/KeyNormalizer.h"
 #include "velox/exec/sort/NormalizedKeyBuffer.h"
 #include "velox/exec/tests/utils/OperatorTestBase.h"
 #include "velox/vector/DecodedVector.h"
@@ -125,13 +128,96 @@ class RowSorterTest : public test::OperatorTestBase {
         data_.get(),
         {
             .compareFlags = compareFlags,
-            .prefixSortConfig = common::PrefixSortConfig{1024, 0, 12},
+            .prefixSortConfig = common::PrefixSortConfig{1024, 0, 12, false},
         },
         sortPool.get());
     const auto maxBytes = sorter.maxRequiredBytes();
     sorter.sort(rows_);
     EXPECT_GE(maxBytes, sortPool->peakBytes());
     velox::test::assertEqualVectors(expected, extract(keyType));
+  }
+
+  // Sorts 'input' by 'compareFlags' using packed normalized keys under
+  // 'maxNormalizedKeyBytes', checks peak memory and sorted output against
+  // std::sort, and when the layout carries a complete-keys footer verifies that
+  // entries with equal payload bytes also carry equal completeKeysAt() counts.
+  void assertPackedNormalizedKeysSort(
+      const std::vector<CompareFlags>& compareFlags,
+      const RowVectorPtr& input,
+      uint32_t maxNormalizedKeyBytes) {
+    const auto numKeys = compareFlags.size();
+    const auto numKeysDiff = static_cast<std::ptrdiff_t>(numKeys);
+    const auto& inputType = input->type()->asRow();
+    const auto keyType = ROW(
+        std::vector<std::string>(
+            inputType.names().begin(), inputType.names().begin() + numKeysDiff),
+        std::vector<TypePtr>(
+            inputType.children().begin(),
+            inputType.children().begin() + numKeysDiff));
+
+    store(input, numKeys);
+    std::sort(
+        rows_.begin(), rows_.end(), [&](const char* left, const char* right) {
+          for (column_index_t i = 0; i < numKeys; ++i) {
+            if (const auto result =
+                    data_->compare(left, right, i, compareFlags[i])) {
+              return result < 0;
+            }
+          }
+          return false;
+        });
+    const auto expected = extract(keyType);
+
+    store(input, numKeys);
+    const auto sortPool = rootPool_->addLeafChild("packedNormalizedKeys");
+    const common::PrefixSortConfig config{
+        maxNormalizedKeyBytes, 0, 16, /*_packedPrefixEnabled=*/true};
+    const RowSorter sorter(
+        data_.get(),
+        {
+            .compareFlags = compareFlags,
+            .prefixSortConfig = config,
+        },
+        sortPool.get());
+    const auto plan = sorter.makePlan();
+    ASSERT_EQ(plan.method, RowSortMethod::kNormalizedKeysQuickSort);
+    ASSERT_TRUE(plan.layout.has_value());
+    ASSERT_TRUE(plan.layout->packed);
+
+    const auto maxBytes = sorter.maxRequiredBytes();
+    sorter.sort(rows_);
+    EXPECT_GE(maxBytes, sortPool->peakBytes());
+    velox::test::assertEqualVectors(expected, extract(keyType));
+
+    if (plan.layout->hasCompleteKeysFooter) {
+      NormalizedKeyBuffer buffer(*plan.layout, rows_.size(), sortPool.get());
+      KeyNormalizer(*plan.layout).normalizeRows(*data_, rows_, buffer.begin());
+      const uint32_t numWords =
+          plan.layout->normalizedBufferSize / NormalizedKeyLayout::kAlignment;
+      auto payloadEqual = [numWords](const char* left, const char* right) {
+        const auto* leftWords = reinterpret_cast<const uint64_t*>(left);
+        const auto* rightWords = reinterpret_cast<const uint64_t*>(right);
+        for (uint32_t wordIdx{0}; wordIdx + 1 < numWords; ++wordIdx) {
+          if (leftWords[wordIdx] != rightWords[wordIdx]) {
+            return false;
+          }
+        }
+        return (leftWords[numWords - 1] & ~uint64_t{0xFF}) ==
+            (rightWords[numWords - 1] & ~uint64_t{0xFF});
+      };
+      for (size_t i = 1; i < rows_.size(); ++i) {
+        const char* prev = buffer.entryAt(i - 1);
+        const char* curr = buffer.entryAt(i);
+        ASSERT_LE(buffer.compareKeys(prev, curr), 0);
+        // Self-delimiting invariant: equal payload bytes (excluding the footer
+        // byte) must imply equal completeKeys footers.
+        if (payloadEqual(prev, curr)) {
+          ASSERT_EQ(
+              plan.layout->completeKeysAt(prev),
+              plan.layout->completeKeysAt(curr));
+        }
+      }
+    }
   }
 
   static constexpr CompareFlags kAsc{
@@ -147,7 +233,7 @@ class RowSorterTest : public test::OperatorTestBase {
       CompareFlags::NullHandlingMode::kNullAsValue};
 
   // Prefix sort config that normalizes keys at any input size.
-  const common::PrefixSortConfig alwaysNormalize_{128, 0, 16};
+  const common::PrefixSortConfig alwaysNormalize_{128, 0, 16, false};
 
   std::unique_ptr<RowContainer> data_;
   std::vector<char*> rows_;
@@ -418,7 +504,7 @@ TEST_F(RowSorterTest, normalizesKeysOnlyWhenConfigAllows) {
     bool normalizes;
   } testSettings[] = {
       {bigintInput, alwaysNormalize_, true},
-      {bigintInput, common::PrefixSortConfig{128, 4, 16}, false},
+      {bigintInput, common::PrefixSortConfig{128, 4, 16, false}, false},
       {booleanInput, alwaysNormalize_, false},
   };
   for (const auto& testData : testSettings) {
@@ -462,7 +548,7 @@ TEST_F(RowSorterTest, timSortBelowMinNumRowsKeepsTiesInOrder) {
 
   // A config whose minimum the rows do not reach, so rows compare directly.
   makeSorter(
-      common::PrefixSortConfig{128, 2 * kNumRows, 16},
+      common::PrefixSortConfig{128, 2 * kNumRows, 16, false},
       RowCompareAlgorithm::kTimSort,
       /*checkPresorted=*/false)
       .sort(rows_);
@@ -500,13 +586,17 @@ TEST_F(RowSorterTest, makePlan) {
        RowCompareAlgorithm::kTimSort,
        RowSortMethod::kNormalizedKeysQuickSort},
       {bigintInput,
-       common::PrefixSortConfig{128, 4, 16},
+       common::PrefixSortConfig{128, 4, 16, false},
        RowCompareAlgorithm::kStdSort,
        RowSortMethod::kCompareRowsStdSort},
       {booleanInput,
        alwaysNormalize_,
        RowCompareAlgorithm::kTimSort,
        RowSortMethod::kCompareRowsTimSort},
+      {booleanInput,
+       common::PrefixSortConfig{128, 0, 16, /*_packedPrefixEnabled=*/true},
+       RowCompareAlgorithm::kTimSort,
+       RowSortMethod::kNormalizedKeysQuickSort},
       {bigintInput,
        std::nullopt,
        RowCompareAlgorithm::kTimSort,
@@ -522,6 +612,11 @@ TEST_F(RowSorterTest, makePlan) {
     EXPECT_EQ(
         plan.layout.has_value(),
         testData.expectedMethod == RowSortMethod::kNormalizedKeysQuickSort);
+    if (plan.layout.has_value()) {
+      EXPECT_EQ(
+          plan.layout->packed,
+          testData.config.has_value() && testData.config->packedPrefixEnabled);
+    }
   }
 }
 
@@ -571,6 +666,240 @@ TEST_F(RowSorterTest, maxRequiredBytesSwapBuffer) {
   EXPECT_EQ(extraBytes(1), 0);
   EXPECT_EQ(extraBytes(7), 0);
   EXPECT_GT(extraBytes(8), 0);
+}
+
+TEST_F(RowSorterTest, packedNormalizedKeys) {
+  // Escape bytes (\x00, \x01) and terminator straddling payloadBytes - 1 = 14
+  // under a 16B packed slot, plus long multi-chunk HashStringAllocator strings.
+  const std::string prefix14(14, 'k');
+  const std::string longA(5'000, 'm');
+  const std::string longB = longA + "z";
+  const std::vector<std::optional<std::string>> strings = {
+      std::nullopt,
+      std::string(""),
+      prefix14,
+      prefix14 + std::string("\0", 1),
+      prefix14 + std::string("\0\0", 2),
+      prefix14 + std::string("\x01", 1),
+      prefix14 + std::string("\x01\0", 2),
+      prefix14 + std::string("\x02", 1),
+      prefix14 + std::string("\xFF", 1),
+      prefix14 + std::string("a"),
+      longA,
+      longB,
+  };
+  std::vector<std::optional<std::string>> col0;
+  std::vector<std::optional<int64_t>> col1;
+  for (const auto& stringValue : strings) {
+    for (const auto intValue :
+         {std::optional<int64_t>{std::nullopt},
+          std::optional<int64_t>{-1},
+          std::optional<int64_t>{1}}) {
+      col0.push_back(stringValue);
+      col1.push_back(intValue);
+    }
+  }
+  const auto input = makeRowVector({
+      makeNullableFlatVector<std::string>(col0),
+      makeNullableFlatVector<int64_t>(col1),
+  });
+  for (const bool ascending : {true, false}) {
+    for (const bool nullsFirst : {true, false}) {
+      const CompareFlags firstKeyFlags{
+          nullsFirst,
+          ascending,
+          false,
+          CompareFlags::NullHandlingMode::kNullAsValue};
+      const CompareFlags secondKeyFlags{
+          !nullsFirst,
+          !ascending,
+          false,
+          CompareFlags::NullHandlingMode::kNullAsValue};
+      for (const uint32_t cap : {16u, 56u, 128u}) {
+        assertPackedNormalizedKeysSort(
+            {firstKeyFlags, secondKeyFlags}, input, cap);
+      }
+    }
+  }
+
+  // Nullable fixed-width overflow at 16B: (100, NULL) vs (100, 200) vs
+  // (100, 999) exercises the 1B non-null marker (0x01) written before
+  // checkLimit(8) under all ASC/DESC x NULLS FIRST/LAST combinations.
+  {
+    const auto fixedOverflow = makeRowVector({
+        makeNullableFlatVector<int64_t>(
+            {100, 100, 100, std::nullopt, std::nullopt, 5}),
+        makeNullableFlatVector<int64_t>(
+            {999, std::nullopt, 200, 20, 10, std::nullopt}),
+    });
+    for (const bool ascending : {true, false}) {
+      for (const bool nullsFirst : {true, false}) {
+        const CompareFlags flags{
+            nullsFirst,
+            ascending,
+            false,
+            CompareFlags::NullHandlingMode::kNullAsValue};
+        assertPackedNormalizedKeysSort({flags, flags}, fixedOverflow, 16);
+      }
+    }
+  }
+
+  // Fixed-width non-footer pure prefix (BOOLEAN + nullable TINYINT + BIGINT ->
+  // 16B slot, all keys normalized completely).
+  {
+    const auto fixedCompact = makeRowVector({
+        makeFlatVector<bool>({true, false, true, false, true}),
+        makeNullableFlatVector<int8_t>(
+            {int8_t{10}, std::nullopt, int8_t{-128}, int8_t{127}, int8_t{0}}),
+        makeFlatVector<int64_t>({5, 4, 3, 2, 1}),
+    });
+    assertPackedNormalizedKeysSort({kAsc, kDesc, kAsc}, fixedCompact, 16);
+  }
+
+  // Fixed-width non-footer static tie-break (3 non-null BIGINTs at 16B admit
+  // only keys 0..1 with no footer and tie-break via key 2).
+  {
+    const auto fixedStaticTieBreak = makeRowVector({
+        makeFlatVector<int64_t>({1, 1, 1, 2, 2, 1}),
+        makeFlatVector<int64_t>({10, 10, 10, 5, 5, 10}),
+        makeFlatVector<int64_t>({300, 100, 200, 9, 1, 100}),
+    });
+    assertPackedNormalizedKeysSort(
+        {kAsc, kAsc, kDesc}, fixedStaticTieBreak, 16);
+  }
+
+  // Wide >255-key budget (300 non-null BOOLEANs at 512B): caps normalized keys
+  // at 255 without throwing and tie-breaks via key 299.
+  {
+    constexpr uint32_t kNumKeys{300};
+    std::vector<VectorPtr> children;
+    children.reserve(kNumKeys);
+    for (uint32_t col{0}; col < kNumKeys - 1; ++col) {
+      children.push_back(
+          makeFlatVector<bool>({true, true, true, false, false, false}));
+    }
+    children.push_back(
+        makeFlatVector<bool>({true, false, true, true, false, true}));
+    const auto wideInput = makeRowVector(std::move(children));
+    assertPackedNormalizedKeysSort(
+        std::vector<CompareFlags>(kNumKeys, kAsc), wideInput, 512);
+  }
+
+  // 56B key cap (64B entry) with 4 composite keys and trailing complex key.
+  {
+    const auto composite = makeRowVector({
+        makeFlatVector<int64_t>({1, 1, 1, 2, 2, 1}),
+        makeFlatVector<std::string>(
+            {"doc_100", "doc_100", "doc_100", "doc_200", "doc_200", "doc_100"}),
+        makeFlatVector<std::string>(
+            {"col_b", "col_a", "col_a", "col_a", "col_a", "col_a"}),
+        makeFlatVector<int64_t>({50, 90, 10, 30, 30, 10}),
+        makeArrayVector<int64_t>({{1, 2}, {3}, {2}, {1}, {0}, {1}}),
+    });
+    assertPackedNormalizedKeysSort(
+        {kAsc, kAsc, kAsc, kDesc, kAsc}, composite, 56);
+  }
+}
+
+TEST_F(RowSorterTest, packedNormalizedKeysFuzz) {
+  // Fuzzes composite schemas with adversarial strings (\x00, \x01, \xFF, shared
+  // prefixes, multi-chunk strings), nulls, all primitive scalar types, mixed
+  // sort orders, and tight/56B/128B key budgets, confirming both sort order and
+  // that tied unmasked entries always carry equal completeKeys footers.
+  std::mt19937 rng(42);
+  const std::vector<TypePtr> candidateTypes = {
+      BOOLEAN(),
+      TINYINT(),
+      SMALLINT(),
+      INTEGER(),
+      BIGINT(),
+      HUGEINT(),
+      REAL(),
+      DOUBLE(),
+      VARCHAR(),
+      VARBINARY(),
+      TIMESTAMP(),
+  };
+  const std::vector<std::string> adversarialStrings = {
+      "",
+      std::string("\0", 1),
+      std::string("\x01", 1),
+      std::string("\0\x01\0", 3),
+      std::string("\xFF", 1),
+      "a",
+      "aa",
+      std::string(14, 'x'),
+      std::string(14, 'x') + std::string("\0", 1),
+      std::string(14, 'x') + std::string("\x01", 1),
+      std::string(15, 'x'),
+      std::string(54, 'y'),
+      std::string(54, 'y') + std::string("\0", 1),
+      std::string(54, 'y') + "z",
+      std::string(5'000, 'q'),
+      std::string(5'000, 'q') + "1",
+  };
+
+  constexpr int kNumIterations = 30;
+  constexpr vector_size_t kNumRows = 200;
+  const std::vector<uint32_t> caps = {16, 24, 32, 56, 128};
+
+  for (int iter = 0; iter < kNumIterations; ++iter) {
+    const int numKeys = 2 + static_cast<int>(rng() % 4);
+    std::vector<TypePtr> types;
+    std::vector<CompareFlags> flags;
+    std::vector<VectorPtr> children;
+    types.reserve(numKeys);
+    flags.reserve(numKeys);
+    children.reserve(numKeys);
+
+    VectorFuzzer::Options fuzzerOpts;
+    fuzzerOpts.vectorSize = kNumRows;
+    fuzzerOpts.nullRatio = (iter % 3 == 0) ? 0.0 : 0.25;
+    VectorFuzzer fuzzer(fuzzerOpts, pool(), 1'000 + iter);
+
+    for (int keyIdx = 0; keyIdx < numKeys; ++keyIdx) {
+      // Ensure at least one string key on most iterations to stress packing
+      // and truncation boundaries.
+      TypePtr type;
+      if (keyIdx == 0 && iter % 2 == 0) {
+        type = VARCHAR();
+      } else {
+        type = candidateTypes[rng() % candidateTypes.size()];
+      }
+      types.push_back(type);
+      flags.push_back(
+          CompareFlags{
+              .nullsFirst = (rng() % 2) == 0,
+              .ascending = (rng() % 2) == 0,
+              .equalsOnly = false,
+              .nullHandlingMode = CompareFlags::NullHandlingMode::kNullAsValue,
+          });
+
+      if (is_string_kind(type->kind()) && (rng() % 2 == 0)) {
+        auto stringVector =
+            BaseVector::create<FlatVector<StringView>>(type, kNumRows, pool());
+        for (vector_size_t rowIdx = 0; rowIdx < kNumRows; ++rowIdx) {
+          if (fuzzerOpts.nullRatio > 0.0 && (rng() % 5 == 0)) {
+            stringVector->setNull(rowIdx, true);
+          } else {
+            const auto& adversarialString =
+                adversarialStrings[rng() % adversarialStrings.size()];
+            stringVector->set(rowIdx, StringView(adversarialString));
+          }
+        }
+        children.push_back(std::move(stringVector));
+      } else {
+        children.push_back(fuzzer.fuzzFlat(type));
+      }
+    }
+
+    const auto input = makeRowVector(children);
+    const uint32_t cap = caps[iter % caps.size()];
+    SCOPED_TRACE(
+        fmt::format(
+            "iter={} cap={} type={}", iter, cap, input->type()->toString()));
+    assertPackedNormalizedKeysSort(flags, input, cap);
+  }
 }
 
 } // namespace

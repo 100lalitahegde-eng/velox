@@ -1118,6 +1118,19 @@ class QueryConfig {
       16,
       "Maximum bytes stored in prefix-sort buffer for a string key.")
 
+  /// Rollout switch enabling variable-length KeyEncoder prefix packing in
+  /// prefix-sort instead of fixed-width per-key slots. When enabled, keys
+  /// following a string key are also normalized and string keys are bounded by
+  /// prefixsort_normalized_key_max_bytes rather than
+  /// prefixsort_max_string_prefix_length.
+  VELOX_QUERY_CONFIG(
+      kPrefixSortPackedPrefixEnabled,
+      prefixSortPackedPrefixEnabled,
+      "prefixsort_packed_prefix_enabled",
+      bool,
+      false,
+      "Rollout switch enabling variable-length KeyEncoder packed prefix-sort mode (keys after strings also normalize; strings are bounded by prefixsort_normalized_key_max_bytes instead of prefixsort_max_string_prefix_length).")
+
   /// Enable query tracing flag.
   VELOX_QUERY_CONFIG(
       kQueryTraceEnabled,
