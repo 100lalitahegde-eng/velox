@@ -608,6 +608,10 @@ TEST_F(DateTimeFunctionsTest, dateAdd) {
   // Check simple tests.
   EXPECT_EQ(parseDate("2019-03-01"), dateAdd("2019-03-01", 0));
   EXPECT_EQ(parseDate("2019-03-01"), dateAdd("2019-02-28", 1));
+  EXPECT_EQ(
+      (evaluateDateFuncOnce<int32_t, int32_t>(
+          "dateadd(c0, c1)", parseDate("2019-02-28"), 1)),
+      parseDate("2019-03-01"));
 
   // Account for the last day of a year-month
   EXPECT_EQ(parseDate("2020-02-29"), dateAdd("2019-01-30", 395));
@@ -852,6 +856,13 @@ TEST_F(DateTimeFunctionsTest, dateDiffDate) {
 
   // Simple tests.
   EXPECT_EQ(-1, dateDiff(parseDate("2019-02-28"), parseDate("2019-03-01")));
+  EXPECT_EQ(
+      evaluateOnce<int32_t>(
+          "date_diff(c0, c1)",
+          {DATE(), DATE()},
+          std::optional<int32_t>(parseDate("2019-02-28")),
+          std::optional<int32_t>(parseDate("2019-03-01"))),
+      -1);
   EXPECT_EQ(-358, dateDiff(parseDate("2019-02-28"), parseDate("2020-02-21")));
   EXPECT_EQ(0, dateDiff(parseDate("1994-04-20"), parseDate("1994-04-20")));
 

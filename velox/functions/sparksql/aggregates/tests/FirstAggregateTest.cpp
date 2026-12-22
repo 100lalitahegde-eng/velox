@@ -252,6 +252,19 @@ TEST_F(FirstAggregateTest, double) {
   testAggregate<double>();
 }
 
+TEST_F(FirstAggregateTest, alias) {
+  // One row per group, so the result doesn't depend on the order of the rows.
+  auto data = makeRowVector({
+      makeFlatVector<int32_t>({0, 1, 2}),
+      makeFlatVector<int32_t>({10, 11, 12}),
+  });
+  tester()
+      .inputs(data)
+      .groupBy({"c0"})
+      .aggregates({"spark_first_value(c1)"})
+      .assertResults(data);
+}
+
 TEST_F(FirstAggregateTest, timestampGroupBy) {
   auto vectors = {makeRowVector({
       makeFlatVector<int32_t>(98, [](auto row) { return row % 7; }),

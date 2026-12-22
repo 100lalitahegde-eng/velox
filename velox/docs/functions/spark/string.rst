@@ -34,6 +34,14 @@ String Functions
 
     Alias for ``trim(trimCharacters, string) -> varchar``.
 
+.. spark:function:: char(n) -> varchar
+
+    This is an alias for :spark:func:`chr`.
+
+.. spark:function:: char_length(string) -> integer
+
+    This is an alias for :spark:func:`length`.
+
 .. spark:function:: char_type_write_side_check(string, limit) -> varchar
 
     Ensures that input ``string`` fits within the specified length ``limit`` in characters by padding or trimming spaces as needed.
@@ -52,6 +60,10 @@ String Functions
         char_type_write_side_check("世", 3) -- "世  "
         char_type_write_side_check("世界人", 2) -- VeloxUserError: "Exceeds allowed length limitation: '2'"
         char_type_write_side_check("abc", 0) -- VeloxUserError: "The length limit must be greater than 0."
+
+.. spark:function:: character_length(string) -> integer
+
+    This is an alias for :spark:func:`length`.
 
 .. spark:function:: chr(n) -> varchar
 
@@ -272,10 +284,18 @@ String Functions
     Returns the starting position of the first instance of ``substring`` in
     ``string``. Positions start with ``1``. Returns 0 if 'substring' is not found.
 
+.. spark:function:: lcase(string) -> string
+
+    This is an alias for :spark:func:`lower`.
+
 .. spark:function:: left(string, length) -> string
 
     Returns the leftmost length characters from the ``string``.
     If ``length`` is less or equal than 0 the result is an empty string.
+
+.. spark:function:: len(string) -> integer
+
+    This is an alias for :spark:func:`length`.
 
 .. spark:function:: length(string) -> integer
 
@@ -419,6 +439,10 @@ String Functions
         SELECT overlay('Spark SQL', 'ANSI ', 7, 0); -- "Spark ANSI SQL"
         SELECT overlay('Spark SQL', 'tructured', 2, 4); -- "Structured SQL"
         SELECT overlay('Spark SQL', '_', -6, 3); -- "_Sql"
+
+.. spark:function:: position(substring, string, start) -> integer
+
+    This is an alias for :spark:func:`locate`.
 
 .. spark:function:: printf(format, arguments...) -> varchar
 
@@ -605,6 +629,10 @@ String Functions
         SELECT str_to_map('a:1,b:2,c:3', ',', ','); -- {"a:1":NULL,"b:2":NULL,"c:3":NULL}
         SELECT str_to_map('a:1,b:2,a:3', ',', ':'); -- {"a":"3","b":"2"} (throws if the property is true)
 
+.. spark:function:: substr(string, start) -> varchar
+
+    This is an alias for :spark:func:`substring`.
+
 .. spark:function:: substring(string, start) -> varchar
 
     Returns the rest of ``string`` from the starting position ``start``.
@@ -707,6 +735,10 @@ String Functions
     ``trimCharacters`` can be empty and may contain duplicate characters. ::
 
         SELECT trim('sprk', 'spark'); -- "a"
+
+.. spark:function:: ucase(string) -> string
+
+    This is an alias for :spark:func:`upper`.
 
 .. spark:function:: unbase64(expr) -> varbinary
 

@@ -13,6 +13,7 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include "velox/functions/Registerer.h"
 #include "velox/functions/lib/Re2Functions.h"
 #include "velox/functions/lib/RegistrationHelpers.h"
 #include "velox/functions/sparksql/RegexFunctions.h"
@@ -27,7 +28,9 @@ void registerRegexpFunctions(const std::string& prefix) {
       re2ExtractAllSignatures(),
       makeRegexExtractAll);
   exec::registerStatefulVectorFunction(
-      prefix + "rlike", rlikeSignatures(), makeRLike);
+      prefixedNames(prefix, {"rlike", "regexp_like", "regexp"}),
+      rlikeSignatures(),
+      makeRLike);
   exec::registerStatefulVectorFunction(
       prefix + "like", likeSignatures(), makeLike);
   registerRegexpReplace(prefix);

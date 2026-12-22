@@ -46,6 +46,10 @@ These functions support TIMESTAMP and DATE input types.
     deducted from ``start_date``.
     Supported types for ``num_days`` are: TINYINT, SMALLINT, INTEGER.
 
+.. spark:function:: date_diff(endDate, startDate) -> integer
+
+    This is an alias for :spark:func:`datediff`.
+
 .. spark:function:: date_format(timestamp, dateFormat) -> string
 
     Converts ``timestamp`` to a string in the format specified by ``dateFormat``.
@@ -114,6 +118,10 @@ These functions support TIMESTAMP and DATE input types.
         SELECT date_trunc('MICROSECOND', '2015-03-05T09:32:05.123456'); -- 2015-03-05 09:32:05.123456
         SELECT date_trunc('', '2015-03-05T09:32:05.123456'); -- NULL
         SELECT date_trunc('Y', '2015-03-05T09:32:05.123456'); -- NULL
+
+.. spark:function:: dateadd(start_date, num_days) -> date
+
+    This is an alias for :spark:func:`date_add`.
 
 .. spark:function:: datediff(endDate, startDate) -> integer
 

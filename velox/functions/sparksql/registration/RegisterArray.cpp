@@ -41,6 +41,7 @@ namespace facebook::velox::functions {
 // Higher order functions.
 void registerSparkArrayFunctions(const std::string& prefix) {
   VELOX_REGISTER_VECTOR_FUNCTION(udf_reduce, prefix + "aggregate");
+  VELOX_REGISTER_VECTOR_FUNCTION(udf_reduce, prefix + "reduce");
   VELOX_REGISTER_VECTOR_FUNCTION(udf_array_constructor, prefix + "array");
   // Spark compares nulls nested in complex types as values.
   exec::registerVectorFunction(
