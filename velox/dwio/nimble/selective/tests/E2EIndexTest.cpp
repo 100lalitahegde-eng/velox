@@ -51,6 +51,7 @@
 #include "velox/dwio/nimble/tablet/TabletReader.h"
 #include "velox/dwio/nimble/tablet/TabletReaderCache.h"
 #include "velox/dwio/nimble/tablet/tests/TabletTestUtils.h"
+#include "velox/dwio/nimble/tests/HybridFlatMapGroup.h"
 #include "velox/dwio/nimble/writer/Writer.h"
 #include "velox/type/Filter.h"
 #include "velox/vector/FlatVector.h"
@@ -7216,6 +7217,138 @@ TEST_F(E2EIndexTestBase, indexLookupsReuseFlatMapKeyReadersAfterNullMaps) {
         std::string(SelectiveNimbleIndexReader::kNumReusedFlatMapKeyNodes));
     ASSERT_NE(it, stats.end());
     EXPECT_EQ(it->second.sum, 1);
+  }
+}
+
+// Looks up rows of a Hybrid FlatMap column, read as a map and as a struct. A
+// lookup reads each segment into a ROW whose fields have no vectors yet, and
+// seeks to the first row of each segment.
+TEST_F(E2EIndexTestBase, indexLookupsReadHybridFlatMap) {
+  auto rowType = ROW({{"key", BIGINT()}, {"scores", MAP(INTEGER(), REAL())}});
+
+  // Reads the map as a struct whose fields come in unsorted order. No row
+  // holds key 4.
+  auto structType =
+      ROW({{"key", BIGINT()}, {"scores", ROW({"2", "5", "1", "4"}, REAL())}});
+
+  // Writes two stripes of 4 rows. Keys 1 and 2 are in an explicit group, and
+  // key 5 is in a Default group that lists its keys in each stripe. Row 2 of
+  // stripe 0 has a null map, and stripe 1 lacks key 1.
+  sinkData_.clear();
+  WriterOptions options;
+  options.clusterIndexConfig =
+      ClusterIndexConfigBuilder{}
+          .withKeyColumns({"key"})
+          .withSortOrders({SortOrder{.ascending = true}})
+          .withEnforceKeyOrder(true)
+          .build();
+  options.hybridFlatMapColumns.emplace(
+      "scores",
+      makeHybridFlatMap(
+          ScalarKind::Int32,
+          {{"1", "2"}},
+          HybridFlatMap::KeyPresenceMode::kKeyList));
+  options.flushPolicyFactory = []() {
+    return std::make_unique<LambdaFlushPolicy>(
+        [](const StripeProgress&) { return true; },
+        [](const StripeProgress&) { return true; });
+  };
+  Writer writer(
+      rowType,
+      std::make_unique<InMemoryWriteFile>(&sinkData_),
+      *rootPool_,
+      std::move(options));
+  writer.write(vectorMaker_->rowVector(
+      {"key", "scores"},
+      {vectorMaker_->flatVector<int64_t>({0, 1, 2, 3}),
+       vectorMaker_->mapVector(
+           {0, 2, 3, 3},
+           vectorMaker_->flatVector<int32_t>({1, 5, 2, 1, 2}),
+           vectorMaker_->flatVector<float>({1.0f, 5.0f, 2.5f, 1.5f, 2.0f}),
+           /*nulls=*/{2})}));
+  writer.write(vectorMaker_->rowVector(
+      {"key", "scores"},
+      {vectorMaker_->flatVector<int64_t>({10, 11, 12, 13}),
+       vectorMaker_->mapVector(
+           {0, 1, 2, 4},
+           vectorMaker_->flatVector<int32_t>({5, 2, 2, 5}),
+           vectorMaker_->flatVector<float>({5.5f, 3.0f, 4.0f, 6.0f}))}));
+  writer.close();
+
+  // Looks up rows 0 and 2 of both stripes.
+  auto bound = vectorMaker_->rowVector(
+      {"key"}, {vectorMaker_->flatVector<int64_t>({0, 2, 10, 12})});
+  serializer::IndexBounds bounds;
+  bounds.indexColumns = {"key"};
+  bounds.set(
+      serializer::IndexBound{bound, /*inclusive=*/true},
+      serializer::IndexBound{bound, /*inclusive=*/true});
+
+  const auto expectedKeys = vectorMaker_->flatVector<int64_t>({0, 2, 10, 12});
+  const auto expectedMaps = vectorMaker_->rowVector(
+      {"key", "scores"},
+      {expectedKeys,
+       vectorMaker_->mapVector(
+           {0, 2, 2, 3},
+           vectorMaker_->flatVector<int32_t>({1, 5, 5, 2, 5}),
+           vectorMaker_->flatVector<float>({1.0f, 5.0f, 5.5f, 4.0f, 6.0f}),
+           /*nulls=*/{1})});
+  const auto expectedStructs = vectorMaker_->rowVector(
+      {"key", "scores"},
+      {expectedKeys,
+       vectorMaker_->rowVector(
+           {"2", "5", "1", "4"},
+           {vectorMaker_->flatVectorNullable<float>(
+                {std::nullopt, std::nullopt, std::nullopt, 4.0f}),
+            vectorMaker_->flatVectorNullable<float>(
+                {5.0f, std::nullopt, 5.5f, 6.0f}),
+            vectorMaker_->flatVectorNullable<float>(
+                {1.0f, std::nullopt, std::nullopt, std::nullopt}),
+            vectorMaker_->flatVectorNullable<float>(
+                {std::nullopt, std::nullopt, std::nullopt, std::nullopt})})});
+  expectedStructs->childAt(1)->setNull(1, /*isNull=*/true);
+
+  struct TestParam {
+    bool flatMapAsStruct;
+
+    std::string debugString() const {
+      return fmt::format("flatMapAsStruct {}", flatMapAsStruct);
+    }
+  };
+  const std::vector<TestParam> testSettings{{false}, {true}};
+  for (const auto& testData : testSettings) {
+    SCOPED_TRACE(testData.debugString());
+    const auto& outputType = testData.flatMapAsStruct ? structType : rowType;
+    const auto& expected =
+        testData.flatMapAsStruct ? expectedStructs : expectedMaps;
+    auto scanSpec = createScanSpec(outputType, {});
+    if (testData.flatMapAsStruct) {
+      scanSpec->childByName("scores")->setFlatMapAsStruct(true);
+    }
+    dwio::common::ReaderOptions readerOptions(
+        leafPool_.get(), std::move(scanSpec));
+    auto reader = createReader(readerOptions);
+    RowReaderOptions rowReaderOpts;
+    rowReaderOpts.setRequestedType(outputType);
+    auto indexReader = reader->createIndexReader(rowReaderOpts);
+    ASSERT_NE(indexReader, nullptr);
+    indexReader->startLookup(bounds, {});
+
+    vector_size_t numRows{0};
+    while (indexReader->hasNext()) {
+      auto result = indexReader->next(1'000);
+      ASSERT_NE(result, nullptr);
+      for (vector_size_t row = 0; row < result->output->size(); ++row) {
+        const auto expectedRow = numRows + row;
+        ASSERT_LT(expectedRow, expected->size());
+        ASSERT_TRUE(
+            result->output->equalValueAt(expected.get(), row, expectedRow))
+            << result->output->toString(row) << " vs "
+            << expected->toString(expectedRow);
+      }
+      numRows += result->output->size();
+    }
+    EXPECT_EQ(numRows, expected->size());
   }
 }
 

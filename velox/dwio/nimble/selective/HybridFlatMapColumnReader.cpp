@@ -17,15 +17,19 @@
 #include "velox/dwio/nimble/selective/HybridFlatMapColumnReader.h"
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <string>
 
 #include <folly/Conv.h>
+#include <folly/container/F14Map.h>
 
 #include "velox/common/testutil/TestValue.h"
+#include "velox/dwio/common/Options.h"
 #include "velox/dwio/common/SelectiveColumnReaderInternal.h"
+#include "velox/dwio/common/SelectiveStructColumnReader.h"
 #include "velox/dwio/nimble/common/HybridFlatMap.h"
 #include "velox/dwio/nimble/common/SchemaReader.h"
 #include "velox/dwio/nimble/common/Vector.h"
@@ -412,20 +416,11 @@ std::vector<HybridFlatMapGroup<T>> makeHybridFlatMapGroups(
   return groups;
 }
 
-// Reads a Hybrid FlatMap column as a MAP by converting the selected keys of
-// the selected groups directly to rows, in three parts:
-// 1. makeHybridFlatMapGroups() reads the schema and builds the selected
-//    groups, the groups that hold a selected key.
-// 2. loadKeyNodes() reads only the selected keys of the selected groups: the
-//    in-map bits and values of each selected key in the stripe. Each group
-//    stores the values of all its keys in one value stream, key after key, so
-//    batches of consecutive rows read scattered value positions. The first
-//    getValues() of a stripe that returns a non-null map therefore decodes the
-//    group metadata and reads the values of the selected keys for the whole
-//    stripe. read() and skip() only move a cursor over the non-null maps.
-// 3. calculateOffsets() and fillEntries() convert the selected keys directly
-//    to the rows of each batch: the map sizes and offsets, then the map keys
-//    and values.
+template <typename T>
+class HybridFlatMapReadHelper;
+
+// Reads a Hybrid FlatMap column as a MAP, whose entries are the selected keys
+// of the selected groups.
 template <typename T>
 class HybridFlatMapColumnReader final
     : public dwio::common::SelectiveColumnReader {
@@ -436,9 +431,15 @@ class HybridFlatMapColumnReader final
       NimbleParams& params,
       common::ScanSpec& scanSpec)
       : SelectiveColumnReader(requestedType, fileType, params, scanSpec),
-        keysSpec_{scanSpec.getOrCreateChild(
-            common::Subfield(common::ScanSpec::kMapKeysFieldName))} {
-    auto* valuesSpec = scanSpec.getOrCreateChild(
+        readHelper_{makeReadHelper(params)} {}
+
+ private:
+  // Checks that the scan spec reads whole maps without a filter on their
+  // values, and returns the read helper over the selected groups.
+  HybridFlatMapReadHelper<T> makeReadHelper(NimbleParams& params) {
+    auto* keysSpec = scanSpec_->getOrCreateChild(
+        common::Subfield(common::ScanSpec::kMapKeysFieldName));
+    auto* valuesSpec = scanSpec_->getOrCreateChild(
         common::Subfield(common::ScanSpec::kMapValuesFieldName));
 
     // All keys of a group share one value reader, so a value filter cannot be
@@ -450,83 +451,51 @@ class HybridFlatMapColumnReader final
     // Extraction pushdown is not implemented for the key-major layout. With a
     // delta update the column reader returns the whole map and the extraction
     // is applied after the update.
-    if (scanSpec.extractionType() != common::ScanSpec::ExtractionType::kNone) {
+    if (scanSpec_->extractionType() !=
+        common::ScanSpec::ExtractionType::kNone) {
       NIMBLE_USER_CHECK_NOT_NULL(
-          scanSpec.deltaUpdate(),
+          scanSpec_->deltaUpdate(),
           "Hybrid FlatMap does not support extraction pushdown.");
     }
     NIMBLE_USER_CHECK(
-        keysSpec_->extractionType() == common::ScanSpec::ExtractionType::kNone,
+        keysSpec->extractionType() == common::ScanSpec::ExtractionType::kNone,
         "Hybrid FlatMap does not support extraction pushdown on map keys.");
     NIMBLE_USER_CHECK(
         valuesSpec->extractionType() == common::ScanSpec::ExtractionType::kNone,
         "Hybrid FlatMap does not support extraction pushdown on map values.");
-    keysSpec_->setProjectOut(true);
+    keysSpec->setProjectOut(true);
     valuesSpec->setProjectOut(true);
 
     // A filter-only column needs only the nulls stream.
-    if (scanSpec.keepValues()) {
+    std::vector<HybridFlatMapGroup<T>> groups;
+    if (scanSpec_->keepValues()) {
       // Part 1: reads the schema and builds the selected groups.
-      groups_ = makeHybridFlatMapGroups<T>(
+      groups = makeHybridFlatMapGroups<T>(
           requestedType_,
           fileType_,
-          *keysSpec_,
+          *keysSpec,
           params,
           formatData().template as<NimbleData>(),
           *valuesSpec,
           *pool_);
     }
+    return HybridFlatMapReadHelper<T>{
+        requestedType_, pool_, *keysSpec, std::move(groups)};
   }
 
+ public:
   uint64_t skip(uint64_t numValues) final {
-    const auto numNonNulls =
-        formatData_->skipNulls(numValues, /*nullsOnly=*/false);
-    advanceNonNullCursor(static_cast<uint32_t>(numNonNulls), "skip");
-    return numNonNulls;
+    return readHelper_.skip(formatData(), numValues);
   }
 
   // Reads the map nulls of 'rows' and moves the cursor over the non-null maps
-  // of the read range. It decodes nothing from the groups. getValues() later
-  // converts the maps it returns, using the range read() records:
-  // firstNonNullInReadRange_, the position of the range's first non-null map
-  // among the stripe's non-null maps, and numNonNullsInReadRange_, the number
-  // of non-null maps in the range.
-  //
-  // Example: a stripe holds the non-null maps {1:a, 2:b, 7:c}, {5:d, 3:e} and
-  // {1:f, 9:g}, and the first read covers rows 0 to 2. read() sets
-  // firstNonNullInReadRange_ to 0 and numNonNullsInReadRange_ to 3, and moves
-  // the cursor to 3. A filter on another column then drops row 1, so
-  // getValues() gets rows 0 and 2, and forEachEntry() walks the in-map bits of
-  // non-null maps 0 to 2 to build their maps.
+  // of the read range. It decodes nothing from the groups.
   void read(int64_t offset, const RowSet& rows, const uint64_t* incomingNulls)
       final {
     // Skips to 'offset' and reads the map nulls of rows [0, rows.back()] into
     // nullsInReadRange_.
     prepareRead<char>(offset, rows, incomingNulls);
-    if (const auto* filter = scanSpec_->filter()) {
-      // A map filter can only test whether the map is null, so it is applied
-      // here from the nulls stream alone.
-      const auto kind = filter->kind();
-      if (kind != common::FilterKind::kIsNull &&
-          kind != common::FilterKind::kIsNotNull) {
-        NIMBLE_USER_FAIL(
-            "Hybrid FlatMap supports only IS NULL and IS NOT NULL map filters: {}",
-            filter->toString());
-      }
-      filterNulls<int32_t>(
-          rows, kind == common::FilterKind::kIsNull, /*extractValues=*/false);
-    }
-
-    // The range starts at the cursor. Only non-null maps have in-map bits, so
-    // the range is counted in non-null maps.
-    const vector_size_t numRows = rows.back() + 1;
-    firstNonNullInReadRange_ = nextNonNullRow_;
-    numNonNullsInReadRange_ = nullsInReadRange_ != nullptr
-        ? static_cast<uint32_t>(bits::countNonNulls(
-              nullsInReadRange_->as<uint64_t>(), 0, numRows))
-        : numRows;
-    advanceNonNullCursor(numNonNullsInReadRange_, "read");
-    readOffset_ = offset + numRows;
+    readHelper_.read(*this, offset, rows);
   }
 
   void getValues(const RowSet& rows, VectorPtr* result) final {
@@ -544,18 +513,19 @@ class HybridFlatMapColumnReader final
     // Part 2: reads the values of the selected keys of the selected groups
     // for the whole stripe, once per stripe. Maps that are all null need no
     // stripe load.
-    const bool anyNonNull = anyNonNullMap(rows);
+    const bool anyNonNull =
+        readHelper_.anyNonNullMap(rows, rawNullsInReadRange());
     if (anyNonNull) {
-      loadKeyNodes();
+      readHelper_.loadKeyNodes();
     }
 
     // Part 3: converts the selected keys to the rows of this batch, first the
     // map sizes and offsets, then the map keys and values.
-    const auto numEntries =
-        calculateOffsets(rows, anyNonNull, rawOffsets, rawSizes);
+    const auto numEntries = readHelper_.calculateOffsets(
+        rows, rawNullsInReadRange(), anyNonNull, rawOffsets, rawSizes);
     BaseVector::prepareForReuse(map->mapKeys(), numEntries);
     if (numEntries > 0) {
-      fillEntries(numRows, numEntries, rawOffsets, *map);
+      readHelper_.fillEntries(numRows, numEntries, rawOffsets, *map);
     } else {
       BaseVector::prepareForReuse(map->mapValues(), 0);
     }
@@ -571,6 +541,94 @@ class HybridFlatMapColumnReader final
   // nulls, which would not move the non-null cursor.
   bool readsNullsOnly() const final {
     return false;
+  }
+
+  // The selected groups, key nodes and cursor of the column in the stripe.
+  HybridFlatMapReadHelper<T> readHelper_;
+};
+
+// The state of one Hybrid FlatMap column in one stripe: the selected groups,
+// the key nodes, the stripe values and a cursor over the non-null maps.
+// HybridFlatMapColumnReader and HybridFlatMapAsStructColumnReader each own
+// one, since they derive from different Velox readers. The readers convert
+// the selected keys of the selected groups directly to rows, in three parts:
+// 1. makeHybridFlatMapGroups() reads the schema and builds the selected
+//    groups, the groups that hold a selected key.
+// 2. loadKeyNodes() reads only the selected keys of the selected groups: the
+//    in-map bits and values of each selected key in the stripe. Each group
+//    stores the values of all its keys in one value stream, key after key, so
+//    batches of consecutive rows read scattered value positions. The first
+//    getValues() of a stripe that returns a non-null map therefore decodes the
+//    group metadata and reads the values of the selected keys for the whole
+//    stripe. read() and skip() only move a cursor over the non-null maps.
+// 3. calculateOffsets() and fillEntries() convert the selected keys directly
+//    to the rows of each batch: the map sizes and offsets, then the map keys
+//    and values. The struct reader instead copies the entries of each selected
+//    key into the field of the key.
+template <typename T>
+class HybridFlatMapReadHelper {
+ public:
+  HybridFlatMapReadHelper(
+      const TypePtr& requestedType,
+      memory::MemoryPool* pool,
+      const common::ScanSpec& keysSpec,
+      std::vector<HybridFlatMapGroup<T>> groups)
+      : requestedType_{requestedType},
+        pool_{pool},
+        keysSpec_{&keysSpec},
+        groups_{std::move(groups)} {}
+
+  // Finishes the read() of 'reader' after its prepareRead(), which only the
+  // reader can call: applies the map filter, records the read range, moves the
+  // cursor over its non-null maps, and sets the read offset of 'reader' past
+  // it. It decodes nothing from the groups. getValues() later converts the
+  // maps it returns, using the range: firstNonNullInReadRange_, the position of
+  // the range's first non-null map among the stripe's non-null maps, and
+  // numNonNullsInReadRange_, the number of non-null maps in the range.
+  //
+  // Example: a stripe holds the non-null maps {1:a, 2:b, 7:c}, {5:d, 3:e} and
+  // {1:f, 9:g}, and the first read covers rows 0 to 2. read() sets
+  // firstNonNullInReadRange_ to 0 and numNonNullsInReadRange_ to 3, and moves
+  // the cursor to 3. A filter on another column then drops row 1, so
+  // getValues() gets rows 0 and 2, and forEachEntry() walks the in-map bits of
+  // non-null maps 0 to 2 to build their maps.
+  void read(
+      dwio::common::SelectiveColumnReader& reader,
+      int64_t offset,
+      const RowSet& rows) {
+    if (const auto* filter = reader.scanSpec()->filter()) {
+      // A map filter can only test whether the map is null, so it is applied
+      // here from the nulls stream alone.
+      const auto kind = filter->kind();
+      if (kind != common::FilterKind::kIsNull &&
+          kind != common::FilterKind::kIsNotNull) {
+        NIMBLE_USER_FAIL(
+            "Hybrid FlatMap supports only IS NULL and IS NOT NULL map filters: {}",
+            filter->toString());
+      }
+      reader.filterNulls<int32_t>(
+          rows, kind == common::FilterKind::kIsNull, /*extractValues=*/false);
+    }
+
+    // The range starts at the cursor. Only non-null maps have in-map bits, so
+    // the range is counted in non-null maps.
+    const vector_size_t numRows = rows.back() + 1;
+    const auto* nulls = reader.rawNullsInReadRange();
+    firstNonNullInReadRange_ = nextNonNullRow_;
+    numNonNullsInReadRange_ = nulls != nullptr
+        ? static_cast<uint32_t>(bits::countNonNulls(nulls, 0, numRows))
+        : numRows;
+    advanceNonNullCursor(numNonNullsInReadRange_, "read");
+    reader.setReadOffset(offset + numRows);
+  }
+
+  // Skips the map nulls of the next 'numValues' rows in 'formatData' and moves
+  // the cursor over their non-null maps. Returns the number of non-null maps.
+  uint64_t skip(dwio::common::FormatData& formatData, uint64_t numValues) {
+    const auto numNonNulls =
+        formatData.skipNulls(numValues, /*nullsOnly=*/false);
+    advanceNonNullCursor(static_cast<uint32_t>(numNonNulls), "skip");
+    return numNonNulls;
   }
 
   // Moves the cursor over 'numNonNulls' non-null maps.
@@ -828,7 +886,7 @@ class HybridFlatMapColumnReader final
   }
 
   // Copies the selected keys that do not fit inline into one buffer. Result
-  // keys outlive this per-stripe reader and the file schema they view.
+  // keys outlive the per-stripe reader and the file schema they view.
   void copyKeyStrings() {
     size_t numBytes{0};
     for (const auto& keyNode : keyNodes_) {
@@ -852,12 +910,12 @@ class HybridFlatMapColumnReader final
     }
   }
 
-  // Returns whether 'rows' holds a non-null map. Stops at the first one.
-  bool anyNonNullMap(const RowSet& rows) const {
-    if (nullsInReadRange_ == nullptr) {
+  // Returns whether 'rows' holds a non-null map, given the map nulls 'nulls'
+  // of the last read range. Stops at the first one.
+  bool anyNonNullMap(const RowSet& rows, const uint64_t* nulls) const {
+    if (nulls == nullptr) {
       return !rows.empty();
     }
-    const auto* nulls = nullsInReadRange_->as<uint64_t>();
     return std::any_of(rows.begin(), rows.end(), [&](vector_size_t row) {
       return !bits::isBitNull(nulls, row);
     });
@@ -865,7 +923,8 @@ class HybridFlatMapColumnReader final
 
   // Sets the sizes and offsets of the maps at 'rows', the maps getValues()
   // returns, from the in-map bits of each key node, and returns the number of
-  // map entries. Without a non-null map, every map is empty.
+  // map entries. 'nulls' are the map nulls of the last read range. Without a
+  // non-null map, every map is empty.
   //
   // Example: rows [0, 2] of the read() example and the key nodes of the
   // loadGroup() example.
@@ -875,18 +934,21 @@ class HybridFlatMapColumnReader final
   // Map 1 is not returned, so it has no output row.
   vector_size_t calculateOffsets(
       const RowSet& rows,
+      const uint64_t* nulls,
       bool anyNonNull,
       vector_size_t* rawOffsets,
       vector_size_t* rawSizes) {
     const auto numRows = static_cast<vector_size_t>(rows.size());
     std::fill(rawSizes, rawSizes + numRows, 0);
     if (anyNonNull) {
-      mapNonNullRows(rows);
+      mapNonNullRows(rows, nulls);
       syncRanks();
       for (const auto& keyNode : keyNodes_) {
-        forEachEntry(keyNode, [&](vector_size_t row, vector_size_t /*value*/) {
-          ++rawSizes[row];
-        });
+        forEachEntry(
+            keyNode,
+            [&](vector_size_t outputRow, vector_size_t /*stripeValueIndex*/) {
+              ++rawSizes[outputRow];
+            });
       }
     }
     vector_size_t numEntries{0};
@@ -897,12 +959,14 @@ class HybridFlatMapColumnReader final
     return numEntries;
   }
 
-  // Maps each non-null map of the last read range to its position in 'rows'.
-  void mapNonNullRows(const RowSet& rows) {
+  // Maps each non-null map of the last read range, whose map nulls are
+  // 'nulls', to its position in 'rows'.
+  void mapNonNullRows(const RowSet& rows, const uint64_t* nulls) {
+    // Without nulls, 'rows' lists every row of the range when it is as long
+    // as the range, since its rows ascend within it.
+    outputRowsAreIdentity_ = nulls == nullptr &&
+        rows.size() == static_cast<size_t>(numNonNullsInReadRange_);
     outputRowOfNonNull_.assign(numNonNullsInReadRange_, kNoOutputRow);
-    const auto* nulls = nullsInReadRange_ != nullptr
-        ? nullsInReadRange_->as<uint64_t>()
-        : nullptr;
     vector_size_t nonNull{0};
     vector_size_t countedRows{0};
     for (vector_size_t i = 0; i < static_cast<vector_size_t>(rows.size());
@@ -934,11 +998,13 @@ class HybridFlatMapColumnReader final
     rankRow_ = firstNonNullInReadRange_;
   }
 
-  // Calls 'emit(row, value)' for each entry of 'keyNode' in the last read
-  // range that getValues() returns. 'row' is the position in the getValues()
-  // rows and 'value' indexes stripeValues_. This is where the key-major layout
-  // turns into rows: each set in-map bit of the key is one entry of one map.
-  // calculateOffsets() counts the entries and fillEntries() fills them.
+  // Calls 'emit(outputRow, stripeValueIndex)' for each entry of 'keyNode' in
+  // the last read range that getValues() returns. 'outputRow' is the position
+  // of the entry's map in the getValues() rows, and 'stripeValueIndex' indexes
+  // stripeValues_. This is where the key-major layout turns into rows: each
+  // set in-map bit of the key is one entry of one map. calculateOffsets()
+  // counts the entries and fillEntries() fills them. The batch must run
+  // mapNonNullRows() and syncRanks() first.
   //
   // Example: a stripe holds the non-null maps {1:a, 2:b, 7:c}, {5:d, 3:e} and
   // {1:f, 9:g}. Keys 1 and 5 are in one group, keys 2 and 3 in another, and
@@ -947,26 +1013,86 @@ class HybridFlatMapColumnReader final
   // nodes are:
   //   key 1: in-map bits 1 0 1, nextValue 0
   //   key 9: in-map bits 0 0 1, nextValue 2
-  // Key 1 emits (row 0, value 0) for map 0 and (row 1, value 1) for map 2. Key
-  // 9 emits (row 1, value 2) for map 2. The maps are {1:a} and {1:f, 9:g}.
+  // Key 1 emits (outputRow 0, stripeValueIndex 0) for map 0 and (outputRow 1,
+  // stripeValueIndex 1) for map 2. Key 9 emits (outputRow 1, stripeValueIndex
+  // 2) for map 2. The maps are {1:a} and {1:f, 9:g}.
   template <typename Emit>
   void forEachEntry(const HybridFlatMapKeyNode<T>& keyNode, Emit emit) const {
     const auto begin =
         keyNode.inMapStart + static_cast<int32_t>(firstNonNullInReadRange_);
-    auto value = keyNode.nextValue;
+    auto stripeValueIndex = keyNode.nextValue;
     bits::forEachSetBit(
         keyNode.inMapBits,
         begin,
         begin + static_cast<int32_t>(numNonNullsInReadRange_),
         [&](int32_t inMapRow) {
-          if (const auto row = outputRowOfNonNull_[inMapRow - begin];
-              row != kNoOutputRow) {
-            emit(row, value);
+          if (const auto outputRow = outputRowOfNonNull_[inMapRow - begin];
+              outputRow != kNoOutputRow) {
+            emit(outputRow, stripeValueIndex);
           }
 
           // A map that getValues() does not return still holds the key's
           // value, so the next value index advances anyway.
-          ++value;
+          ++stripeValueIndex;
+        });
+  }
+
+  // Returns whether 'keyNode' is in every row that getValues() returns, when
+  // those are all the rows of the last read range and none is null. Otherwise
+  // returns false.
+  bool coversEveryRow(const HybridFlatMapKeyNode<T>& keyNode) const {
+    if (!outputRowsAreIdentity_) {
+      return false;
+    }
+    const auto begin =
+        keyNode.inMapStart + static_cast<int32_t>(firstNonNullInReadRange_);
+    return bits::isAllSet(
+        keyNode.inMapBits,
+        begin,
+        begin + static_cast<int32_t>(numNonNullsInReadRange_));
+  }
+
+  // Calls 'emit(outputRow, stripeValueIndex)' for each entry of 'keyNode', like
+  // forEachEntry(). When getValues() returns every map of the last read range
+  // and none is null, each 64-bit word of in-map bits that is all set and
+  // inside the range gives one 'emitBlock(outputRow, stripeValueIndex)' call
+  // for its 64 entries instead.
+  template <typename Emit, typename EmitBlock>
+  void forEachEntryOrBlock(
+      const HybridFlatMapKeyNode<T>& keyNode,
+      Emit emit,
+      EmitBlock emitBlock) const {
+    if (!outputRowsAreIdentity_) {
+      forEachEntry(keyNode, emit);
+      return;
+    }
+    const auto begin =
+        keyNode.inMapStart + static_cast<int32_t>(firstNonNullInReadRange_);
+    const auto* inMapBits = keyNode.inMapBits;
+    auto stripeValueIndex = keyNode.nextValue;
+
+    // Calls emit() for each set bit of 'word', the in-map bits of word
+    // 'wordIndex' that are in the range.
+    const auto emitSetBits = [&](int32_t wordIndex, uint64_t word) {
+      for (; word != 0; word &= word - 1) {
+        emit(
+            wordIndex * 64 + std::countr_zero(word) - begin,
+            stripeValueIndex++);
+      }
+    };
+    bits::forEachWord(
+        begin,
+        begin + static_cast<int32_t>(numNonNullsInReadRange_),
+        [&](int32_t wordIndex, uint64_t mask) {
+          emitSetBits(wordIndex, inMapBits[wordIndex] & mask);
+        },
+        [&](int32_t wordIndex) {
+          if (inMapBits[wordIndex] != std::numeric_limits<uint64_t>::max()) {
+            emitSetBits(wordIndex, inMapBits[wordIndex]);
+            return;
+          }
+          emitBlock(wordIndex * 64 - begin, stripeValueIndex);
+          stripeValueIndex += 64;
         });
   }
 
@@ -999,11 +1125,13 @@ class HybridFlatMapColumnReader final
     BufferPtr indices = allocateIndices(numEntries, pool_);
     auto* rawIndices = indices->asMutable<vector_size_t>();
     for (const auto& keyNode : keyNodes_) {
-      forEachEntry(keyNode, [&](vector_size_t row, vector_size_t value) {
-        const auto entry = rawOffsets[row]++;
-        rawKeys[entry] = keyNode.key;
-        rawIndices[entry] = value;
-      });
+      forEachEntry(
+          keyNode,
+          [&](vector_size_t outputRow, vector_size_t stripeValueIndex) {
+            const auto entry = rawOffsets[outputRow]++;
+            rawKeys[entry] = keyNode.key;
+            rawIndices[entry] = stripeValueIndex;
+          });
     }
 
     // Each offset now points past its map's entries, which is where the next
@@ -1015,7 +1143,21 @@ class HybridFlatMapColumnReader final
         /*nulls=*/nullptr, std::move(indices), numEntries, stripeValues_);
   }
 
-  common::ScanSpec* const keysSpec_;
+  const std::vector<HybridFlatMapKeyNode<T>>& keyNodes() const {
+    return keyNodes_;
+  }
+
+  const VectorPtr& stripeValues() const {
+    return stripeValues_;
+  }
+
+ private:
+  // The requested MAP type, whose value type the stripe values have.
+  const TypePtr requestedType_;
+  memory::MemoryPool* const pool_;
+  // Holds the keys filter, which readGroupMetadata() applies to the keys that
+  // a group lists in each stripe.
+  const common::ScanSpec* const keysSpec_;
   // Groups that hold a key that passes the keys filter, in schema order.
   std::vector<HybridFlatMapGroup<T>> groups_;
   // Selected keys present in the stripe, in group order, then key-presence
@@ -1044,10 +1186,508 @@ class HybridFlatMapColumnReader final
   // also passes over the maps before and between its rows, and filters read
   // after this column can drop rows it read.
   std::vector<vector_size_t> outputRowOfNonNull_;
+  // Whether getValues() returns every map of the last read range and none is
+  // null, so outputRowOfNonNull_ maps each map to its position in the range.
+  bool outputRowsAreIdentity_{false};
   // The values of the selected keys of every group in the stripe. Null when
   // no selected key is present.
   VectorPtr stripeValues_;
 };
+
+// Returns the channel of each field that reads a key, by the key. A field
+// reads the key whose canonical name equals its name, unless the caller fills
+// it with a constant. Fails on a filter on a field.
+template <typename T>
+folly::F14FastMap<T, column_index_t> makeKeyChannels(
+    const common::ScanSpec& scanSpec) {
+  folly::F14FastMap<T, column_index_t> keyChannels;
+  for (const auto& fieldSpec : scanSpec.children()) {
+    // TODO: Support filters on fields, as FlatMapAsStructColumnReader does.
+    NIMBLE_USER_CHECK(
+        !fieldSpec->hasFilter(),
+        "Hybrid FlatMap does not support filters on struct fields: {}",
+        fieldSpec->fieldName());
+    if (fieldSpec->isConstant() || !fieldSpec->keepValues()) {
+      continue;
+    }
+    const auto& name = fieldSpec->fieldName();
+    if constexpr (std::is_same_v<T, StringView>) {
+      keyChannels.emplace(StringView(name), fieldSpec->channel());
+    } else {
+      // An integer key's canonical name is its plain decimal, as
+      // HybridFlatMap::canonicalKey() writes it: "7" for key 7, never "07" or
+      // "+7". Other names, such as numbers out of the range of T, match no key
+      // and give all-null fields, as in the batch reader.
+      const auto key = folly::tryTo<T>(name);
+      if (key.hasValue() && folly::to<std::string>(key.value()) == name) {
+        keyChannels.emplace(key.value(), fieldSpec->channel());
+      }
+    }
+  }
+  return keyChannels;
+}
+
+// Returns a MAP spec of 'mapType' whose keys filter lists the keys of
+// 'keyChannels'. It reads whole values, so the pruning of a field's nested
+// fields is ignored. Without keys it sets no filter, since a read of no key
+// builds no group.
+template <typename T>
+std::unique_ptr<common::ScanSpec> makeMapSpec(
+    const velox::Type& mapType,
+    const folly::F14FastMap<T, column_index_t>& keyChannels) {
+  auto mapSpec = std::make_unique<common::ScanSpec>("<mapScanSpec>");
+  mapSpec->addAllChildFields(mapType);
+  if (keyChannels.empty()) {
+    return mapSpec;
+  }
+  std::unique_ptr<common::Filter> keysFilter;
+  if constexpr (std::is_same_v<T, StringView>) {
+    std::vector<std::string> keys;
+    keys.reserve(keyChannels.size());
+    for (const auto& keyChannel : keyChannels) {
+      keys.emplace_back(keyChannel.first);
+    }
+    keysFilter =
+        std::make_unique<common::BytesValues>(keys, /*nullAllowed=*/false);
+  } else {
+    std::vector<int64_t> keys;
+    keys.reserve(keyChannels.size());
+    for (const auto& keyChannel : keyChannels) {
+      keys.push_back(keyChannel.first);
+    }
+
+    // Group selection finds the groups of a filter that lists its keys in the
+    // key index, and otherwise parses the schema keys of every group.
+    // createBigintValues() returns a range for consecutive keys, and a range
+    // lists its keys only when it holds one.
+    if (keys.size() == 1) {
+      keysFilter = common::createBigintValues(keys, /*nullAllowed=*/false);
+    } else {
+      const auto [minKey, maxKey] =
+          std::minmax_element(keys.begin(), keys.end());
+      keysFilter = std::make_unique<common::BigintValuesUsingHashTable>(
+          *minKey, *maxKey, keys, /*nullAllowed=*/false);
+    }
+  }
+  mapSpec->childByName(common::ScanSpec::kMapKeysFieldName)
+      ->setFilter(std::move(keysFilter));
+  return mapSpec;
+}
+
+// Reads a Hybrid FlatMap column as a ROW with one field per requested key. A
+// field reads the key whose canonical name equals the field name, and is null
+// where the map is null or lacks the key. A field with a constant scan spec,
+// such as a field the query does not use, keeps its constant and reads no key.
+// The reader derives from SelectiveStructColumnReaderBase because ColumnLoader
+// casts every reader of a map read as a struct to it.
+template <typename T>
+class HybridFlatMapAsStructColumnReader final
+    : public dwio::common::SelectiveStructColumnReaderBase {
+ public:
+  HybridFlatMapAsStructColumnReader(
+      const TypePtr& requestedType,
+      const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+      NimbleParams& params,
+      common::ScanSpec& scanSpec)
+      : SelectiveStructColumnReaderBase(
+            dwio::common::ColumnReaderOptions{},
+            requestedType,
+            fileType,
+            params,
+            scanSpec),
+        keyChannels_{makeKeyChannels<T>(scanSpec)},
+        mapSpec_{makeMapSpec(*requestedType, keyChannels_)},
+        readHelper_{makeReadHelper(params)} {}
+
+  uint64_t skip(uint64_t numValues) final {
+    return readHelper_.skip(formatData(), numValues);
+  }
+
+  // Reads the map nulls of 'rows' and moves the cursor over the non-null maps
+  // of the read range. It decodes nothing from the groups.
+  void read(int64_t offset, const RowSet& rows, const uint64_t* incomingNulls)
+      final {
+    // Skips to 'offset' and reads the map nulls of rows [0, rows.back()] into
+    // nullsInReadRange_.
+    prepareRead<char>(offset, rows, incomingNulls);
+    readHelper_.read(*this, offset, rows);
+  }
+
+  // Fills the fields of the ROW '*result', whose type gives the fields, since
+  // the requested type is the file's MAP. A constant field gets its constant.
+  // A field gets a null constant when the stripe lacks its key or every map at
+  // 'rows' is null. Any other field gets the values of its key.
+  void getValues(const RowSet& rows, VectorPtr* result) final {
+    NIMBLE_CHECK_NOT_NULL(
+        *result, "Hybrid FlatMap struct output must have a result vector.");
+    NIMBLE_CHECK(
+        (*result)->type()->isRow(),
+        "Hybrid FlatMap struct output must have a ROW result vector: {}",
+        (*result)->type()->toString());
+    const auto numRows = static_cast<vector_size_t>(rows.size());
+
+    // The result can arrive with null fields, from the last batch, or wrapped
+    // in a dictionary after a partial lazy load. prepareForReuse() leaves a ROW
+    // whose fields are null, or writable vectors of 'numRows' rows.
+    BaseVector::prepareForReuse(*result, numRows);
+    auto* resultRow = (*result)->asChecked<RowVector>();
+    setComplexNulls(rows, *result);
+
+    // Maps that are all null need no stripe load.
+    const bool anyNonNull =
+        readHelper_.anyNonNullMap(rows, rawNullsInReadRange());
+    if (anyNonNull) {
+      readHelper_.loadKeyNodes();
+      readHelper_.mapNonNullRows(rows, rawNullsInReadRange());
+      readHelper_.syncRanks();
+
+      // The key nodes do not change after loadKeyNodes(), so the first batch
+      // with a non-null map finds the key node of each field for the stripe.
+      if (keyNodeByChannel_.empty()) {
+        keyNodeByChannel_.resize(resultRow->childrenSize(), nullptr);
+        for (const auto& keyNode : readHelper_.keyNodes()) {
+          const auto keyChannel = keyChannels_.find(keyNode.key);
+          NIMBLE_CHECK(
+              keyChannel != keyChannels_.end(),
+              "Hybrid FlatMap key node must have a field.");
+          keyNodeByChannel_[keyChannel->second] = &keyNode;
+        }
+      }
+    }
+    for (const auto& fieldSpec : scanSpec_->children()) {
+      if (!fieldSpec->keepValues()) {
+        continue;
+      }
+      const auto channel = fieldSpec->channel();
+      auto& field = resultRow->childAt(channel);
+      const auto& type = resultRow->type()->childAt(channel);
+      if (fieldSpec->isConstant()) {
+        field =
+            BaseVector::wrapInConstant(numRows, 0, fieldSpec->constantValue());
+      } else if (!anyNonNull || keyNodeByChannel_[channel] == nullptr) {
+        field = BaseVector::createNullConstant(type, numRows, pool_);
+      } else if (!copyValuesFastPath(
+                     *keyNodeByChannel_[channel], type, numRows, field)) {
+        copyValues(*keyNodeByChannel_[channel], type, numRows, field);
+      }
+    }
+  }
+
+  void seekToRowGroup(int64_t /*index*/) final {
+    NIMBLE_UNREACHABLE("Nimble files have no row groups.");
+  }
+
+  void advanceFieldReader(SelectiveColumnReader* /*reader*/, int64_t /*offset*/)
+      final {
+    // Has no field readers. The fields copy the stripe values.
+  }
+
+ private:
+  // Checks that extraction pushdown comes with a delta update, and returns the
+  // read helper over the groups that hold a requested key.
+  HybridFlatMapReadHelper<T> makeReadHelper(NimbleParams& params) {
+    // Extraction pushdown is not implemented for struct output. With a delta
+    // update the whole ROW is expected, and the extraction is applied after
+    // the update.
+    if (scanSpec_->extractionType() !=
+        common::ScanSpec::ExtractionType::kNone) {
+      NIMBLE_USER_CHECK_NOT_NULL(
+          scanSpec_->deltaUpdate(),
+          "Hybrid FlatMap does not support extraction pushdown.");
+    }
+    const auto& keysSpec =
+        *mapSpec_->childByName(common::ScanSpec::kMapKeysFieldName);
+    std::vector<HybridFlatMapGroup<T>> groups;
+
+    // A filter-only column needs only the nulls stream, and a read of no key
+    // needs no group.
+    if (scanSpec_->keepValues() && !keyChannels_.empty()) {
+      groups = makeHybridFlatMapGroups<T>(
+          requestedType_,
+          fileType_,
+          keysSpec,
+          params,
+          formatData().template as<NimbleData>(),
+          *mapSpec_->childByName(common::ScanSpec::kMapValuesFieldName),
+          *pool_);
+    }
+    return HybridFlatMapReadHelper<T>{
+        requestedType_, pool_, keysSpec, std::move(groups)};
+  }
+
+  // Sets 'field', of 'type', to the values of 'keyNode' in the rows whose map
+  // holds the key, and to null in the other rows, with copyRanges(). Serves
+  // the types that copyValuesFastPath() does not handle. The field shares the
+  // string buffers of the stripe values, so each field that holds strings,
+  // nested strings included, keeps all the string bytes of the stripe alive,
+  // and the row-size tracker counts them once per field.
+  // TODO: Copy the strings of each field, nested strings included.
+  void copyValues(
+      const HybridFlatMapKeyNode<T>& keyNode,
+      const TypePtr& type,
+      vector_size_t numRows,
+      VectorPtr& field) const {
+    if (field == nullptr) {
+      field = BaseVector::create(type, numRows, pool_);
+    }
+    bits::fillBits(field->mutableRawNulls(), 0, numRows, bits::kNull);
+    std::vector<BaseVector::CopyRange> ranges;
+
+    // Adds 'count' entries from 'outputRow' and 'stripeValueIndex', extending
+    // the last range when they continue it.
+    const auto addEntries = [&](vector_size_t outputRow,
+                                vector_size_t stripeValueIndex,
+                                vector_size_t count) {
+      const BaseVector::CopyRange range{
+          .sourceIndex = stripeValueIndex,
+          .targetIndex = outputRow,
+          .count = count};
+      if (!ranges.empty() && ranges.back().mergeable(range)) {
+        ranges.back().count += count;
+        return;
+      }
+      ranges.push_back(range);
+    };
+    readHelper_.forEachEntryOrBlock(
+        keyNode,
+        [&](vector_size_t outputRow, vector_size_t stripeValueIndex) {
+          addEntries(outputRow, stripeValueIndex, /*count=*/1);
+        },
+        [&](vector_size_t outputRow, vector_size_t stripeValueIndex) {
+          addEntries(outputRow, stripeValueIndex, /*count=*/64);
+        });
+
+    // copyRanges() shares the string buffers of the stripe values even when it
+    // copies nothing, so it is skipped for a key that no returned map holds.
+    if (!ranges.empty()) {
+      field->copyRanges(readHelper_.stripeValues().get(), ranges);
+    }
+  }
+
+  // Writes the values of 'keyNode' into 'field', of 'type', by index: one value
+  // at a time, or 64 at a time where a word of in-map bits is all set. Returns
+  // false and writes nothing when it does not handle the stripe values, such
+  // as MAP, ROW and BOOLEAN values.
+  bool copyValuesFastPath(
+      const HybridFlatMapKeyNode<T>& keyNode,
+      const TypePtr& type,
+      vector_size_t numRows,
+      VectorPtr& field) const {
+    const auto& stripeValues = readHelper_.stripeValues();
+    if (stripeValues == nullptr || !type->equivalent(*stripeValues->type())) {
+      return false;
+    }
+    if (stripeValues->encoding() == VectorEncoding::Simple::ARRAY) {
+      writeArrays(keyNode, type, numRows, field);
+      return true;
+    }
+    if (stripeValues->encoding() != VectorEncoding::Simple::FLAT) {
+      return false;
+    }
+    return VELOX_DYNAMIC_SCALAR_TYPE_DISPATCH_ALL(
+        writeTypedValues, type->kind(), keyNode, type, numRows, field);
+  }
+
+  // Returns the nulls of 'field', set null in its 'numRows' rows for the
+  // writes of the values of 'keyNode' to clear. Returns null instead, and
+  // drops the nulls of 'field', when every row gets a non-null value:
+  // 'sourceNulls' is null and coversEveryRow() holds.
+  uint64_t* prepareFieldNulls(
+      const HybridFlatMapKeyNode<T>& keyNode,
+      vector_size_t numRows,
+      const uint64_t* sourceNulls,
+      BaseVector& field) const {
+    if (sourceNulls == nullptr && readHelper_.coversEveryRow(keyNode)) {
+      field.resetNulls();
+      return nullptr;
+    }
+    auto* rawNulls = field.mutableRawNulls();
+    bits::fillBits(rawNulls, 0, numRows, bits::kNull);
+    return rawNulls;
+  }
+
+  // Writes the values of 'keyNode', of kind 'kKind' in flat stripe values, into
+  // the flat 'field' of 'type', and returns true. Strings share the string
+  // buffers of the stripe values. Returns false and writes nothing for
+  // BOOLEAN, whose values are bits, and for UNKNOWN and OPAQUE.
+  template <TypeKind kKind>
+  bool writeTypedValues(
+      const HybridFlatMapKeyNode<T>& keyNode,
+      const TypePtr& type,
+      vector_size_t numRows,
+      VectorPtr& field) const {
+    if constexpr (
+        kKind == TypeKind::BOOLEAN || kKind == TypeKind::UNKNOWN ||
+        kKind == TypeKind::OPAQUE) {
+      return false;
+    } else {
+      using Value = typename velox::TypeTraits<kKind>::NativeType;
+      const auto* source =
+          readHelper_.stripeValues()->template asUnchecked<FlatVector<Value>>();
+      if (field == nullptr ||
+          field->encoding() != VectorEncoding::Simple::FLAT) {
+        field = BaseVector::create(type, numRows, pool_);
+      }
+      auto* target = field->template asUnchecked<FlatVector<Value>>();
+      auto* rawTarget = target->mutableRawValues();
+      const auto* rawSource = source->rawValues();
+      const auto* sourceNulls = source->rawNulls();
+      auto* rawNulls = prepareFieldNulls(keyNode, numRows, sourceNulls, *field);
+      vector_size_t numEntries{0};
+      readHelper_.forEachEntryOrBlock(
+          keyNode,
+          [&](vector_size_t outputRow, vector_size_t stripeValueIndex) {
+            rawTarget[outputRow] = rawSource[stripeValueIndex];
+            ++numEntries;
+            if (rawNulls != nullptr) {
+              bits::setNull(
+                  rawNulls,
+                  outputRow,
+                  sourceNulls != nullptr &&
+                      bits::isBitNull(sourceNulls, stripeValueIndex));
+            }
+          },
+          [&](vector_size_t outputRow, vector_size_t stripeValueIndex) {
+            std::copy_n(
+                rawSource + stripeValueIndex, 64, rawTarget + outputRow);
+            numEntries += 64;
+            if (rawNulls == nullptr) {
+              return;
+            }
+            if (sourceNulls == nullptr) {
+              bits::fillBits(
+                  rawNulls, outputRow, outputRow + 64, bits::kNotNull);
+            } else {
+              bits::copyBits(
+                  sourceNulls, stripeValueIndex, rawNulls, outputRow, 64);
+            }
+          });
+      if constexpr (std::is_same_v<Value, StringView>) {
+        if (numEntries > 0) {
+          target->acquireSharedStringBuffers(source);
+        }
+      }
+      return true;
+    }
+  }
+
+  // Writes the arrays of 'keyNode' into the ARRAY 'field' of 'type': the offset
+  // and size of each array by index, then the elements with one copy range per
+  // run of arrays whose elements follow each other in the stripe values.
+  void writeArrays(
+      const HybridFlatMapKeyNode<T>& keyNode,
+      const TypePtr& type,
+      vector_size_t numRows,
+      VectorPtr& field) const {
+    const auto& source =
+        *readHelper_.stripeValues()->template asUnchecked<ArrayVector>();
+    if (field == nullptr ||
+        field->encoding() != VectorEncoding::Simple::ARRAY) {
+      field = BaseVector::create(type, numRows, pool_);
+    }
+    auto* target = field->template asUnchecked<ArrayVector>();
+    auto* rawOffsets =
+        target->mutableOffsets(numRows)->template asMutable<vector_size_t>();
+    auto* rawSizes =
+        target->mutableSizes(numRows)->template asMutable<vector_size_t>();
+    const auto* sourceOffsets = source.rawOffsets();
+    const auto* sourceSizes = source.rawSizes();
+    const auto* sourceNulls = source.rawNulls();
+    auto* rawNulls = prepareFieldNulls(keyNode, numRows, sourceNulls, *field);
+    std::vector<BaseVector::CopyRange> elementRanges;
+
+    // The last range, which the next array can extend, is kept out of
+    // elementRanges until it ends.
+    BaseVector::CopyRange run{};
+    vector_size_t numElements{0};
+    const auto writeArray = [&](vector_size_t outputRow,
+                                vector_size_t stripeValueIndex) {
+      // A null array leaves its row null.
+      if (sourceNulls != nullptr &&
+          bits::isBitNull(sourceNulls, stripeValueIndex)) {
+        return;
+      }
+      if (rawNulls != nullptr) {
+        bits::clearNull(rawNulls, outputRow);
+      }
+      const auto size = sourceSizes[stripeValueIndex];
+      rawOffsets[outputRow] = numElements;
+      rawSizes[outputRow] = size;
+      if (size == 0) {
+        return;
+      }
+
+      // The elements of the field follow each other, so a range that ends
+      // where the array's elements start in the stripe values takes them.
+      const auto offset = sourceOffsets[stripeValueIndex];
+      if (run.count > 0 && run.sourceIndex + run.count == offset) {
+        run.count += size;
+      } else {
+        if (run.count > 0) {
+          elementRanges.push_back(run);
+        }
+        run = {
+            .sourceIndex = offset, .targetIndex = numElements, .count = size};
+      }
+      numElements += size;
+    };
+    readHelper_.forEachEntryOrBlock(
+        keyNode,
+        writeArray,
+        [&](vector_size_t outputRow, vector_size_t stripeValueIndex) {
+          for (vector_size_t i = 0; i < 64; ++i) {
+            writeArray(outputRow + i, stripeValueIndex + i);
+          }
+        });
+    if (run.count > 0) {
+      elementRanges.push_back(run);
+    }
+    auto& elements = target->elements();
+    BaseVector::ensureWritable(
+        SelectivityVector::empty(), type->childAt(0), pool_, elements);
+    elements->resize(numElements);
+    if (!elementRanges.empty()) {
+      elements->copyRanges(source.elements().get(), elementRanges);
+    }
+  }
+
+  // The base seekTo() skips through skipNulls() when the scan spec reads only
+  // nulls, which would not move the non-null cursor.
+  bool readsNullsOnly() const final {
+    return false;
+  }
+
+  // The channel of the field that reads each requested key.
+  const folly::F14FastMap<T, column_index_t> keyChannels_;
+  // A MAP spec whose keys filter passes only the requested keys. Group
+  // selection and the value readers take it, which keeps the struct spec free
+  // of keys and values children that could collide with fields of those
+  // names. Declared before readHelper_, whose value readers refer to it.
+  const std::unique_ptr<common::ScanSpec> mapSpec_;
+  // The groups that hold a requested key, their key nodes and the cursor of
+  // the column in the stripe.
+  HybridFlatMapReadHelper<T> readHelper_;
+  // The key node of each field, by channel, or null when the stripe lacks the
+  // field's key. Points into the key nodes of readHelper_, which serve one
+  // stripe, since each stripe gets a new reader.
+  std::vector<const HybridFlatMapKeyNode<T>*> keyNodeByChannel_;
+};
+
+// Returns the reader for the output that 'scanSpec' asks for: a ROW when it
+// reads the map as a struct, otherwise a MAP.
+template <typename T>
+std::unique_ptr<dwio::common::SelectiveColumnReader> createReader(
+    const TypePtr& requestedType,
+    const std::shared_ptr<const dwio::common::TypeWithId>& fileType,
+    NimbleParams& params,
+    common::ScanSpec& scanSpec) {
+  if (scanSpec.isFlatMapAsStruct()) {
+    return std::make_unique<HybridFlatMapAsStructColumnReader<T>>(
+        requestedType, fileType, params, scanSpec);
+  }
+  return std::make_unique<HybridFlatMapColumnReader<T>>(
+      requestedType, fileType, params, scanSpec);
+}
 
 } // namespace
 
@@ -1058,26 +1698,19 @@ createHybridFlatMapColumnReader(
     NimbleParams& params,
     velox::common::ScanSpec& scanSpec) {
   NIMBLE_CHECK(requestedType->isMap());
-  NIMBLE_USER_CHECK(
-      !scanSpec.isFlatMapAsStruct(),
-      "Hybrid FlatMap does not support struct output.");
   auto kind = requestedType->childAt(0)->kind();
   switch (kind) {
     case TypeKind::TINYINT:
-      return std::make_unique<HybridFlatMapColumnReader<int8_t>>(
-          requestedType, fileType, params, scanSpec);
+      return createReader<int8_t>(requestedType, fileType, params, scanSpec);
     case TypeKind::SMALLINT:
-      return std::make_unique<HybridFlatMapColumnReader<int16_t>>(
-          requestedType, fileType, params, scanSpec);
+      return createReader<int16_t>(requestedType, fileType, params, scanSpec);
     case TypeKind::INTEGER:
-      return std::make_unique<HybridFlatMapColumnReader<int32_t>>(
-          requestedType, fileType, params, scanSpec);
+      return createReader<int32_t>(requestedType, fileType, params, scanSpec);
     case TypeKind::BIGINT:
-      return std::make_unique<HybridFlatMapColumnReader<int64_t>>(
-          requestedType, fileType, params, scanSpec);
+      return createReader<int64_t>(requestedType, fileType, params, scanSpec);
     case TypeKind::VARBINARY:
     case TypeKind::VARCHAR:
-      return std::make_unique<HybridFlatMapColumnReader<StringView>>(
+      return createReader<StringView>(
           requestedType, fileType, params, scanSpec);
     default:
       NIMBLE_UNSUPPORTED("Not supported key type: {}", kind);

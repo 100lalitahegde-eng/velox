@@ -21,8 +21,9 @@
 
 namespace facebook::nimble {
 
-/// Creates the reader for a Hybrid FlatMap column. Reads return MAP vectors;
-/// struct output is not supported.
+/// Creates the reader for a Hybrid FlatMap column. Reads return MAP vectors,
+/// or ROW vectors with one field per requested key when the scan spec reads
+/// the map as a struct.
 std::unique_ptr<velox::dwio::common::SelectiveColumnReader>
 createHybridFlatMapColumnReader(
     const velox::TypePtr& requestedType,
