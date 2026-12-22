@@ -108,7 +108,7 @@ class HashIndexWriter : public IndexWriter {
   struct Options {
     std::vector<std::string> columns;
     float loadFactor;
-    std::shared_ptr<const BloomFilterConfig> bloomFilter;
+    std::shared_ptr<const BloomFilterConfig> bloomFilterConfig;
     uint64_t maxPartitionSizeBytes;
   };
 

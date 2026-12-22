@@ -70,12 +70,13 @@ TEST(IndexConfigTest, buildersPreserveDefaults) {
   EXPECT_EQ(
       clusterOptions.keyChunkCompressionType, CompressionType::Uncompressed);
   EXPECT_TRUE(clusterOptions.trieKeyEncodingReadFactors.empty());
+  EXPECT_EQ(clusterOptions.bloomFilterConfig, nullptr);
 
   const auto hash = HashIndexConfigBuilder{}.build();
   const auto& hashOptions = checkedIndexConfig<HashIndexConfig>(*hash);
   EXPECT_TRUE(hashOptions.columns.empty());
   EXPECT_FLOAT_EQ(hashOptions.loadFactor, 0.7f);
-  EXPECT_EQ(hashOptions.bloomFilter, nullptr);
+  EXPECT_EQ(hashOptions.bloomFilterConfig, nullptr);
   EXPECT_EQ(hashOptions.maxPartitionSizeBytes, 0);
   EXPECT_FLOAT_EQ(BlockedBloomFilterConfig{}.bitsPerKey, 10.0f);
 
@@ -100,6 +101,7 @@ TEST(IndexConfigTest, buildersPreserveConfiguredValues) {
               EncodingLayout{EncodingType::Trivial, {}, CompressionType::Zstd})
           .withMaxRowsPerKeyChunk(123)
           .withKeyChunkCompressionType(CompressionType::Lz4)
+          .withBloomFilter(7.0f)
           .build();
   const auto& clusterOptions = checkedIndexConfig<ClusterIndexConfig>(*cluster);
   EXPECT_EQ(clusterOptions.columns, std::vector<std::string>{"key"});
@@ -114,6 +116,12 @@ TEST(IndexConfigTest, buildersPreserveConfiguredValues) {
       clusterOptions.encodingLayout.compressionType(), CompressionType::Zstd);
   EXPECT_EQ(clusterOptions.maxRowsPerKeyChunk, 123);
   EXPECT_EQ(clusterOptions.keyChunkCompressionType, CompressionType::Lz4);
+  ASSERT_NE(clusterOptions.bloomFilterConfig, nullptr);
+  EXPECT_EQ(clusterOptions.bloomFilterConfig->type, BloomFilterType::kBlocked);
+  EXPECT_FLOAT_EQ(clusterOptions.bloomFilterConfig->bitsPerKey, 7.0f);
+
+  // The writer works the key count out itself, file by file.
+  EXPECT_FALSE(clusterOptions.bloomFilterConfig->numKeys.has_value());
 
   const auto trie =
       ClusterIndexConfigBuilder{kTrieClusterIndexName}
@@ -149,12 +157,12 @@ TEST(IndexConfigTest, buildersPreserveConfiguredValues) {
   const auto& hashOptions = checkedIndexConfig<HashIndexConfig>(*hash);
   EXPECT_EQ(hashOptions.columns, std::vector<std::string>{"key"});
   EXPECT_FLOAT_EQ(hashOptions.loadFactor, 0.5f);
-  ASSERT_NE(hashOptions.bloomFilter, nullptr);
-  EXPECT_EQ(hashOptions.bloomFilter->type, BloomFilterType::kBlocked);
-  EXPECT_FLOAT_EQ(hashOptions.bloomFilter->bitsPerKey, 7.0f);
+  ASSERT_NE(hashOptions.bloomFilterConfig, nullptr);
+  EXPECT_EQ(hashOptions.bloomFilterConfig->type, BloomFilterType::kBlocked);
+  EXPECT_FLOAT_EQ(hashOptions.bloomFilterConfig->bitsPerKey, 7.0f);
 
   // The writer fills in the key count once it knows it.
-  EXPECT_FALSE(hashOptions.bloomFilter->numKeys.has_value());
+  EXPECT_FALSE(hashOptions.bloomFilterConfig->numKeys.has_value());
   EXPECT_EQ(hashOptions.maxPartitionSizeBytes, 456);
 
   const auto sorted =

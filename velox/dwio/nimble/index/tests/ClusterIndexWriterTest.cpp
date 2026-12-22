@@ -13,6 +13,8 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+#include <numeric>
+
 #include <fmt/ranges.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -24,13 +26,17 @@
 #include "velox/common/caching/AsyncDataCache.h"
 #include "velox/common/caching/FileHandle.h"
 #include "velox/common/caching/FileIds.h"
+#include "velox/common/file/File.h"
 #include "velox/common/io/IoStatistics.h"
 #include "velox/common/io/Options.h"
 #include "velox/common/memory/MallocAllocator.h"
 #include "velox/common/memory/Memory.h"
+#include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/ChunkHeader.h"
 #include "velox/dwio/nimble/common/tests/GTestUtils.h"
 #include "velox/dwio/nimble/encodings/PrefixEncoding.h"
+#include "velox/dwio/nimble/index/BlockedBloomFilter.h"
+#include "velox/dwio/nimble/index/BloomFilter.h"
 #include "velox/dwio/nimble/index/ClusterIndex.h"
 #include "velox/dwio/nimble/index/ClusterIndexConfig.h"
 #include "velox/dwio/nimble/index/ClusterIndexFactory.h"
@@ -45,7 +51,11 @@
 #include "velox/dwio/nimble/index/TrieKeyFormat.h"
 #include "velox/dwio/nimble/index/tests/ClusterIndexTestUtils.h"
 #include "velox/dwio/nimble/tablet/BlockCache.h"
+#include "velox/dwio/nimble/tablet/ClusterIndexGenerated.h"
 #include "velox/dwio/nimble/tablet/MetadataInput.h"
+#include "velox/dwio/nimble/tablet/TabletReader.h"
+#include "velox/dwio/nimble/writer/Writer.h"
+#include "velox/dwio/nimble/writer/WriterOptions.h"
 #include "velox/serializers/KeyEncoder.h"
 #include "velox/vector/fuzzer/VectorFuzzer.h"
 #include "velox/vector/tests/utils/VectorTestBase.h"
@@ -245,6 +255,101 @@ class ClusterIndexWriterTest : public testing::Test,
          .indexStreamIds = {kKeyStreamId}});
   }
 
+  // Keeps the bytes of every metadata section a writer creates, so that a test
+  // can resolve a section the root references back to its contents. A
+  // section's offset is its position in 'contents'.
+  struct SectionStore {
+    std::vector<std::string> contents;
+
+    CreateMetadataSectionFn createFn() {
+      return [this](std::string_view content) {
+        const uint64_t offset = contents.size();
+        contents.emplace_back(content);
+        return MetadataSection{
+            offset,
+            static_cast<uint32_t>(content.size()),
+            CompressionType::Uncompressed};
+      };
+    }
+
+    const std::string& content(uint64_t offset) const {
+      NIMBLE_CHECK_LT(offset, contents.size());
+      return contents[offset];
+    }
+  };
+
+  static WriteDataFn noopWriteDataFn() {
+    return [](const std::vector<std::string_view>&)
+               -> std::pair<uint64_t, uint32_t> { return {0, 0}; };
+  }
+
+  // Writes each batch as the only stripe of a partition of its own, closes
+  // 'writer', and returns the root of the index it wrote, which lives in
+  // 'store'.
+  const serialization::ClusterIndex* writePartitionsAndClose(
+      IndexWriter& writer,
+      const std::vector<velox::RowVectorPtr>& batches,
+      SectionStore& store) {
+    for (const auto& batch : batches) {
+      writer.write(batch);
+
+      // Stores the keys of the stripe in the Stripe layout, and does nothing in
+      // the Partition layout. The bloom filter must hold the keys either way.
+      Buffer buffer{*pool_};
+      writer.finishStripe(buffer);
+      writer.finishStripeGroup(noopWriteDataFn(), store.createFn());
+    }
+    const auto descriptor = writer.close(noopWriteDataFn(), store.createFn());
+    NIMBLE_CHECK(descriptor.has_value(), "Expected a cluster index descriptor");
+    return flatbuffers::GetRoot<serialization::ClusterIndex>(
+        store.content(descriptor->root.offset()).data());
+  }
+
+  // Returns 'count' consecutive keys starting at 'first'.
+  static std::vector<int32_t> keyRange(int32_t first, int32_t count) {
+    std::vector<int32_t> keys(count);
+    std::iota(keys.begin(), keys.end(), first);
+    return keys;
+  }
+
+  // Encodes the key column of 'batch' with the same function the built-in
+  // cluster index writers use, so a test can check what a writer stored.
+  std::vector<std::string> encodeKeyColumn(const velox::RowVectorPtr& batch) {
+    auto encoder = createNimbleIndexKeyEncoder(
+        {std::string(kCol1)},
+        type_,
+        {SortOrder{.ascending = true}},
+        pool_.get());
+    Buffer buffer{*pool_};
+    std::vector<std::string_view> encoded;
+    encoder->encode(batch, encoded, [&buffer](size_t size) {
+      return buffer.reserve(size);
+    });
+    return {encoded.begin(), encoded.end()};
+  }
+
+  // Creates a writer for the 'indexName' cluster index over kCol1 that stores
+  // its keys in 'keyStreamLayout', with a bloom filter at 10 bits per key. It
+  // enforces key order, which the trie index requires and the sorted test
+  // batches satisfy.
+  std::unique_ptr<IndexWriter> createBloomFilterWriter(
+      std::string_view indexName,
+      KeyStreamLayout keyStreamLayout = KeyStreamLayout::kPartition) {
+    ClusterIndexFactory::Options options{.keyStreamLayout = keyStreamLayout};
+    if (keyStreamLayout == KeyStreamLayout::kStripe) {
+      options.indexStreamIds = {kKeyStreamId};
+    }
+    return createWriter(
+        ClusterIndexConfigBuilder{indexName}
+            .withKeyColumns({std::string(kCol1)})
+            .withEnforceKeyOrder(true)
+            .withBloomFilter(10.0f)
+            .build(),
+        type_,
+        pool_.get(),
+        options);
+  }
+
   velox::RowTypePtr type_;
 };
 
@@ -361,6 +466,17 @@ TEST_F(ClusterIndexWriterTest, createWithInvalidConfig) {
         createWriter(
             config, velox::ROW({{"col0", velox::BIGINT()}}), pool_.get()),
         "Trie key chunks require enforceKeyOrder=true");
+  }
+
+  {
+    SCOPED_TRACE("invalid bloom filter bits per key");
+    auto config = ClusterIndexConfigBuilder{}
+                      .withKeyColumns({"col0"})
+                      .withBloomFilter(0.0f)
+                      .build();
+    NIMBLE_ASSERT_USER_THROW(
+        createWriter(config, type, pool_.get()),
+        "Bloom filter bits per key must be finite and positive");
   }
 }
 
@@ -1367,6 +1483,187 @@ TEST_F(ClusterIndexWriterTest, enforceKeyOrderAllEmptyKeys) {
   // Second batch with all empty keys — should work across batch boundary
   // since lastEncodedKey_ is empty string and duplicates are allowed.
   EXPECT_NO_THROW(writer->write(batch));
+}
+
+TEST_F(ClusterIndexWriterTest, bloomFilterWrittenOnlyWhenConfigured) {
+  const auto batch = makeKeyBatch(keyRange(0, 100));
+  {
+    SCOPED_TRACE("configured");
+    auto writer = createBloomFilterWriter(kClusterIndexName);
+    SectionStore store;
+    const auto* root = writePartitionsAndClose(*writer, {batch}, store);
+    ASSERT_NE(root->bloom_filter(), nullptr);
+
+    // The partition, the bloom filter, and the root.
+    EXPECT_EQ(store.contents.size(), 3);
+  }
+  {
+    SCOPED_TRACE("not configured");
+    auto writer = createWriter(
+        buildIndexConfig({std::string(kCol1)}), type_, pool_.get());
+    SectionStore store;
+    const auto* root = writePartitionsAndClose(*writer, {batch}, store);
+    EXPECT_EQ(root->bloom_filter(), nullptr);
+
+    // The partition and the root.
+    EXPECT_EQ(store.contents.size(), 2);
+  }
+}
+
+TEST_F(ClusterIndexWriterTest, bloomFilterHoldsEveryIndexedKey) {
+  // Two partitions, so the one bloom filter must cover keys written on both
+  // sides of a stripe group boundary.
+  const std::vector<velox::RowVectorPtr> batches{
+      makeKeyBatch(keyRange(0, 1'000)), makeKeyBatch(keyRange(1'000, 1'000))};
+  const auto absentKeys =
+      encodeKeyColumn(makeKeyBatch(keyRange(10'000, 2'000)));
+
+  // The flat and trie writers store the same encoded keys in either layout, so
+  // one check covers them all.
+  for (const auto indexName : {kClusterIndexName, kTrieClusterIndexName}) {
+    for (const auto keyStreamLayout :
+         {KeyStreamLayout::kPartition, KeyStreamLayout::kStripe}) {
+      SCOPED_TRACE(
+          fmt::format(
+              "indexName={}, keyStreamLayout={}", indexName, keyStreamLayout));
+      auto writer = createBloomFilterWriter(indexName, keyStreamLayout);
+      SectionStore store;
+      const auto* root = writePartitionsAndClose(*writer, batches, store);
+      ASSERT_NE(root->bloom_filter(), nullptr);
+      const auto reader = createBloomFilterReader(
+          store.content(root->bloom_filter()->offset()), pool_.get());
+
+      for (const auto& batch : batches) {
+        for (const auto& key : encodeKeyColumn(batch)) {
+          ASSERT_TRUE(reader->maybeContains(key));
+        }
+      }
+
+      // A bloom filter that matched everything would pass the loop above, so
+      // check that keys the writer never saw mostly fail. At 10 bits per key
+      // the rate is about 1%; the bound is loose enough to stay stable.
+      size_t numFalsePositives{0};
+      for (const auto& key : absentKeys) {
+        if (reader->maybeContains(key)) {
+          ++numFalsePositives;
+        }
+      }
+      EXPECT_LT(numFalsePositives, absentKeys.size() / 20);
+    }
+  }
+}
+
+TEST_F(ClusterIndexWriterTest, bloomFilterSizedForDistinctKeys) {
+  // Each key on two consecutive rows, as sorted input with duplicates arrives.
+  // Worked out by hand: 1,024 distinct keys at 10 bits per key are 10,240
+  // bits, exactly 40 blocks of 256 bits, so counting even one key too many
+  // adds a block. Each block is 32 bytes and the trailer is 4.
+  std::vector<int32_t> keys;
+  keys.reserve(2 * 1'024);
+  for (int32_t key = 0; key < 1'024; ++key) {
+    keys.push_back(key);
+    keys.push_back(key);
+  }
+
+  // Splits the two rows of key 511 between two writes to the same partition.
+  // The writer still buffers the keys of the first write during the second one,
+  // and must not count them again.
+  const auto secondWrite = keys.begin() + 1'023;
+  auto writer = createBloomFilterWriter(kClusterIndexName);
+  writer->write(makeKeyBatch({keys.begin(), secondWrite}));
+  SectionStore store;
+  const auto* root = writePartitionsAndClose(
+      *writer, {makeKeyBatch({secondWrite, keys.end()})}, store);
+  ASSERT_NE(root->bloom_filter(), nullptr);
+  EXPECT_EQ(store.content(root->bloom_filter()->offset()).size(), 40 * 32 + 4);
+}
+
+TEST_F(ClusterIndexWriterTest, bloomFilterSizedFromConfiguredKeyCount) {
+  // A caller that knows the key count sets it in the config, and the writer
+  // sizes the bloom filter from that count.
+  auto bloomFilterConfig = std::make_shared<BlockedBloomFilterConfig>(10.0f);
+  bloomFilterConfig->numKeys = 2'048;
+  auto writer = createWriter(
+      ClusterIndexConfigBuilder{}
+          .withKeyColumns({std::string(kCol1)})
+          .withBloomFilter(std::move(bloomFilterConfig))
+          .build(),
+      type_,
+      pool_.get());
+  SectionStore store;
+  const auto* root = writePartitionsAndClose(
+      *writer, {makeKeyBatch(keyRange(0, 1'024))}, store);
+  ASSERT_NE(root->bloom_filter(), nullptr);
+
+  // 2,048 keys at 10 bits per key are 20,480 bits, exactly 80 blocks of 32
+  // bytes, plus the 4-byte trailer. The 1,024 keys written would need 40.
+  EXPECT_EQ(store.content(root->bloom_filter()->offset()).size(), 80 * 32 + 4);
+}
+
+TEST_F(ClusterIndexWriterTest, bloomFilterAbsentForEmptyIndex) {
+  auto writer = createBloomFilterWriter(kClusterIndexName);
+  SectionStore store;
+  EXPECT_FALSE(writer->close(noopWriteDataFn(), store.createFn()).has_value());
+  EXPECT_TRUE(store.contents.empty());
+}
+
+TEST_F(ClusterIndexWriterTest, bloomFilterDoesNotChangeLookups) {
+  // Goes through the real Writer and TabletReader. A bloom filter can only
+  // rule keys out, so a file written with one must answer lookups exactly
+  // like a file written without, while still carrying the bloom filter's bytes.
+  std::vector<int32_t> evenKeys(1'000);
+  for (int32_t i = 0; i < 1'000; ++i) {
+    evenKeys[i] = 2 * i;
+  }
+  const auto batch = makeKeyBatch(evenKeys);
+
+  // Every odd probe is absent but still within the file's key range.
+  const auto probeKeys = encodeKeyColumn(makeKeyBatch(keyRange(0, 200)));
+
+  const auto writeAndLookUp = [&](bool withBloomFilter) {
+    auto builder =
+        ClusterIndexConfigBuilder{}.withKeyColumns({std::string(kCol1)});
+    if (withBloomFilter) {
+      builder.withBloomFilter(10.0f);
+    }
+    WriterOptions options;
+    options.clusterIndexConfig = builder.build();
+    std::string file;
+    Writer writer(
+        type_,
+        std::make_unique<velox::InMemoryWriteFile>(&file),
+        *rootPool_,
+        std::move(options));
+    writer.write(batch);
+    writer.close();
+
+    TabletReader::Options readerOptions;
+    readerOptions.loadClusterIndex = true;
+    readerOptions.ioOptions.emplace(pool_.get())
+        .setMetadataIoStats(std::make_shared<velox::io::IoStatistics>())
+        .setIndexIoStats(std::make_shared<velox::io::IoStatistics>());
+    const auto reader = TabletReader::create(
+        std::make_shared<velox::InMemoryReadFile>(file),
+        pool_.get(),
+        readerOptions);
+    NIMBLE_CHECK_NOT_NULL(reader->clusterIndex());
+    const auto result = reader->clusterIndex()->lookup(
+        *IndexLookup::LookupRequest::pointLookup(probeKeys));
+    std::vector<std::vector<RowRange>> rowRanges;
+    rowRanges.reserve(result.size());
+    for (uint32_t i = 0; i < result.size(); ++i) {
+      rowRanges.emplace_back(result[i].begin(), result[i].end());
+    }
+    return std::make_pair(file.size(), std::move(rowRanges));
+  };
+
+  const auto [sizeWithout, rowRangesWithout] = writeAndLookUp(false);
+  const auto [sizeWith, rowRangesWith] = writeAndLookUp(true);
+  EXPECT_EQ(rowRangesWith, rowRangesWithout);
+
+  // 1,000 keys at 10 bits per key are 10,000 bits, which round up to 40
+  // blocks of 32 bytes, plus the 4-byte trailer.
+  EXPECT_GE(sizeWith, sizeWithout + 40 * 32 + 4);
 }
 
 class ClusterIndexWriterChunkTest

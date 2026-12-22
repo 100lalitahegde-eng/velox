@@ -45,6 +45,17 @@ uint32_t accumulateRowCount(
   return prev + newRows;
 }
 
+flatbuffers::Offset<serialization::MetadataSection> serializeMetadataSection(
+    flatbuffers::FlatBufferBuilder& builder,
+    const MetadataSection& section) {
+  return serialization::CreateMetadataSection(
+      builder,
+      section.offset(),
+      section.size(),
+      static_cast<serialization::CompressionType>(section.compressionType()),
+      section.uncompressedSize().value_or(section.size()));
+}
+
 void validateKeyChunkCompressionType(CompressionType type) {
   NIMBLE_USER_CHECK(
       type == CompressionType::Uncompressed || type == CompressionType::Zstd ||
@@ -72,7 +83,11 @@ ClusterIndexWriterBase::ClusterIndexWriterBase(
       noDuplicateKey_{options.noDuplicateKey},
       keyStreamLayout_{options.keyStreamLayout},
       keyStreamId_{options.keyStreamId},
-      keyChunkBuilder_{std::move(keyChunkBuilder)} {
+      keyChunkBuilder_{std::move(keyChunkBuilder)},
+      bloomFilterBuilder_{
+          options.bloomFilterConfig == nullptr
+              ? nullptr
+              : createBloomFilterBuilder(*options.bloomFilterConfig, pool)} {
   NIMBLE_CHECK_NOT_NULL(pool_, "memory pool must not be null");
   NIMBLE_CHECK_NOT_NULL(keyChunkBuilder_);
   NIMBLE_CHECK_EQ(
@@ -96,7 +111,16 @@ void ClusterIndexWriterBase::write(const velox::VectorPtr& input) {
 
   validateNoNullKeys(input, keyColumnIndices_);
 
+  const auto firstNewKey = keyChunkBuilder_->size();
   keyChunkBuilder_->append(input);
+
+  // Encoding the buffered keys drops them, in encodeKeyChunks() or, in the
+  // Stripe layout, in finishStripe(), so the bloom filter takes them first.
+  if (bloomFilterBuilder_ != nullptr) {
+    for (auto row = firstNewKey; row < keyChunkBuilder_->size(); ++row) {
+      bloomFilterBuilder_->insert(keyChunkBuilder_->keyAt(row));
+    }
+  }
 
   // In the Stripe layout, finishStripe() encodes the keys of each stripe at
   // once, into the buffer of the stripe's streams.
@@ -239,6 +263,7 @@ std::optional<IndexDescriptor> ClusterIndexWriterBase::close(
     keyChunkBuilder_.reset();
     indexPartition_.reset();
     indexRoot_.reset();
+    bloomFilterBuilder_.reset();
   };
 
   if (indexRoot_ == nullptr) {
@@ -270,14 +295,8 @@ std::optional<IndexDescriptor> ClusterIndexWriterBase::close(
   auto partitionsVector =
       builder.CreateVector<flatbuffers::Offset<serialization::MetadataSection>>(
           indexRoot_->indexPartitions.size(), [&builder, this](size_t i) {
-            return serialization::CreateMetadataSection(
-                builder,
-                indexRoot_->indexPartitions[i].offset(),
-                indexRoot_->indexPartitions[i].size(),
-                static_cast<serialization::CompressionType>(
-                    indexRoot_->indexPartitions[i].compressionType()),
-                indexRoot_->indexPartitions[i].uncompressedSize().value_or(
-                    indexRoot_->indexPartitions[i].size()));
+            return serializeMetadataSection(
+                builder, indexRoot_->indexPartitions[i]);
           });
 
   auto partitionKeysVector =
@@ -288,6 +307,14 @@ std::optional<IndexDescriptor> ClusterIndexWriterBase::close(
 
   auto partitionRowCountsVector =
       builder.CreateVector(indexRoot_->partitionRowCounts);
+
+  // The bloom filter goes in a section of its own, which the root only
+  // references, so that opening the index for range scans does not load it.
+  flatbuffers::Offset<serialization::MetadataSection> bloomFilterSection;
+  if (bloomFilterBuilder_ != nullptr) {
+    bloomFilterSection = serializeMetadataSection(
+        builder, createMetadataFn(bloomFilterBuilder_->finish()));
+  }
 
   // A Stripe layout index locates the ClusterIndexGroup of each stripe group
   // in index_groups, and leaves index_partitions unset.
@@ -306,7 +333,8 @@ std::optional<IndexDescriptor> ClusterIndexWriterBase::close(
                            : serialization::KeyStreamLayout_Partition),
           keyStreamId_.value_or(0),
           stripeLayout ? partitionsVector : noSections,
-          noDuplicateKey_));
+          noDuplicateKey_,
+          bloomFilterSection));
 
   return IndexDescriptor{
       .family = IndexFamily::Cluster,

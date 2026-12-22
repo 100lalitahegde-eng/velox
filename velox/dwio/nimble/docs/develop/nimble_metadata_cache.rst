@@ -567,7 +567,9 @@ Write Order Example
     [StripeGroup 1] [ChunkStats 1] [ClusterIndex 1] [StrideIndex 1]
 
     [ChunkStats root]         ← pointers to ChunkStats 0, 1
-    [ClusterIndex root]       ← pointers to ClusterIndex 0, 1
+    [ClusterIndex bloom filter]
+                              ← optional, over every key
+    [ClusterIndex root]       ← pointers to ClusterIndex 0, 1 and bloom filter
     [StrideIndex root]        ← pointers to StrideIndex 0, 1
     [Stripes blob]            ← row counts, offsets for all 121 stripes
     [Footer]                  ← pointers to everything above

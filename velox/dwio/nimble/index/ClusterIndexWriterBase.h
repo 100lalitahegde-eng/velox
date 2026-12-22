@@ -25,6 +25,7 @@
 #include "velox/common/memory/Memory.h"
 #include "velox/dwio/nimble/common/Buffer.h"
 #include "velox/dwio/nimble/common/Types.h"
+#include "velox/dwio/nimble/index/BloomFilter.h"
 #include "velox/dwio/nimble/index/IndexTypes.h"
 #include "velox/dwio/nimble/index/IndexWriter.h"
 #include "velox/dwio/nimble/index/SortOrder.h"
@@ -104,6 +105,8 @@ class ClusterIndexWriterBase : public IndexWriter {
     KeyStreamLayout keyStreamLayout{KeyStreamLayout::kPartition};
     /// Stripe layout only.
     std::optional<uint32_t> keyStreamId{};
+    /// Configures the bloom filter over the file's keys, or null to write none.
+    std::shared_ptr<const BloomFilterConfig> bloomFilterConfig{};
   };
 
   // Returns the key stream of a cluster index created with 'keyStreamLayout'
@@ -239,6 +242,9 @@ class ClusterIndexWriterBase : public IndexWriter {
   std::unique_ptr<IndexPartition> indexPartition_;
   // Root-level index accumulator.
   std::unique_ptr<IndexRoot> indexRoot_;
+  // Receives every key the index stores, so that close() can write a bloom
+  // filter over the whole file. Null when no bloom filter is configured.
+  std::unique_ptr<BloomFilterBuilder> bloomFilterBuilder_;
 };
 
 } // namespace facebook::nimble::index
