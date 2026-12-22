@@ -7966,9 +7966,9 @@ TEST_P(TabletTest, configureOptionsClusterIndexName) {
   velox::dwio::common::ReaderOptions readerOptions(pool_.get(), nullptr);
   readerOptions.setDataIoStats(dataIoStats_);
   readerOptions.setMetadataIoStats(metadataIoStats_);
-  EXPECT_EQ(
-      nimble::TabletReader::configureOptions(readerOptions).clusterIndexName,
-      nimble::index::kClusterIndexName);
+  EXPECT_TRUE(
+      nimble::TabletReader::configureOptions(readerOptions)
+          .clusterIndexName.empty());
 
   readerOptions.setClusterIndexName("custom.index");
   EXPECT_EQ(
