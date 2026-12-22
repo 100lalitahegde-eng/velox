@@ -72,6 +72,17 @@ target_link_libraries(
   GTest::gtest_main
 )
 
+add_executable(velox_gather_copy_benchmark GatherCopyBenchmark.cpp)
+
+target_link_libraries(
+  velox_gather_copy_benchmark
+  velox_exec
+  velox_vector_fuzzer
+  velox_vector_test_lib
+  Folly::follybenchmark
+  GTest::gtest
+)
+
 add_executable(velox_hash_rows_benchmark HashRowsBenchmark.cpp)
 
 target_link_libraries(velox_hash_rows_benchmark Folly::folly Folly::follybenchmark)
