@@ -329,6 +329,12 @@ If the arguments have an uneven length, missing values are filled with <code cla
 </dd></dl>
 
 <dl class="spark function">
+<dt class="sig sig-object spark" id="cardinality">
+<span class="sig-name descname"><span class="pre">cardinality</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">array(E)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">legacySizeOfNull)</span> <span class="pre">-&gt;</span> <span class="pre">integer</span> <span class="pre">(ANSI</span> <span class="pre">compliant</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#cardinality" title="Link to this definition">¶</a></dt>
+<dd><p>This is an alias for <a class="reference internal" href="#size" title="size"><code class="xref spark spark-func docutils literal notranslate"><span class="pre">size()</span></code></a>.</p>
+</dd></dl>
+
+<dl class="spark function">
 <dt class="sig sig-object spark" id="concat">
 <span class="sig-name descname"><span class="pre">concat</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">array1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">array2</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">...</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">arrayN</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">array</span></span></span><a class="headerlink" href="#concat" title="Link to this definition">¶</a></dt>
 <dd><p>Concatenates the arrays <code class="docutils literal notranslate"><span class="pre">array1</span></code>, <code class="docutils literal notranslate"><span class="pre">array2</span></code>, …, <code class="docutils literal notranslate"><span class="pre">arrayN</span></code>. All parameters have the same type.
@@ -431,6 +437,12 @@ corresponds to <a class="reference internal" href="#get" title="get"><code class
 <dd><p>Returns true if value matches at least one of the elements of the array.
 Supports BOOLEAN, REAL, DOUBLE, BIGINT, VARCHAR, TIMESTAMP, TIMESTAMP_UTC, DATE,
 DECIMAL input types. The array must be constant.</p>
+</dd></dl>
+
+<dl class="spark function">
+<dt class="sig sig-object spark" id="reduce">
+<span class="sig-name descname"><span class="pre">reduce</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">array(E)</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">start</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">merge</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">finish)</span> <span class="pre">-&gt;</span> <span class="pre">array(E</span></span></em><span class="sig-paren">)</span><a class="headerlink" href="#reduce" title="Link to this definition">¶</a></dt>
+<dd><p>This is an alias for <a class="reference internal" href="#aggregate" title="aggregate"><code class="xref spark spark-func docutils literal notranslate"><span class="pre">aggregate()</span></code></a>.</p>
 </dd></dl>
 
 <dl class="spark function">
@@ -580,12 +592,14 @@ longer array, before applying <code class="docutils literal notranslate"><span c
 <li><a class="reference internal" href="#array_sort"><code class="docutils literal notranslate"><span class="pre">array_sort()</span></code></a></li>
 <li><a class="reference internal" href="#array_union"><code class="docutils literal notranslate"><span class="pre">array_union()</span></code></a></li>
 <li><a class="reference internal" href="#arrays_zip"><code class="docutils literal notranslate"><span class="pre">arrays_zip()</span></code></a></li>
+<li><a class="reference internal" href="#cardinality"><code class="docutils literal notranslate"><span class="pre">cardinality()</span></code></a></li>
 <li><a class="reference internal" href="#concat"><code class="docutils literal notranslate"><span class="pre">concat()</span></code></a></li>
 <li><a class="reference internal" href="#filter"><code class="docutils literal notranslate"><span class="pre">filter()</span></code></a></li>
 <li><a class="reference internal" href="#flatten"><code class="docutils literal notranslate"><span class="pre">flatten()</span></code></a></li>
 <li><a class="reference internal" href="#get"><code class="docutils literal notranslate"><span class="pre">get()</span></code></a></li>
 <li><a class="reference internal" href="#get_array_item"><code class="docutils literal notranslate"><span class="pre">get_array_item()</span></code></a></li>
 <li><a class="reference internal" href="#in"><code class="docutils literal notranslate"><span class="pre">in()</span></code></a></li>
+<li><a class="reference internal" href="#reduce"><code class="docutils literal notranslate"><span class="pre">reduce()</span></code></a></li>
 <li><a class="reference internal" href="#sequence"><code class="docutils literal notranslate"><span class="pre">sequence()</span></code></a></li>
 <li><a class="reference internal" href="#shuffle"><code class="docutils literal notranslate"><span class="pre">shuffle()</span></code></a></li>
 <li><a class="reference internal" href="#size"><code class="docutils literal notranslate"><span class="pre">size()</span></code></a></li>
