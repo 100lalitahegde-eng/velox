@@ -225,6 +225,7 @@ const std::vector<config::ConfigProperty>& QueryConfig::registeredProperties() {
     VELOX_REGISTER_QUERY_CONFIG(kPrefixSortNormalizedKeyMaxBytes);
     VELOX_REGISTER_QUERY_CONFIG(kPrefixSortMinRows);
     VELOX_REGISTER_QUERY_CONFIG(kPrefixSortMaxStringPrefixLength);
+    VELOX_REGISTER_QUERY_CONFIG(kPrefixSortPackedPrefixEnabled);
 
     // Query trace.
     VELOX_REGISTER_QUERY_CONFIG(kQueryTraceEnabled);

@@ -119,18 +119,20 @@ NormalizedKeyLayout makeLayout(
       compareFlags,
       config.maxNormalizedKeyBytes,
       config.maxStringPrefixLength,
-      maxStringLengths);
+      maxStringLengths,
+      config.packedPrefixEnabled);
 }
 
 // Compares the keys of two rows that the normalized keys of 'layout' do not
-// decide, starting at its 'firstTieBreakKey'.
+// decide, starting at 'firstKey'.
 FOLLY_ALWAYS_INLINE int compareTieBreakKeys(
     const RowContainer& data,
     const NormalizedKeyLayout& layout,
+    uint32_t firstKey,
     const char* leftRow,
     const char* rightRow) {
   int result = 0;
-  for (auto i = layout.firstTieBreakKey; i < layout.numKeys; ++i) {
+  for (auto i = firstKey; i < layout.numKeys; ++i) {
     result = data.compare(leftRow, rightRow, i, layout.compareFlags[i]);
     if (result != 0) {
       return result;
@@ -300,13 +302,35 @@ void RowSorter::sortNormalizedKeys(
             return compare(left, right);
           });
     };
-    if (mayTie) {
+    if (layout.hasCompleteKeysFooter) {
+      sortEntries([&](char* left, char* right) {
+        // Every key encoding is self-delimiting, so entries that differ in
+        // payload bytes are already ordered before the trailing footer byte,
+        // and tied payloads have identical complete-keys counts. Thus the
+        // footer byte never changes the order of unmasked compareKeys().
+        if (const auto result = buffer.compareKeys<kEntrySize>(left, right)) {
+          return result;
+        }
+        const auto completeKeys = layout.completeKeysAt(left);
+        VELOX_DCHECK_LE(completeKeys, layout.numNormalizedKeys);
+        return compareTieBreakKeys(
+            *rowContainer_,
+            layout,
+            completeKeys,
+            buffer.rowAt(left),
+            buffer.rowAt(right));
+      });
+    } else if (mayTie) {
       sortEntries([&](char* left, char* right) {
         if (const auto result = buffer.compareKeys<kEntrySize>(left, right)) {
           return result;
         }
         return compareTieBreakKeys(
-            *rowContainer_, layout, buffer.rowAt(left), buffer.rowAt(right));
+            *rowContainer_,
+            layout,
+            layout.firstTieBreakKey,
+            buffer.rowAt(left),
+            buffer.rowAt(right));
       });
     } else {
       sortEntries([&](char* left, char* right) {
