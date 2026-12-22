@@ -14,6 +14,7 @@
  * limitations under the License.
  */
 #include "velox/common/base/tests/GTestUtils.h"
+#include "velox/functions/sparksql/SparkErrorCodes.h"
 #include "velox/functions/sparksql/SparkQueryConfig.h"
 #include "velox/functions/sparksql/tests/SparkFunctionBaseTest.h"
 #include "velox/type/Type.h"
@@ -455,18 +456,25 @@ TEST_F(StringTest, elt) {
   // Out-of-range index throws with ANSI mode enabled.
   queryCtx_->testingOverrideConfigUnsafe(
       {{SparkQueryConfig::qualify(SparkQueryConfig::kAnsiEnabled), "true"}});
-  VELOX_ASSERT_THROW(
-      elt(0, "a", "b", "c"), "Index is out of bounds: 0. Number of inputs: 3");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      elt(0, "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
+      "Index is out of bounds: 0. Number of inputs: 3");
+  VELOX_ASSERT_USER_THROW_CODE(
       elt(-1, "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
       "Index is out of bounds: -1. Number of inputs: 3");
-  VELOX_ASSERT_THROW(
-      elt(4, "a", "b", "c"), "Index is out of bounds: 4. Number of inputs: 3");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
+      elt(4, "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
+      "Index is out of bounds: 4. Number of inputs: 3");
+  VELOX_ASSERT_USER_THROW_CODE(
       elt(std::numeric_limits<int32_t>::min(), "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
       "Index is out of bounds: -2147483648. Number of inputs: 3");
-  VELOX_ASSERT_THROW(
+  VELOX_ASSERT_USER_THROW_CODE(
       elt(std::numeric_limits<int32_t>::max(), "a", "b", "c"),
+      spark_error_code::kInvalidArrayIndex,
       "Index is out of bounds: 2147483647. Number of inputs: 3");
   EXPECT_EQ(elt(2, "hello", "world", "!"), "world");
   EXPECT_EQ(elt(std::nullopt, "a", "b", "c"), std::nullopt);

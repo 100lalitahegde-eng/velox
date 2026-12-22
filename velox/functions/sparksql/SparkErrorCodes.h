@@ -57,11 +57,18 @@ inline constexpr std::string_view kIllegalDayOfWeek =
 /// uses it when no try_* function can be suggested, e.g. negating an interval.
 inline constexpr std::string_view kIntervalArithmeticOverflowWithoutSuggestion =
     "SPARK:INTERVAL_ARITHMETIC_OVERFLOW.WITHOUT_SUGGESTION";
+/// Spark raises INVALID_ARRAY_INDEX from
+/// QueryExecutionErrors.invalidArrayIndexError, e.g. for elt with an index out
+/// of range in ANSI mode. element_at raises INVALID_ARRAY_INDEX_IN_ELEMENT_AT
+/// instead.
+inline constexpr std::string_view kInvalidArrayIndex =
+    "SPARK:INVALID_ARRAY_INDEX";
 inline constexpr std::string_view kInvalidFractionOfSecond =
     "SPARK:INVALID_FRACTION_OF_SECOND";
 inline constexpr std::string_view kInvalidIndexOfZero =
     "SPARK:INVALID_INDEX_OF_ZERO";
 inline constexpr std::string_view kInvalidTimezone = "SPARK:INVALID_TIMEZONE";
+inline constexpr std::string_view kNullMapKey = "SPARK:NULL_MAP_KEY";
 inline constexpr std::string_view kRemainderByZero = "SPARK:REMAINDER_BY_ZERO";
 
 } // namespace facebook::velox::functions::sparksql::spark_error_code
