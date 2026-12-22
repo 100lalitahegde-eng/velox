@@ -15,6 +15,7 @@
  */
 #pragma once
 
+#include <folly/small_vector.h>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -95,6 +96,65 @@ void writeValue(
     vector_size_t sourceRow,
     vector_size_t row,
     BaseVector& output);
+
+/// Copies 'count' values to rows 'offset' to 'offset + count - 1' of
+/// 'target': 'valueAt(i)', a ValueRef, to row 'offset + i'. Writes each value
+/// of a primitive type with writeValue(), which costs less than a
+/// BaseVector::copyRanges(). Copies each run of consecutive rows of one vector
+/// of another type with one copyRanges(), which costs about as much as a copy
+/// of a single row. Values with more than 16 runs allocate the runs.
+template <typename ValueAt>
+void copyValues(
+    vector_size_t count,
+    ValueAt valueAt,
+    vector_size_t offset,
+    BaseVector& target) {
+  if (target.type()->isPrimitiveType()) {
+    for (vector_size_t i = 0; i < count; ++i) {
+      const ValueRef& value = valueAt(i);
+      if (value.isNull()) {
+        target.setNull(offset + i, true);
+        continue;
+      }
+      writeValue(*value.vector, value.index, offset + i, target);
+    }
+    return;
+  }
+
+  folly::small_vector<BaseVector::CopyRange, 16> ranges;
+  const BaseVector* source{nullptr};
+  const auto flush = [&] {
+    if (!ranges.empty()) {
+      target.copyRanges(source, folly::Range(ranges.data(), ranges.size()));
+      ranges.clear();
+    }
+  };
+  for (vector_size_t i = 0; i < count; ++i) {
+    const ValueRef& value = valueAt(i);
+    const auto row = offset + i;
+    if (value.isNull()) {
+      target.setNull(row, true);
+      continue;
+    }
+    if (value.vector != source) {
+      flush();
+      source = value.vector;
+    }
+    if (!ranges.empty()) {
+      auto& range = ranges.back();
+      if (range.sourceIndex + range.count == value.index &&
+          range.targetIndex + range.count == row) {
+        ++range.count;
+        continue;
+      }
+    }
+    auto& range = ranges.emplace_back();
+    range.sourceIndex = value.index;
+    range.targetIndex = row;
+    range.count = 1;
+  }
+  flush();
+}
 
 /// Writes 'elements' to row 'row' of 'output', a flat array vector, after the
 /// elements of its other rows.

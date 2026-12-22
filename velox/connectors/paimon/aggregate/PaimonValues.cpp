@@ -235,9 +235,11 @@ void writeArray(
   const auto offset = outputElements->size();
   const auto size = static_cast<vector_size_t>(elements.size());
   outputElements->resize(offset + size);
-  for (vector_size_t i = 0; i < size; ++i) {
-    copyValue(elements[i], offset + i, *outputElements);
-  }
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return elements[i]; },
+      offset,
+      *outputElements);
   array->setOffsetAndSize(row, offset, size);
   array->setNull(row, false);
 }
@@ -253,10 +255,16 @@ void writeMap(
   const auto size = static_cast<vector_size_t>(entries.size());
   keys->resize(offset + size);
   values->resize(offset + size);
-  for (vector_size_t i = 0; i < size; ++i) {
-    copyValue(entries[i].key, offset + i, *keys);
-    copyValue(entries[i].value, offset + i, *values);
-  }
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return entries[i].key; },
+      offset,
+      *keys);
+  copyValues(
+      size,
+      [&](vector_size_t i) -> const ValueRef& { return entries[i].value; },
+      offset,
+      *values);
   map->setOffsetAndSize(row, offset, size);
   map->setNull(row, false);
 }
