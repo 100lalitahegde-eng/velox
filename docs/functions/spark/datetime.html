@@ -91,12 +91,6 @@ Supported types for <code class="docutils literal notranslate"><span class="pre"
 </dd></dl>
 
 <dl class="spark function">
-<dt class="sig sig-object spark" id="date_diff">
-<span class="sig-name descname"><span class="pre">date_diff</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">endDate</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">startDate</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">integer</span></span></span><a class="headerlink" href="#date_diff" title="Link to this definition">¶</a></dt>
-<dd><p>This is an alias for <a class="reference internal" href="#datediff" title="datediff"><code class="xref spark spark-func docutils literal notranslate"><span class="pre">datediff()</span></code></a>.</p>
-</dd></dl>
-
-<dl class="spark function">
 <dt class="sig sig-object spark" id="date_format">
 <span class="sig-name descname"><span class="pre">date_format</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">timestamp</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dateFormat</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">string</span></span></span><a class="headerlink" href="#date_format" title="Link to this definition">¶</a></dt>
 <dd><p>Converts <code class="docutils literal notranslate"><span class="pre">timestamp</span></code> to a string in the format specified by <code class="docutils literal notranslate"><span class="pre">dateFormat</span></code>.
@@ -173,12 +167,6 @@ wrapped-around value instead.</p>
 <span class="n">SELECT</span> <span class="n">date_trunc</span><span class="p">(</span><span class="s1">'Y'</span><span class="p">,</span> <span class="s1">'2015-03-05T09:32:05.123456'</span><span class="p">);</span> <span class="o">--</span> <span class="n">NULL</span>
 </pre></div>
 </div>
-</dd></dl>
-
-<dl class="spark function">
-<dt class="sig sig-object spark" id="dateadd">
-<span class="sig-name descname"><span class="pre">dateadd</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">start_date</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">num_days</span></span></em><span class="sig-paren">)</span> <span class="sig-return"><span class="sig-return-icon">&#x2192;</span> <span class="sig-return-typehint"><span class="pre">date</span></span></span><a class="headerlink" href="#dateadd" title="Link to this definition">¶</a></dt>
-<dd><p>This is an alias for <a class="reference internal" href="#date_add" title="date_add"><code class="xref spark spark-func docutils literal notranslate"><span class="pre">date_add()</span></code></a>.</p>
 </dd></dl>
 
 <dl class="spark function">
@@ -919,12 +907,10 @@ returned for invalid format; otherwise, exception is thrown.</p>
 <li><a class="reference internal" href="#add_months"><code class="docutils literal notranslate"><span class="pre">add_months()</span></code></a></li>
 <li><a class="reference internal" href="#convert_timezone"><code class="docutils literal notranslate"><span class="pre">convert_timezone()</span></code></a></li>
 <li><a class="reference internal" href="#date_add"><code class="docutils literal notranslate"><span class="pre">date_add()</span></code></a></li>
-<li><a class="reference internal" href="#date_diff"><code class="docutils literal notranslate"><span class="pre">date_diff()</span></code></a></li>
 <li><a class="reference internal" href="#date_format"><code class="docutils literal notranslate"><span class="pre">date_format()</span></code></a></li>
 <li><a class="reference internal" href="#date_from_unix_date"><code class="docutils literal notranslate"><span class="pre">date_from_unix_date()</span></code></a></li>
 <li><a class="reference internal" href="#date_sub"><code class="docutils literal notranslate"><span class="pre">date_sub()</span></code></a></li>
 <li><a class="reference internal" href="#date_trunc"><code class="docutils literal notranslate"><span class="pre">date_trunc()</span></code></a></li>
-<li><a class="reference internal" href="#dateadd"><code class="docutils literal notranslate"><span class="pre">dateadd()</span></code></a></li>
 <li><a class="reference internal" href="#datediff"><code class="docutils literal notranslate"><span class="pre">datediff()</span></code></a></li>
 <li><a class="reference internal" href="#dayname"><code class="docutils literal notranslate"><span class="pre">dayname()</span></code></a></li>
 <li><a class="reference internal" href="#day"><code class="docutils literal notranslate"><span class="pre">day()</span></code></a></li>

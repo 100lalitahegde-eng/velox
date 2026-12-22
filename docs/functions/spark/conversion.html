@@ -667,8 +667,11 @@ Supported types are tinyint, smallint, integer and bigint.</p>
 <p><em>(ANSI compliant)</em></p>
 <p>Casting from floating-point input to timestamp type is allowed.
 The input value is treated as the number of seconds since the epoch
-(<code class="docutils literal notranslate"><span class="pre">1970-01-01</span> <span class="pre">00:00:00</span> <span class="pre">UTC</span></code>) and converted to microseconds by truncating
-the fractional part.</p>
+(<code class="docutils literal notranslate"><span class="pre">1970-01-01</span> <span class="pre">00:00:00</span> <span class="pre">UTC</span></code>). It is converted to microseconds by
+multiplying it by 1,000,000 in double precision and truncating the
+fractional part of the product. A product of exactly 2^63 is not
+treated as an overflow and gives the maximum timestamp, even when ANSI
+mode is enabled.</p>
 <p>When ANSI mode is disabled:</p>
 <ul class="simple">
 <li><p>overflow is allowed and the result is saturated to the minimum or maximum
@@ -685,6 +688,8 @@ error</p></li>
 <div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="mf">0.0</span> <span class="k">as</span> <span class="n">timestamp</span><span class="p">);</span> <span class="o">--</span> <span class="mi">1970</span><span class="o">-</span><span class="mi">01</span><span class="o">-</span><span class="mi">01</span> <span class="mi">00</span><span class="p">:</span><span class="mi">00</span><span class="p">:</span><span class="mi">00</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="mf">1727181032.0</span> <span class="k">as</span> <span class="n">timestamp</span><span class="p">);</span> <span class="o">--</span> <span class="mi">2024</span><span class="o">-</span><span class="mi">09</span><span class="o">-</span><span class="mi">24</span> <span class="mi">12</span><span class="p">:</span><span class="mi">30</span><span class="p">:</span><span class="mi">32</span>
 <span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="o">-</span><span class="mf">1727181032.0</span> <span class="k">as</span> <span class="n">timestamp</span><span class="p">);</span> <span class="o">--</span> <span class="mi">1915</span><span class="o">-</span><span class="mi">04</span><span class="o">-</span><span class="mi">09</span> <span class="mi">11</span><span class="p">:</span><span class="mi">29</span><span class="p">:</span><span class="mi">28</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="mf">2.675</span> <span class="k">as</span> <span class="n">double</span><span class="p">)</span> <span class="k">as</span> <span class="n">timestamp</span><span class="p">);</span> <span class="o">--</span> <span class="mi">1970</span><span class="o">-</span><span class="mi">01</span><span class="o">-</span><span class="mi">01</span> <span class="mi">00</span><span class="p">:</span><span class="mi">00</span><span class="p">:</span><span class="mf">02.675</span>
+<span class="n">SELECT</span> <span class="n">cast</span><span class="p">(</span><span class="n">cast</span><span class="p">(</span><span class="mf">9223372036854.775390625</span> <span class="k">as</span> <span class="n">double</span><span class="p">)</span> <span class="k">as</span> <span class="n">timestamp</span><span class="p">);</span> <span class="o">--</span> <span class="mi">294247</span><span class="o">-</span><span class="mi">01</span><span class="o">-</span><span class="mi">10</span> <span class="mi">04</span><span class="p">:</span><span class="mi">00</span><span class="p">:</span><span class="mf">54.775807</span>
 </pre></div>
 </div>
 <p>Overflow examples</p>
