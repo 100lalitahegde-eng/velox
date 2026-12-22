@@ -127,9 +127,9 @@ jobs:
       cudf_SOURCE: BUNDLED
       CUDA_VERSION: '12.9'
       USE_CLANG: "${{ inputs.use-clang && 'true' || 'false' }}"
-      # Empty when full mode (or when the plan emitted no targets);
-      # space-separated cmake target names when running selective.
-      BUILD_TARGETS: ${{ inputs.cmake-targets }}
+      # DEBUG(flaky velox_paimon_data_sink_test): Remove before landing.
+      # Builds only the flaky test, instead of ${{ inputs.cmake-targets }}.
+      BUILD_TARGETS: velox_paimon_data_sink_test
     outputs:
       cudf-changes: ${{ steps.changes.outputs.cudf }}
       wave-nimble-changes: ${{ steps.wave-nimble-changes.outputs.wave-nimble }}
@@ -271,29 +271,48 @@ jobs:
         run: |
           source /setup-classpath.sh
           ulimit -n 65536
-          # Selective mode: BUILD_TARGETS is the list of cmake targets we
-          # actually built. ctest by default runs every registered test in
-          # the build dir, including 500+ whose binaries don't exist in
-          # selective — they'd all report "Unable to find executable" and
-          # fail the step. Restrict ctest to the targets we built (anchored
-          # exact-name regex) and drop --no-tests=error so a build whose
-          # targets are libraries-only (no test executables) doesn't fail
-          # the job. Full mode keeps the original behavior unchanged.
-          CTEST_FILTER=()
-          if [[ -n "$BUILD_TARGETS" ]]; then
-            regex_targets="$(
-              printf '%s\n' $BUILD_TARGETS |
-                sed -e 's/[][(){}.^$*+?|\\]/\\&/g' |
-                paste -sd '|' -
-            )"
-            CTEST_FILTER=(-R "^(${regex_targets})$")
-          else
-            CTEST_FILTER=(--no-tests=error)
-          fi
-          ctest -j 24 --timeout 900 --label-exclude cuda_driver \
-            "${CTEST_FILTER[@]}" \
-            --output-on-failure \
+          # DEBUG(flaky velox_paimon_data_sink_test): Remove before landing.
+          # Runs only the flaky test: 50 times in a row under ctest, then 16
+          # copies at once, as the full run does next to other tests.
+          set +e
+          ctest -V --timeout 900 -R '^velox_paimon_data_sink_test$' \
+            --repeat until-fail:50 \
             --output-junit test-results.xml 2>&1 | tee /tmp/ctest-output.log
+          status=${PIPESTATUS[0]}
+          binary="$PWD/velox/connectors/paimon/tests/velox_paimon_data_sink_test"
+          pids=()
+          for i in $(seq 1 16); do
+            (
+              cd "$GITHUB_WORKSPACE/velox/connectors/paimon/tests" &&
+                "$binary" --gtest_repeat=20 > "/tmp/stress-$i.log" 2>&1
+            ) &
+            pids+=($!)
+          done
+          for i in "${!pids[@]}"; do
+            if ! wait "${pids[$i]}"; then
+              echo "::error::Concurrent run $((i + 1)) of the test failed."
+              cat "/tmp/stress-$((i + 1)).log"
+              status=1
+            fi
+          done
+          # Puts the failures on the summary page of the run, and the first one
+          # in an annotation, so they need no search through the step log.
+          if [[ "$status" != 0 ]]; then
+            pattern=': Failure|\[  FAILED  \]|\*\*\*|failed=true|Exception|Segmentation|Aborted|Timeout|terminate called'
+            failures="$(
+              grep -h -E -B10 -A25 "$pattern" /tmp/ctest-output.log /tmp/stress-*.log |
+                head -n 400
+            )"
+            {
+              echo '## velox_paimon_data_sink_test failures'
+              echo '```'
+              echo "$failures"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+            first="$(grep -h -m1 -E -A6 "$pattern" /tmp/ctest-output.log /tmp/stress-*.log | head -n 7)"
+            echo "::error title=velox_paimon_data_sink_test failed::${first//$'\n'/%0A}"
+          fi
+          exit "$status"
 
       - name: Retry Flaky Tests
         id: retry-tests

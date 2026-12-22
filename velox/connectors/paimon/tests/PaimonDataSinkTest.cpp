@@ -17,6 +17,7 @@
 #include "velox/connectors/paimon/PaimonDataSink.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <ctime>
 #include <filesystem>
 #include <fstream>
@@ -26,6 +27,7 @@
 #include <fmt/format.h>
 #include <folly/String.h>
 #include <folly/Synchronized.h>
+#include <folly/init/Init.h>
 #include <folly/json.h>
 #include <gmock/gmock.h>
 #include <gtest/gtest.h>
@@ -252,9 +254,39 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
                              .planNodeId("planNodeId.PaimonDataSinkTest")
                              .build();
     tableDirectory_ = common::testutil::TempDirectoryPath::create();
+    // DEBUG(flaky velox_paimon_data_sink_test): Remove before landing.
+    debugStartMs_ = localTimeNowMs();
+    const char* tz = std::getenv("TZ");
+    fmt::print(
+        stderr,
+        "[debug] start {} at local ms {} TZ={} tablePath={}\n",
+        testing::UnitTest::GetInstance()->current_test_info()->name(),
+        debugStartMs_,
+        tz == nullptr ? "<unset>" : tz,
+        tablePath());
   }
 
   void TearDown() override {
+    // DEBUG(flaky velox_paimon_data_sink_test): Remove before landing.
+    const auto* testInfo =
+        testing::UnitTest::GetInstance()->current_test_info();
+    fmt::print(
+        stderr,
+        "[debug] end {} after {} ms, failed={}\n",
+        testInfo->name(),
+        localTimeNowMs() - debugStartMs_,
+        HasFailure());
+    if (HasFailure() && std::filesystem::exists(tablePath())) {
+      for (const auto& entry :
+           std::filesystem::recursive_directory_iterator(tablePath())) {
+        fmt::print(
+            stderr,
+            "[debug]   {} {}\n",
+            entry.path().string(),
+            entry.is_regular_file() ? std::filesystem::file_size(entry.path())
+                                    : 0);
+      }
+    }
     connectorQueryCtx_.reset();
     connectorPool_.reset();
     operatorPool_.reset();
@@ -406,7 +438,17 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
         }
       }
     }
-    EXPECT_EQ(written.paths.size(), numFiles);
+    // DEBUG(flaky velox_paimon_data_sink_test): Remove the message before
+    // landing.
+    EXPECT_EQ(written.paths.size(), numFiles) << [&] {
+      std::string names;
+      for (const auto& message : written.messages) {
+        for (const auto& file : message.dataIncrement.newFiles) {
+          names += " " + file.fileName;
+        }
+      }
+      return "[debug] committed files:" + names;
+    }();
     return written;
   }
 
@@ -490,8 +532,12 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
     EXPECT_EQ(file.level, 0);
     EXPECT_THAT(file.extraFiles, testing::IsEmpty());
     // The creation time is the local date-time when the sink closed.
-    EXPECT_GE(file.creationTimeMs, creationTimeMs);
-    EXPECT_LE(file.creationTimeMs, localTimeNowMs());
+    // DEBUG(flaky velox_paimon_data_sink_test): Remove the messages before
+    // landing.
+    const auto nowMs = localTimeNowMs();
+    EXPECT_GE(file.creationTimeMs, creationTimeMs) << "[debug] now " << nowMs;
+    EXPECT_LE(file.creationTimeMs, nowMs)
+        << "[debug] lower bound " << creationTimeMs;
     EXPECT_EQ(file.deleteRowCount, 0);
     EXPECT_EQ(file.embeddedIndex, std::nullopt);
     EXPECT_EQ(file.fileSource, PaimonDataFile::Source::kAppend);
@@ -553,6 +599,8 @@ class PaimonDataSinkTest : public exec::test::HiveConnectorTestBase {
   std::shared_ptr<memory::MemoryPool> connectorPool_;
   std::unique_ptr<ConnectorQueryCtx> connectorQueryCtx_;
   std::shared_ptr<common::testutil::TempDirectoryPath> tableDirectory_;
+  // DEBUG(flaky velox_paimon_data_sink_test): Remove before landing.
+  int64_t debugStartMs_{0};
 };
 
 // Returns 'rowType' without the column 'name'.
@@ -1234,3 +1282,11 @@ TEST_F(PaimonDataSinkTest, tableWriter) {
 
 } // namespace
 } // namespace facebook::velox::connector::paimon
+
+// Initializes folly, which gtest_main does not. A query that fails waits for
+// its task with a timeout, and the timeout needs the folly Timekeeper.
+int main(int argc, char** argv) {
+  testing::InitGoogleTest(&argc, argv);
+  folly::Init init{&argc, &argv, false};
+  return RUN_ALL_TESTS();
+}
