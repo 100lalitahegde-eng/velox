@@ -33,6 +33,26 @@ if(NOT VELOX_DISABLE_GOOGLETEST)
     fmt::fmt
   )
 
+  add_executable(velox_paimon_insert_table_handle_test PaimonInsertTableHandleTest.cpp)
+  add_test(velox_paimon_insert_table_handle_test velox_paimon_insert_table_handle_test)
+  target_link_libraries(
+    velox_paimon_insert_table_handle_test
+    velox_paimon_insert_table_handle
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
+  add_executable(velox_paimon_table_options_test PaimonTableOptionsTest.cpp)
+  add_test(velox_paimon_table_options_test velox_paimon_table_options_test)
+  target_link_libraries(
+    velox_paimon_table_options_test
+    velox_paimon_table_options
+    GTest::gtest
+    GTest::gtest_main
+    GTest::gmock
+  )
+
   add_executable(velox_paimon_table_handle_test PaimonTableHandleTest.cpp)
   add_test(velox_paimon_table_handle_test velox_paimon_table_handle_test)
   target_link_libraries(

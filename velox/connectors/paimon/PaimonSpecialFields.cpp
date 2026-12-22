@@ -168,6 +168,36 @@ void appendPreorderFieldIds(const FieldId& node, std::vector<int32_t>& result) {
 
 } // namespace
 
+folly::dynamic PaimonFieldId::serialize() const {
+  folly::dynamic obj = folly::dynamic::object("id", id);
+  if (!children.empty()) {
+    folly::dynamic childrenArray = folly::dynamic::array;
+    for (const auto& child : children) {
+      childrenArray.push_back(child.serialize());
+    }
+    obj["children"] = std::move(childrenArray);
+  }
+  return obj;
+}
+
+// static
+PaimonFieldId PaimonFieldId::create(const folly::dynamic& obj) {
+  const auto id = obj.at("id").asInt();
+  VELOX_USER_CHECK_GE(id, -1, "Paimon field ID must not be less than -1");
+  VELOX_USER_CHECK_LE(
+      id,
+      std::numeric_limits<int32_t>::max(),
+      "Paimon field ID must not be larger than the largest int");
+  PaimonFieldId fieldId{static_cast<int32_t>(id), {}};
+  if (const auto* children = obj.get_ptr("children")) {
+    fieldId.children.reserve(children->size());
+    for (const auto& child : *children) {
+      fieldId.children.push_back(create(child));
+    }
+  }
+  return fieldId;
+}
+
 // static
 std::vector<int32_t> PaimonSpecialFields::preorderFieldIds(
     const RowType& rowType,

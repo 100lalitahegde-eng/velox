@@ -16,6 +16,9 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
+
+#include "velox/common/compression/Compression.h"
 
 namespace facebook::velox::connector::paimon {
 
@@ -33,5 +36,28 @@ inline constexpr int32_t kMaxCompactTimestampPrecision{3};
 
 /// Highest precision of a Paimon TIMESTAMP: nanoseconds.
 inline constexpr int32_t kMaxTimestampPrecision{9};
+
+/// Default of the 'file.format' table option, as in Paimon Java's CoreOptions.
+inline constexpr std::string_view kDefaultFileFormat{"parquet"};
+
+/// Default of the 'file.compression' table option.
+inline constexpr std::string_view kDefaultFileCompression{"zstd"};
+
+/// Compression of Parquet files for the default 'file.compression' option.
+inline constexpr common::CompressionKind kDefaultCompressionKind{
+    common::CompressionKind_ZSTD};
+
+/// Default of the 'data-file.prefix' table option, which starts the name of
+/// a data file.
+inline constexpr std::string_view kDefaultDataFilePrefix{"data-"};
+
+/// Default of the 'target-file-size' table option of append-only tables, in
+/// bytes. Paimon Java's default for primary-key tables is 128 MB.
+inline constexpr int64_t kDefaultTargetFileSize{int64_t{256} << 20};
+
+/// Default of the 'partition.default-name' table option: the partition value
+/// of a path for a null or blank value.
+inline constexpr std::string_view kDefaultPartitionName{
+    "__DEFAULT_PARTITION__"};
 
 } // namespace facebook::velox::connector::paimon
