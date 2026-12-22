@@ -22,6 +22,7 @@
 
 #include <folly/String.h>
 #include <folly/json.h>
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include "velox/common/base/tests/GTestUtils.h"
@@ -207,6 +208,25 @@ TEST_F(PaimonPartitionComputerTest, strings) {
           "",
           std::nullopt,
       })}));
+}
+
+TEST_F(PaimonPartitionComputerTest, partitionValues) {
+  // Values are not escaped, and null and blank values take the default name.
+  const auto values = makeRowVector({
+      makeNullableFlatVector<std::string>({"a/b=c", " ", std::nullopt}),
+      makeFlatVector<int32_t>({7, 8, 9}),
+  });
+  PaimonPartitionComputer computer(
+      {{"dt", VARCHAR()}, {"hr", INTEGER()}}, "null/part", true);
+  EXPECT_THAT(
+      computer.partitionValues(*values, 0), testing::ElementsAre("a/b=c", "7"));
+  EXPECT_EQ(computer.partitionPath(*values, 0), "dt=a%2Fb%3Dc/hr=7/");
+  EXPECT_THAT(
+      computer.partitionValues(*values, 1),
+      testing::ElementsAre("null/part", "8"));
+  EXPECT_THAT(
+      computer.partitionValues(*values, 2),
+      testing::ElementsAre("null/part", "9"));
 }
 
 TEST_F(PaimonPartitionComputerTest, timestampOfPrecisionThreeKeepsMillis) {

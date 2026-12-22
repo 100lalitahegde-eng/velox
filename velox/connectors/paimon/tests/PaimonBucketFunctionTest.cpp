@@ -513,30 +513,6 @@ TEST_F(PaimonBucketFunctionTest, charKeys) {
       partitionsOf(*spec.create(1'000, false), *chars));
 }
 
-TEST_F(PaimonBucketFunctionTest, padPaimonChars) {
-  // Values of 4 characters or more need no padding, so the vector comes back
-  // as is.
-  const VectorPtr full =
-      makeNullableFlatVector<std::string>({"abcd", "abcde", std::nullopt});
-  EXPECT_EQ(padPaimonChars(full, 4, pool()), full);
-
-  // Shorter values get spaces up to 4 characters, counted as code points.
-  // Nulls stay null.
-  const auto values = makeNullableFlatVector<std::string>(
-      {"", "ab", kUnicode, "abcde", std::nullopt});
-  test::assertEqualVectors(
-      makeNullableFlatVector<std::string>(
-          {"    ", "ab  ", kUnicode + " ", "abcde", std::nullopt}),
-      padPaimonChars(values, 4, pool()));
-
-  // Encoded vectors pad their values.
-  const auto dictionary = wrapInDictionary(
-      makeIndices({1, 0}), makeFlatVector<std::string>({"x", "abcd"}));
-  test::assertEqualVectors(
-      makeFlatVector<std::string>({"abcd", "x   "}),
-      padPaimonChars(dictionary, 4, pool()));
-}
-
 TEST_F(PaimonBucketFunctionTest, bucketToPartition) {
   const auto input = makeRowVector({makeFlatVector<int32_t>({0, 1, 2, 3, 5})});
   PaimonBucketFunction function(

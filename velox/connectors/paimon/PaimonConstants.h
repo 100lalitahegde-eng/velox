@@ -35,6 +35,16 @@ inline constexpr int32_t kMaxCompactDecimalPrecision{18};
 inline constexpr int32_t kMaxCompactTimestampPrecision{3};
 
 /// Highest precision of a Paimon TIMESTAMP: nanoseconds.
+/// Highest precision of a Paimon TIMESTAMP in milliseconds. Paimon Java reads
+/// an INT64 Parquet timestamp of a column up to this precision as
+/// milliseconds.
+inline constexpr int32_t kMaxMillisecondTimestampPrecision{3};
+
+/// Highest precision of a Paimon TIMESTAMP in microseconds. Paimon Java reads
+/// an INT64 Parquet timestamp of a column up to this precision, and above
+/// kMaxMillisecondTimestampPrecision, as microseconds.
+inline constexpr int32_t kMaxMicrosecondTimestampPrecision{6};
+
 inline constexpr int32_t kMaxTimestampPrecision{9};
 
 /// Default of the 'file.format' table option, as in Paimon Java's CoreOptions.

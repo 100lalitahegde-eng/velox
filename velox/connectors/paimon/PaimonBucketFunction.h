@@ -66,19 +66,6 @@ std::vector<std::string> paimonBucketKeys(
     const std::vector<std::string>& primaryKeys,
     const std::unordered_map<std::string, std::string>& options);
 
-/// Returns the VARCHAR vector 'values' with each value of fewer than
-/// 'charLength' characters padded with spaces to 'charLength' characters, as
-/// Paimon Java stores the values of a CHAR('charLength') column
-/// (BinaryStringUtils.toCharacterString). Velox reads CHAR as VARCHAR without
-/// the padding, so a write pads the values of a CHAR column to hash, compare
-/// and store the bytes that Paimon Java does. Counts characters as UTF-8 code
-/// points, as Java's BinaryString.numChars() does. Returns 'values' itself if
-/// no value needs padding, or else a flat vector from 'pool'.
-VectorPtr padPaimonChars(
-    const VectorPtr& values,
-    int32_t charLength,
-    memory::MemoryPool* pool);
-
 /// Computes the buckets of the rows of a table with a fixed number of buckets,
 /// as Paimon Java's BucketFunction does, and maps each bucket to a partition.
 /// All rows of a bucket go to one partition, so that one writer writes each
